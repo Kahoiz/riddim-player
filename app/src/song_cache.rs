@@ -6,6 +6,25 @@ use serde::{Deserialize, Serialize};
 const LEAST: u32 = 1;
 pub const MOST: u32 = 50;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SongCache {
+    /// Kept while there is none, for when there is one again.
+    pub limit: CacheLimit,
+    pub is_unlimited: bool,
+}
+
+impl SongCache {
+    /// As Soloist takes it, where 0 is no limit.
+    pub fn megabytes(self) -> u32 {
+        if self.is_unlimited {
+            0
+        } else {
+            self.limit.0 * 1_000
+        }
+    }
+}
+
 /// In gigabytes, from 1 to 50.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "u32", into = "u32")]
@@ -44,10 +63,6 @@ impl CacheLimit {
     pub fn gigabytes(self) -> u32 {
         self.0
     }
-
-    pub fn megabytes(self) -> u32 {
-        self.0 * 1_000
-    }
 }
 
 #[cfg(test)]
@@ -72,6 +87,14 @@ mod tests {
             let read = CacheLimit::read(text).map(CacheLimit::gigabytes);
             assert_eq!(read, gigabytes, "{text:?}");
         }
+    }
+
+    #[test]
+    fn soloist_is_told_the_limit_or_that_there_is_none() {
+        let mut cache = SongCache::default();
+        assert_eq!(cache.megabytes(), 2_000);
+        cache.is_unlimited = true;
+        assert_eq!(cache.megabytes(), 0);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::{
     icons::{self, Icon},
     settings::{self, Settings},
     soloist::{ApiKey, LONGEST_KEY},
-    song_cache::{CacheLimit, MOST},
+    song_cache::{CacheLimit, MOST, SongCache},
     sound::{Device, Normalization, Sound},
     switch,
     themes::{Accent, Theme},
@@ -36,7 +36,7 @@ const KEY_WIDTH: f32 = 300.0;
 const SAVED_KEY: &str = "••••••••••••••••";
 const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
 const SYSTEM_DEVICE: &str = "System default";
-const CACHE_WIDTH: f32 = 28.0;
+const CACHE_WIDTH: f32 = 44.0;
 const SWATCH_SIZE: f32 = 26.0;
 const SWATCH_RADIUS: f32 = 8.0;
 const SIZES: [(f32, &str); 6] = [
@@ -109,7 +109,7 @@ impl App {
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
         self.api_key(ui);
-        self.song_cache(ui, &mut chosen.song_cache_gigabytes);
+        self.song_cache(ui, &mut chosen.song_cache);
         if chosen.tone != self.settings.tone
             && let Some(worker) = &self.worker
         {
@@ -152,7 +152,24 @@ impl App {
         });
     }
 
-    fn song_cache(&mut self, ui: &mut Ui, chosen: &mut CacheLimit) {
+    fn song_cache(&mut self, ui: &mut Ui, chosen: &mut SongCache) {
+        ui.add_enabled_ui(!chosen.is_unlimited, |ui| {
+            self.song_cache_limit(ui, &mut chosen.limit);
+        });
+        on_or_off(ui, "No limit", &mut chosen.is_unlimited);
+        hint(ui, "From the next start.");
+        if *chosen != self.settings.song_cache
+            && let Some(worker) = &self.worker
+        {
+            // Not announced, as that would stop the music.
+            worker.soloist.send_if_modified(|wanted| {
+                wanted.song_cache = *chosen;
+                false
+            });
+        }
+    }
+
+    fn song_cache_limit(&mut self, ui: &mut Ui, chosen: &mut CacheLimit) {
         let mut text = if self.song_cache_is_emptied {
             String::new()
         } else {
@@ -165,21 +182,13 @@ impl App {
                     .desired_width(CACHE_WIDTH),
             );
             ui.label("GB");
+            ui.weak(format!("Up to {MOST}"));
             field
         });
-        hint(ui, format!("Up to {MOST}. From the next start."));
         let limit = CacheLimit::read(&text);
         self.song_cache_is_emptied = field.has_focus() && limit.is_none();
-        let Some(limit) = limit.filter(|limit| limit != chosen) else {
-            return;
-        };
-        *chosen = limit;
-        if let Some(worker) = &self.worker {
-            // Not announced, as that would stop the music.
-            worker.soloist.send_if_modified(|wanted| {
-                wanted.song_cache = limit;
-                false
-            });
+        if let Some(limit) = limit {
+            *chosen = limit;
         }
     }
 

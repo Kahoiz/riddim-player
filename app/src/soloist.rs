@@ -23,7 +23,7 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 use crate::{
-    equalizer::Equalizer, process_group::ProcessGroup, song_cache::CacheLimit, sound::Sound,
+    equalizer::Equalizer, process_group::ProcessGroup, song_cache::SongCache, sound::Sound,
     tone::Tone,
 };
 
@@ -88,7 +88,7 @@ impl ApiKey {
 #[derive(Clone, Default)]
 pub struct Wanted {
     pub sound: Sound,
-    pub song_cache: CacheLimit,
+    pub song_cache: SongCache,
     /// To be saved. `None` leaves the key it has.
     pub new_key: Option<ApiKey>,
 }
