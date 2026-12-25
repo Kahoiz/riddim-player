@@ -21,7 +21,8 @@ const SEARCH_WIDTH: f32 = 320.0;
 const LEAST_NAME_WIDTH: f32 = 160.0;
 const LONGEST_SEARCH: usize = 200;
 const SHORTCUT_SIZE: f32 = 12.0;
-const SEARCH_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+pub(super) const SEARCH_SHORTCUT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 
 /// The page draws its name in the same row. Gives where that has to end.
 pub(super) fn show(app: &mut App, ui: &mut Ui) -> f32 {

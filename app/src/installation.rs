@@ -330,7 +330,8 @@ pub mod tests {
         put_soloist(&directory, 61, "");
         let whole = packed(&directory, 1, "");
         let expired = packed(&directory, 90, "");
-        let cut_off = whole[..whole.len() / 2].to_vec();
+        // Half of it is enough for all the files with some versions of tar.
+        let cut_off = whole[..whole.len() / 4].to_vec();
         let answers = [
             ("503 Service Unavailable", whole),
             ("200 OK", expired),
