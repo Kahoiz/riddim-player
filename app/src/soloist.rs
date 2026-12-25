@@ -22,7 +22,10 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-use crate::{equalizer::Equalizer, process_group::ProcessGroup, sound::Sound, tone::Tone};
+use crate::{
+    equalizer::Equalizer, process_group::ProcessGroup, song_cache::CacheLimit, sound::Sound,
+    tone::Tone,
+};
 
 pub const DEVICE_NAME: &str = "Riddim";
 pub const EXECUTABLE: &str = if cfg!(windows) {
@@ -81,10 +84,11 @@ impl ApiKey {
     }
 }
 
-/// What Soloist is started with. A change restarts it.
+/// What Soloist is started with. A change that is announced restarts it.
 #[derive(Clone, Default)]
 pub struct Wanted {
     pub sound: Sound,
+    pub song_cache: CacheLimit,
     /// To be saved. `None` leaves the key it has.
     pub new_key: Option<ApiKey>,
 }
@@ -100,7 +104,7 @@ pub struct Soloist {
 
 impl Soloist {
     /// `volume` is what Soloist starts with, or its own choice for `None`.
-    pub async fn start(directory: &Path, sound: &Sound, volume: Option<u8>) -> Result<Self> {
+    pub async fn start(directory: &Path, wanted: &Wanted, volume: Option<u8>) -> Result<Self> {
         let data = directory.join(DATA);
         let port_file = data.join("ws.port");
         remove_if_present(&port_file)?;
@@ -114,7 +118,8 @@ impl Soloist {
             .arg(&data)
             .arg("--cache-dir")
             .arg(directory.join("cache"))
-            .args(sound.arguments())
+            .args(["--cache-size", &wanted.song_cache.megabytes().to_string()])
+            .args(wanted.sound.arguments())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -410,7 +415,7 @@ mod tests {
             "echo x; exit 10",
         ] {
             write_program(&program, &format!("#!/bin/sh\n{script}\n"));
-            let started = Soloist::start(&directory, &Sound::default(), None).await;
+            let started = Soloist::start(&directory, &Wanted::default(), None).await;
             reasons.push(started.err().unwrap());
         }
         assert_eq!(reasons[0].to_string(), "Soloist stopped: Error: no key.");

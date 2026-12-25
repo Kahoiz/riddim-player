@@ -30,6 +30,7 @@ mod slider;
 #[cfg(feature = "smoothness-test")]
 mod smoothness;
 mod soloist;
+mod song_cache;
 mod sound;
 mod spotify;
 mod stars;

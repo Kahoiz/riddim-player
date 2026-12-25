@@ -58,6 +58,7 @@ use crate::{
     ratings::{Rating, Ratings},
     settings::Settings,
     sidebar, slider,
+    soloist::Wanted,
     sound::{Device, Sound},
     spotify::{is_album, is_artist},
     stars,
@@ -200,7 +201,11 @@ impl App {
             window_handle(creation),
             options,
             volume,
-            settings.sound.clone(),
+            Wanted {
+                sound: settings.sound.clone(),
+                song_cache: settings.song_cache,
+                new_key: None,
+            },
             settings.tone,
         )?;
         let mut app = Self {
@@ -1497,7 +1502,8 @@ mod tests {
         player::Upcoming,
         queue::Queued,
         ratings::STARS,
-        soloist::{ApiKey, Wanted},
+        soloist::ApiKey,
+        song_cache::CacheLimit,
         sound::Normalization,
         switch,
         themes::{Accent, Theme},
@@ -2409,6 +2415,27 @@ mod tests {
         assert_eq!(restarts.borrow_and_update().sound, chosen);
         assert!(window.find("Apply").is_none());
         assert_eq!(Window::open(&store).app.settings.sound, chosen);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_song_cache_is_limited_without_stopping_the_music() {
+        let root = std::env::temp_dir().join(format!("riddim-cache-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        assert_eq!(window.app.settings.song_cache, CacheLimit::Gigabytes2);
+        let _others = listen(&mut window.app);
+        let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-600.0);
+        let place = window.find("5 GB").unwrap();
+        window.click(place);
+        window.draw(Vec::new());
+        assert!(!wanted.has_changed().unwrap(), "the music goes on");
+        assert_eq!(wanted.borrow().song_cache, CacheLimit::Gigabytes5);
+        let after = Window::open(&store).app.settings.song_cache;
+        assert_eq!(after, CacheLimit::Gigabytes5);
         fs::remove_dir_all(root).unwrap();
     }
 

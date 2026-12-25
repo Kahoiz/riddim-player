@@ -11,6 +11,7 @@ use crate::{
     icons::{self, Icon},
     settings::{self, Settings},
     soloist::{ApiKey, LONGEST_KEY},
+    song_cache::CacheLimit,
     sound::{Device, Normalization, Sound},
     switch,
     themes::{Accent, Theme},
@@ -107,6 +108,7 @@ impl App {
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
         self.api_key(ui);
+        self.song_cache(ui, &mut chosen.song_cache);
         if chosen.tone != self.settings.tone
             && let Some(worker) = &self.worker
         {
@@ -147,6 +149,20 @@ impl App {
             }
             ui.weak("The music stops for a moment.");
         });
+    }
+
+    fn song_cache(&self, ui: &mut Ui, chosen: &mut CacheLimit) {
+        choice(ui, "Song cache", chosen, &CacheLimit::ALL);
+        hint(ui, "From the next start.");
+        if *chosen != self.settings.song_cache
+            && let Some(worker) = &self.worker
+        {
+            // Not announced, as that would stop the music.
+            worker.soloist.send_if_modified(|wanted| {
+                wanted.song_cache = *chosen;
+                false
+            });
+        }
     }
 
     fn api_key(&mut self, ui: &mut Ui) {

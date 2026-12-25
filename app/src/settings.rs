@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     motion,
+    song_cache::CacheLimit,
     sound::Sound,
     store::Store,
     themes::{Accent, Theme},
@@ -38,6 +39,7 @@ pub struct Settings {
     pub shows_time_left: bool,
     pub sound: Sound,
     pub tone: Tone,
+    pub song_cache: CacheLimit,
 }
 
 impl Default for Settings {
@@ -55,6 +57,7 @@ impl Default for Settings {
             shows_time_left: false,
             sound: Sound::default(),
             tone: Tone::default(),
+            song_cache: CacheLimit::default(),
         }
     }
 }

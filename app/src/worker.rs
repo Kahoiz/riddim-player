@@ -35,7 +35,7 @@ use crate::{
     player::{self, LastTime, Playback, UpNext},
     queue::Options,
     soloist::{self, Wanted},
-    sound::{self, Device, Sound},
+    sound::{self, Device},
     spotify::{Place, Spotify, is_album, is_artist},
     store::{Store, write_whole},
     tone::Tone,
@@ -178,17 +178,14 @@ impl Worker {
         window_handle: Option<*mut c_void>,
         options: Options,
         volume: Option<u8>,
-        sound: Sound,
+        wanted: Wanted,
         tone: Tone,
     ) -> Result<(Self, JoinHandle<()>)> {
         let (sender, events) = channel();
         let sender = Events { sender, window };
         let (requests, request_receiver) = unbounded_channel();
         let (player, player_receiver) = unbounded_channel();
-        let (soloist, wanted) = watch::channel(Wanted {
-            sound,
-            new_key: None,
-        });
+        let (soloist, wanted) = watch::channel(wanted);
         let (tone, tones) = watch::channel(tone);
         let media_keys = match MediaKeys::attach(window_handle, &player) {
             Ok(media_keys) => Some(media_keys),
@@ -810,7 +807,7 @@ mod tests {
             None,
             Options::default(),
             None,
-            Sound::default(),
+            Wanted::default(),
             Tone::default(),
         )
         .unwrap();
