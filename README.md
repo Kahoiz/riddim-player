@@ -14,28 +14,33 @@ Rust.
 
 ## Features
 
-- **Star ratings**, from half a star to five, and playlists sorted by them
-- **Folders** for your playlists, arranged by dragging
-- **A queue of your own**: add, move and remove songs; shuffle leaves it alone
-- **Goes on where you left off**: it opens with the last song, and with what comes
-  before and after it
-- **Lyrics** that move along with the song; a click on a line goes there
-- **Search** for songs, artists, albums, playlists and podcasts
-- **Podcasts** you follow in a tab of their own, with all their episodes
-- **A side panel** that folds to its pictures
-- **Liked songs**: add and remove them with the heart on a song, or drag them there.
-  The heart on an album or a podcast saves it
-- **Playlists**: create and delete them, and add songs by dragging. They are real Spotify
-  playlists, so they show up in Spotify's own apps too
-- **Sound**: up to lossless, evened out volume, a choice of device, exclusive
-  sound, and an equalizer (Windows 11 only)
-- **Media keys**, and the song in the media controls of the system
-- **Looks**: dark, light and Catppuccin, accent colours, sizes and a compact list
-- **A record** that turns with the song, small or large, in the colour and finish you
-  like, or another one for each album; or only the cover. Its label shows the cover
-  of the album or the picture of the playlist
+### Library
 
-Ratings and folders are kept on your computer, not in Spotify.
+- **Star ratings**: rate songs in half stars, and sort playlists by rating.
+- **Playlists**: create and delete them, and drag songs in. Every change shows in
+  Spotify's own apps too.
+- **Folders**: group playlists by dragging.
+- **Favourites**: the heart saves songs, albums and podcasts.
+- **Podcasts**: every episode of the shows you follow.
+- **Search**: songs, artists, albums, playlists and podcasts at once.
+
+Ratings and folders stay on your computer. Spotify does not see them.
+
+### Playback
+
+- **Sound**: up to lossless, with volume levelling, a choice of device and exclusive
+  mode.
+- **Equalizer**: ten bands and eight presets (Windows 11 only).
+- **Queue**: add, reorder and remove songs. Shuffle does not touch it.
+- **Lyrics**: they follow the song. Click a line to jump to it.
+- **Resume**: Riddim opens with the last song, and with those before and after it.
+- **Media keys**: these and the media controls of the system work as usual.
+
+### Look
+
+- **Themes**: dark, light, Catppuccin or that of the system, with five accent colours.
+- **Layout**: a compact song list, a side panel that folds, and six sizes.
+- **Vinyl**: a record spins while the song plays, in eight colours and four finishes.
 
 ## Numbers
 
@@ -108,8 +113,8 @@ other Macs that takes a paid Apple Developer Program membership.
 
 ## Updates
 
-Riddim looks for a newer release on GitHub when it starts and every hour, and puts it
-in its own place. A banner then offers to restart.
+Riddim checks GitHub for a newer release when it starts and every hour, installs it,
+and offers to restart.
 
 ## Soloist
 
