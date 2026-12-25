@@ -59,9 +59,7 @@ pub struct KeyMissing;
 
 impl fmt::Display for KeyMissing {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(
-            "Soloist, which makes the sound, needs your API key. Paste it under Options.",
-        )
+        formatter.write_str("No sound. Add your Soloist API key in Options.")
     }
 }
 
