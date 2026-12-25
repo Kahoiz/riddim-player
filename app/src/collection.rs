@@ -92,6 +92,7 @@ pub enum Click {
         before: Option<String>,
     },
     CreatePlaylist,
+    DeletePlaylists(Vec<String>),
 }
 
 /// A folder whose name is being typed.
@@ -142,6 +143,7 @@ pub struct Collection {
     /// The playlist that refused a song, and when.
     refused: Option<(String, Instant)>,
     pub unfolding: Unfolding,
+    deleted: Vec<(usize, Playlist)>,
 }
 
 impl Collection {
@@ -157,6 +159,7 @@ impl Collection {
             new_playlist: None,
             refused: None,
             unfolding: Unfolding::default(),
+            deleted: Vec::new(),
             store,
         })
     }
@@ -176,6 +179,30 @@ impl Collection {
     /// A folder or a new playlist.
     pub fn is_naming(&self) -> bool {
         self.naming.is_some() || self.new_playlist.is_some()
+    }
+
+    /// Their folders still know them, for when they are put back.
+    fn delete(&mut self, uris: &[String]) {
+        let all = std::mem::take(&mut self.playlists).into_iter().enumerate();
+        let (deleted, kept): (Vec<_>, Vec<_>) =
+            all.partition(|(_, playlist)| uris.contains(&playlist.uri));
+        self.playlists = kept.into_iter().map(|(_, playlist)| playlist).collect();
+        self.deleted = deleted;
+        self.selection.clear();
+    }
+
+    /// The playlists the user has just deleted, with their places.
+    pub fn take_deleted(&mut self) -> Vec<(usize, Playlist)> {
+        std::mem::take(&mut self.deleted)
+    }
+
+    pub fn put_back(&mut self, deleted: Vec<(usize, Playlist)>) {
+        for (index, playlist) in deleted {
+            if self.playlist(&playlist.uri).is_none() {
+                let index = index.min(self.playlists.len());
+                self.playlists.insert(index, playlist);
+            }
+        }
     }
 
     pub fn stop_naming(&mut self) {
@@ -275,6 +302,10 @@ impl Collection {
             }
             Click::Pick { uri, pick, shown } => {
                 self.selection.pick(&uri, pick, &shown);
+                return Ok(None);
+            }
+            Click::DeletePlaylists(playlists) => {
+                self.delete(&playlists);
                 return Ok(None);
             }
             Click::Rename(folder) => {
@@ -469,6 +500,14 @@ impl Collection {
                 items: items.to_vec(),
                 folder: None,
             });
+        }
+        ui.separator();
+        let delete = match items.len() {
+            1 => "Delete".to_owned(),
+            count => format!("Delete {count} playlists"),
+        };
+        if ui.button(delete).clicked() {
+            *click = Some(Click::DeletePlaylists(items.to_vec()));
         }
     }
 
@@ -735,6 +774,32 @@ mod tests {
         assert_eq!(in_folder(&after, "folder-1"), ["two"]);
         assert_eq!(after.albums().len(), 1, "it is with the albums");
         fs::remove_dir_all(before.store.root()).unwrap();
+    }
+
+    #[test]
+    fn deleted_playlists_can_be_put_back_where_they_were() {
+        let mut collection = collection("delete");
+        let holding = owned(&["two"]);
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        let chosen = owned(&["three", "one"]);
+        collection.obey(Click::DeletePlaylists(chosen)).unwrap();
+        assert!(uris(&collection.loose()).is_empty());
+        let deleted = collection.take_deleted();
+        assert!(collection.take_deleted().is_empty());
+        collection.put_back(deleted.clone());
+        collection.put_back(deleted);
+        assert_eq!(uris(&collection.loose()), ["one", "three"]);
+
+        collection
+            .obey(Click::DeletePlaylists(owned(&["two"])))
+            .unwrap();
+        assert!(in_folder(&collection, "folder-1").is_empty());
+        let deleted = collection.take_deleted();
+        collection.put_back(deleted);
+        assert_eq!(in_folder(&collection, "folder-1"), ["two"]);
+        let all: Vec<&Playlist> = collection.playlists.iter().collect();
+        assert_eq!(uris(&all), ["one", "two", "three"]);
+        fs::remove_dir_all(collection.store.root()).unwrap();
     }
 
     #[test]

@@ -3618,6 +3618,41 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_is_deleted_from_its_menu_and_can_be_put_back() {
+        let (store, mut window) = with_playlists("delete-playlist");
+        let (mut asked, _events) = listen(&mut window.app);
+        let mut told = || -> Vec<String> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::DeletePlaylists(uris) => Some(format!("-{}", uris.concat())),
+                    Request::RestorePlaylists => Some("back".to_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.settle();
+        assert!(window.app.page.shows("one"));
+        window.click_with(PointerButton::Secondary, one);
+        window.settle();
+        let delete = window.find("Delete").unwrap();
+        window.click(delete);
+        window.settle();
+        assert_eq!(told(), ["-one"]);
+        assert!(window.app.page.shows(LIKED_SONGS), "its page is gone too");
+        assert!(window.app.collection.playlist("one").is_none());
+        assert!(window.find("Deleted \"One\"").is_some());
+
+        window.click(window.find("Undo").unwrap());
+        window.settle();
+        assert_eq!(told(), ["back"]);
+        assert_eq!(window.find("One"), Some(one));
+        assert_eq!(window.find("Undo"), None);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn a_removed_song_can_be_put_back_for_a_while() {
         let root = std::env::temp_dir().join(format!("riddim-undo-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();

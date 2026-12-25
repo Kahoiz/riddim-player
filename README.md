@@ -25,7 +25,7 @@ Rust.
 - **A side panel** that folds to its pictures
 - **Liked songs**: add and remove them with the heart on a song, or drag them there.
   The heart on an album or a podcast saves it
-- **Playlists**: create them, and add songs by dragging. They are real Spotify
+- **Playlists**: create and delete them, and add songs by dragging. They are real Spotify
   playlists, so they show up in Spotify's own apps too
 - **Sound**: up to lossless, evened out volume, a choice of device, exclusive
   sound, and an equalizer (Windows 11 only)
