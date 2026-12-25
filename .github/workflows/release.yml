@@ -63,8 +63,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    # Not the Mac app, until it has been tried.
-    needs: windows
+    needs: [windows, mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -76,4 +75,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" Riddim-Windows.zip licences.txt --verify-tag --generate-notes --title "Riddim ${TAG#v}"
+        run: gh release create "$TAG" Riddim-Windows.zip Riddim-Mac.zip licences.txt --verify-tag --generate-notes --title "Riddim ${TAG#v}"

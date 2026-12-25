@@ -85,10 +85,11 @@ For 64-bit Intel and AMD computers.
 
 For Apple Silicon and macOS 13 or newer.
 
-1. The Mac app is not in the releases yet. [Build it yourself](#building-it-yourself),
-   and move Riddim to Applications.
+1. Download [Riddim-Mac.zip](https://github.com/Kahoiz/riddim-player/releases/latest/download/Riddim-Mac.zip),
+   unzip it, and move Riddim to Applications.
 
-2. Start Riddim, and sign in to Spotify in the browser that opens.
+2. Start Riddim. macOS refuses it the first time: allow it under System Settings >
+   Privacy & Security > [Open Anyway](https://support.apple.com/en-us/102445). Sign in to Spotify in the browser that opens.
 
 3. Paste [your API key](#get-your-api-key) under Options, the gear in the top right
    corner, and press Save.
