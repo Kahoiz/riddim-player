@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Riddim would otherwise update to the same release again and again.
+      - name: Compare the tag with the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" app/Cargo.toml
       # The container writes as this user, which is not that of the runner.
       - run: sudo chown -R 1000:1000 .
       - run: docker compose build
