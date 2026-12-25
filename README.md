@@ -22,7 +22,7 @@ Rust.
 - **Lyrics** that move along with the song; a click on a line goes there
 - **Search** for songs, artists, albums, playlists and podcasts
 - **Podcasts** you follow in a tab of their own, with all their episodes
-- **A side panel** that folds away
+- **A side panel** that folds to its pictures
 - **Liked songs**: add and remove them with the heart on a song, or drag them there.
   The heart on an album or a podcast saves it
 - **Playlists**: create them, and add songs by dragging. They are real Spotify

@@ -173,6 +173,16 @@ impl Collection {
         self.shows = shows;
     }
 
+    /// A folder or a new playlist.
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some() || self.new_playlist.is_some()
+    }
+
+    pub fn stop_naming(&mut self) {
+        self.naming = None;
+        self.new_playlist = None;
+    }
+
     /// Shown at once. The worker tells what Spotify made of it.
     pub fn save_item(&mut self, item: &LibraryItem, saved: bool) {
         match item {

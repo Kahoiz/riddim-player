@@ -69,7 +69,7 @@ use crate::{
     worker::{Event, Request, Worker, with_like},
 };
 
-const SIDEBAR_WIDTH: f32 = 250.0;
+const SIDEBAR_WIDTH: f32 = 270.0;
 const OPTIONS: &str = "playback-options";
 const RATINGS: &str = "ratings";
 const VOLUME: &str = "volume";
@@ -639,15 +639,18 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui) {
-        if self.settings.record != Place::Sidebar {
-            self.lists(ui);
+    fn sidebar(&mut self, ui: &mut Ui, openness: f32) {
+        if self.record_place() != Place::Sidebar {
+            self.lists(ui, openness);
             return;
         }
         let area = ui.available_rect_before_wrap();
         let size = area.width().min(area.height() * RECORD_SHARE);
         let (above, below) = area.split_top_bottom_at_y(area.bottom() - size - RECORD_GAP);
-        self.lists(&mut ui.new_child(UiBuilder::new().max_rect(above)));
+        self.lists(
+            &mut ui.new_child(UiBuilder::new().max_rect(above)),
+            openness,
+        );
         let center = pos2(below.center().x, below.top() + size / 2.0);
         self.record(ui, Rect::from_center_size(center, Vec2::splat(size)));
     }
@@ -708,7 +711,7 @@ impl App {
         shown.or_else(|| cover(&mut self.covers, &self.worker, Some(id)))
     }
 
-    fn lists(&mut self, ui: &mut Ui) {
+    fn lists(&mut self, ui: &mut Ui, openness: f32) {
         let clicked = self.first_click.as_ref().map(|click| &click.list.uri);
         let current = clicked.map_or(self.current(), String::as_str).to_owned();
         let (covers, worker) = (&mut self.covers, &self.worker);
@@ -718,6 +721,7 @@ impl App {
             ui,
             &mut self.collection,
             &current,
+            openness,
             &mut cover,
             &mut |request| requests.push(request),
         );
@@ -1065,8 +1069,6 @@ impl App {
             }
             SongClick::AddTo(playlist) => self.request(Request::AddSong { playlist, song }),
             SongClick::AddToNew => {
-                // Its name is typed there.
-                self.fold_side_panel(false);
                 if let Err(error) = self.collection.start_playlist(vec![song]) {
                     log::error!("sidebar: {error:#}");
                 }
@@ -1842,23 +1844,31 @@ mod tests {
     }
 
     #[test]
-    fn the_side_panel_folds_away_and_stays_so() {
+    fn the_side_panel_folds_to_its_pictures_and_stays_so() {
         let (store, mut window) = with_playlists("side-panel");
         window.app.settings.record = Place::Sidebar;
         let button = |window: &Window| {
             let mut buttons = window.drawn(Vec2::splat(34.0));
             buttons.retain(|button| button.top() < 40.0);
-            buttons.sort_by(|one, other| other.left().total_cmp(&one.left()));
-            buttons[1].center()
+            buttons.sort_by(|one, other| one.left().total_cmp(&other.left()));
+            buttons[0].center()
         };
         window.settle();
         let title = window.find("l").unwrap();
+        let two = window.find("Two").unwrap();
 
         window.click(button(&window));
         window.settle();
         assert_eq!(window.find("Two"), None);
         assert!(window.find("l").unwrap().x < title.x - 200.0);
         assert!(window.app.record_place() == Place::Player);
+        assert!(button(&window).x < 62.0, "to open it again");
+        let picture = pos2(31.0, two.y + 3.0 * 32.0);
+        window.click(picture);
+        window.settle();
+        assert!(window.app.page.shows("two"), "its picture is still there");
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
         let mut again = Window::open(&store);
         again.app.settings.record = Place::Sidebar;
         assert!(again.app.settings.is_sidebar_folded);
@@ -1897,7 +1907,8 @@ mod tests {
             field.filter(|field| field.has_focus()).map(|it| it.rect)
         };
         let buttons = window.drawn(Vec2::splat(34.0));
-        let mut buttons: Vec<Rect> = buttons.into_iter().filter(|it| it.top() < 40.0).collect();
+        let in_header = |button: &Rect| button.top() < 40.0 && button.left() > SIDEBAR_WIDTH;
+        let mut buttons: Vec<Rect> = buttons.into_iter().filter(in_header).collect();
         buttons.sort_by(|one, other| one.left().total_cmp(&other.left()));
         let glass = buttons[0].center();
         assert!(window.texts.iter().any(|(text, place)| {
@@ -2609,7 +2620,8 @@ mod tests {
         let mut window = Window::open(&store);
         let (mut asked, events) = listen(&mut window.app);
         let buttons = window.drawn(Vec2::splat(34.0));
-        let gear = buttons.iter().find(|area| area.top() < 40.0).unwrap();
+        let in_header = |area: &&Rect| area.top() < 40.0 && area.left() > SIDEBAR_WIDTH;
+        let gear = buttons.iter().find(in_header).unwrap();
         let gear = gear.center();
         window.click(gear);
         window.settle();
@@ -3140,8 +3152,8 @@ mod tests {
     }
 
     /// To the left of the options, in the top right corner.
-    const QUEUE_BUTTON: Pos2 = pos2(966.0, 31.0);
-    const LYRICS_BUTTON: Pos2 = pos2(924.0, 31.0);
+    const QUEUE_BUTTON: Pos2 = pos2(1008.0, 31.0);
+    const LYRICS_BUTTON: Pos2 = pos2(966.0, 31.0);
 
     #[test]
     fn the_lyrics_follow_the_song_and_a_click_on_a_line_goes_there() {

@@ -1,12 +1,14 @@
 //! The left side of the window: a tab for playlists, with the liked songs and
-//! the folders, one for albums and one for podcasts.
+//! the folders, one for albums and one for podcasts. Folded, it shows only their
+//! pictures.
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align2, CornerRadius, DragAndDrop, FontId, Id, Key, Popup, Rect, Response, RichText,
-    Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    self, Align2, CornerRadius, DragAndDrop, FontId, Id, Key, Popup, Pos2, Rect, Response,
+    RichText, Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2, WidgetInfo, lerp,
+    pos2, vec2,
 };
 
 use crate::{
@@ -30,6 +32,14 @@ const ROW_HEIGHT: f32 = 38.0;
 const COVER_SIZE: f32 = 30.0;
 const COUNT_SIZE: f32 = 12.0;
 const HEART_SIZE: f32 = 14.0;
+/// As wide as the panel is, inside, when folded.
+const FOLDED_ROW: f32 = 46.0;
+const ABOVE_TABS: f32 = 4.0;
+const TAB_HEIGHT: f32 = 32.0;
+const TAB_ICON: f32 = 17.0;
+const TAB_LINE: f32 = 2.0;
+/// In front of the tabs, for the button that folds the panel.
+const BUTTON_WIDTH: f32 = 36.0;
 /// From the top of a tab.
 const TAB_HEART: f32 = 3.0;
 /// The tabs are about as wide as their names: of all, and of the rest.
@@ -47,28 +57,32 @@ const SCROLL_SPEED: f32 = 300.0;
 /// What the rows show from the rest of the window, and what they tell it.
 struct Around<'a> {
     current: &'a str,
+    /// From 0 when folded to 1 when open.
+    openness: f32,
     cover: &'a mut dyn FnMut(&str) -> Option<TextureId>,
     request: &'a mut dyn FnMut(Request),
     click: Option<Click>,
 }
 
-/// `current` is what the rest of the window shows. `request` takes changes to
-/// playlists.
+/// `current` is what the rest of the window shows. `openness` goes from 0 when
+/// folded to 1. `request` takes changes to playlists.
 pub fn show(
     ui: &mut Ui,
     collection: &mut Collection,
     current: &str,
+    openness: f32,
     cover: &mut dyn FnMut(&str) -> Option<TextureId>,
     request: &mut dyn FnMut(Request),
 ) -> Result<Option<Opened>> {
     let mut around = Around {
         current,
+        openness,
         cover,
         request,
         click: None,
     };
-    ui.add_space(4.0);
-    tabs(ui, collection, &mut around.click);
+    ui.add_space(ABOVE_TABS);
+    tabs(ui, collection, &mut around);
     ui.add_space(4.0);
     match collection.tab() {
         Tab::Playlists => {
@@ -103,20 +117,46 @@ pub fn show(
     }
 }
 
+/// The middle of the button that folds the panel, in line with the pictures.
+pub fn place_of_button(panel: Rect, openness: f32) -> Pos2 {
+    let from_left = lerp(FOLDED_ROW / 2.0..=16.0, openness);
+    panel.min + vec2(from_left, ABOVE_TABS + TAB_HEIGHT / 2.0)
+}
+
+/// Fades what is beside the pictures while the panel folds.
+fn beside<Answer>(
+    ui: &mut Ui,
+    openness: f32,
+    add: impl FnOnce(&mut Ui) -> Answer,
+) -> Option<Answer> {
+    if openness <= 0.0 {
+        return None;
+    }
+    let mut ui = ui.new_child(UiBuilder::new());
+    ui.multiply_opacity(openness);
+    Some(add(&mut ui))
+}
+
 /// Drawn `offset` below where it belongs.
-fn row(ui: &mut Ui, uri: &str, selected: bool, offset: f32) -> (Rect, Response) {
+fn row(ui: &mut Ui, uri: &str, name: &str, offset: f32, around: &Around<'_>) -> (Rect, Response) {
     let size = vec2(ui.available_width(), ROW_HEIGHT);
     let (_, area) = ui.allocate_space(size);
     let area = area.translate(vec2(0.0, offset));
     // Named after the item, so a drag or menu stays with it when rows move.
     let response = ui.interact(area, Id::unique(("sidebar", uri)), Sense::click_and_drag());
-    paint_row(ui, area, selected, response.hovered());
+    paint_row(ui, area, around.current == uri, response.hovered());
     paint_focus(ui, &response);
+    let response = if around.openness < 1.0 {
+        response.on_hover_text(name)
+    } else {
+        response
+    };
     (area, response)
 }
 
 fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) -> Option<Opened> {
-    let (area, response) = row(ui, LIKED_SONGS, around.current == LIKED_SONGS, 0.0);
+    let name = "Liked Songs";
+    let (area, response) = row(ui, LIKED_SONGS, name, 0.0, around);
     if let Some(song) = dropped_song(ui, &response) {
         (around.request)(Request::Like { song, liked: true });
     }
@@ -129,12 +169,19 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
         .rect_filled(picture, CornerRadius::same(3), tile);
     let size = HEART_SIZE + joy.growth;
     icons::paint(ui.painter(), Icon::Heart(true), picture, size, accent(ui));
-    one_line(ui, text, RichText::new("Liked Songs").size(14.0));
-    let plays = play_button::over_cover(ui, &response, picture);
+    beside(ui, around.openness, |ui| {
+        one_line(ui, text, RichText::new(name).size(14.0));
+    });
+    let plays = is_play_button(ui, &response, picture, around);
     let list = List::liked_songs();
     response
         .clicked()
         .then(|| Opened::by_click(&response, list, plays))
+}
+
+/// Not when folded, as there is nothing else to click on.
+fn is_play_button(ui: &Ui, row: &Response, picture: Rect, around: &Around<'_>) -> bool {
+    around.openness >= 1.0 && play_button::over_cover(ui, row, picture)
 }
 
 /// At the right end of a row.
@@ -270,7 +317,7 @@ fn playlists_in_folder(
     ui.set_clip_rect(ui.clip_rect().intersect(area));
     for (index, playlist) in shown.iter().enumerate() {
         let place = Place {
-            indent: FOLDER_INDENT,
+            indent: FOLDER_INDENT * around.openness,
             offset: offset + glide_to(&ui, &folder.uri, &playlist.uri, index),
         };
         let area = playlist_row(&mut ui, collection, playlist, &shown, place, around);
@@ -303,7 +350,7 @@ fn playlist_row(
     around: &mut Around<'_>,
 ) -> Rect {
     let uri = playlist.uri.as_str();
-    let (area, response) = row(ui, uri, around.current == uri, place.offset);
+    let (area, response) = row(ui, uri, &playlist.name, place.offset, around);
     accept_song(ui, &response, playlist, around.request);
     if collection.is_among_picked(uri) {
         paint_picked(ui, area);
@@ -315,8 +362,10 @@ fn playlist_row(
         let inside = inside.translate(collection.shake(ui, uri));
         let (picture, text) = picture_and_text(inside);
         paint_covers(ui, &playlist.covers, picture, around.cover);
-        one_line(ui, text, RichText::new(&playlist.name).size(14.0));
-        plays = play_button::over_cover(ui, &response, picture);
+        beside(ui, around.openness, |ui| {
+            one_line(ui, text, RichText::new(&playlist.name).size(14.0));
+        });
+        plays = is_play_button(ui, &response, picture, around);
     }
     collection.interact(ui, (&response, plays), playlist, shown, &mut around.click);
     area
@@ -369,19 +418,25 @@ fn folder_row(
     offset: f32,
     around: &mut Around<'_>,
 ) -> bool {
-    let click = &mut around.click;
-    let (area, response) = row(ui, &folder.uri, around.current == folder.uri, offset);
-    let is_arrow_pressed = arrow(ui, collection.is_open(folder), folder, area);
+    let openness = around.openness;
+    let (area, response) = row(ui, &folder.uri, &folder.name, offset, around);
+    let is_arrow_pressed = beside(ui, openness, |ui| {
+        arrow(ui, collection.is_open(folder), folder, area)
+    });
     let area = area.translate(collection.shake(ui, &folder.uri));
-    let (_, area) = area.split_left_right_at_x(area.left() + ARROW_WIDTH);
-    let (picture, text) = area.split_left_right_at_x(area.left() + 28.0);
+    let (_, area) = area.split_left_right_at_x(area.left() + ARROW_WIDTH * openness);
+    let picture_width = lerp(FOLDED_ROW..=28.0, openness);
+    let (picture, text) = area.split_left_right_at_x(area.left() + picture_width);
     icons::paint(ui.painter(), Icon::Folder, picture, 15.0, accent(ui));
-    let (text, _) = text.split_left_right_at_x(text.right() - 36.0);
-    one_line(ui, text, RichText::new(&folder.name).size(14.0).strong());
-    paint_count(ui, area, collection.playlists_in(folder).len());
+    beside(ui, openness, |ui| {
+        let text = text.with_max_x(text.right() - 36.0);
+        one_line(ui, text, RichText::new(&folder.name).size(14.0).strong());
+        paint_count(ui, area, collection.playlists_in(folder).len());
+    });
 
+    let click = &mut around.click;
     collection.accept_drop(ui, &response, Some(&folder.uri), click);
-    if is_arrow_pressed {
+    if is_arrow_pressed == Some(true) {
         *click = Some(Click::OpenOrClose(folder.uri.clone()));
     } else if response.clicked() {
         // On release: a drag must not turn the page.
@@ -408,7 +463,7 @@ fn folder_row(
 /// anything in Spotify.
 fn new_playlist_or_folder(ui: &mut Ui, collection: &mut Collection, around: &mut Around<'_>) {
     let Some(mut playlist) = collection.new_playlist.take() else {
-        let (area, response) = row(ui, "new", false, 0.0);
+        let (area, response) = row(ui, "new", "New", 0.0, around);
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New"));
         let color = ui.visuals().weak_text_color();
         icons::paint(ui.painter(), Icon::Plus, area, 12.0, color);
@@ -488,11 +543,23 @@ pub fn select_all(ui: &Ui, field: &Response, text: &str) {
     state.store(ui.ctx(), field.id);
 }
 
-fn tabs(ui: &mut Ui, collection: &Collection, click: &mut Option<Click>) {
-    let size = vec2(ui.available_width(), 32.0);
+/// Beside each other, or their icons below each other when folded.
+fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
+    let openness = around.openness;
+    let height = TAB_HEIGHT * lerp(4.0..=1.0, openness);
+    let size = vec2(ui.available_width(), height);
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
-    let (playlists, others) = area.split_left_right_at_fraction(PLAYLISTS_TAB);
+    let line = |index: f32| {
+        let corner = area.min + vec2(0.0, index * TAB_HEIGHT);
+        Rect::from_min_size(corner, vec2(area.width(), TAB_HEIGHT))
+    };
+    let beside_button = line(0.0).with_min_x(area.left() + BUTTON_WIDTH);
+    let (playlists, others) = beside_button.split_left_right_at_fraction(PLAYLISTS_TAB);
     let (albums, podcasts) = others.split_left_right_at_fraction(ALBUMS_TAB);
+    let playlists = line(1.0).lerp_towards(&playlists, openness);
+    let albums = line(2.0).lerp_towards(&albums, openness);
+    let podcasts = line(3.0).lerp_towards(&podcasts, openness);
+
     let shown = collection.tab();
     // The liked songs are out of sight, so this stands in for them.
     let above_name = playlists.center_top() + vec2(0.0, TAB_HEART);
@@ -507,27 +574,76 @@ fn tabs(ui: &mut Ui, collection: &Collection, click: &mut Option<Click>) {
         Tab::Albums => albums,
         Tab::Podcasts => podcasts,
     };
-    let edge = |side: &str, x: f32| x + motion::glide(ui.ctx(), Id::unique(("tab line", side)), x);
-    let line = Rect::from_x_y_ranges(
-        edge("left", place.left())..=edge("right", place.right()),
-        place.bottom() - 2.0..=place.bottom(),
-    );
-    ui.painter().rect_filled(line, 1, accent(ui));
-    for (tab, name, place) in [
-        (Tab::Playlists, "Playlists", playlists.translate(joy.offset)),
-        (Tab::Albums, "Albums", albums),
-        (Tab::Podcasts, "Podcasts", podcasts),
+    paint_tab_line(ui, place, openness);
+    for (tab, icon, name, place) in [
+        (
+            Tab::Playlists,
+            Icon::Playlists,
+            "Playlists",
+            playlists.translate(joy.offset),
+        ),
+        (Tab::Albums, Icon::Albums, "Albums", albums),
+        (Tab::Podcasts, Icon::Podcasts, "Podcasts", podcasts),
     ] {
         let is_shown = shown == tab;
-        let response = widgets::tab(ui, Id::unique(("tab", name)), place, name, is_shown);
+        let response = tab_at(ui, place, icon, name, is_shown, openness);
         // Neither can be dropped on an album or a podcast.
         let is_drop_coming = response.dnd_hover_payload::<DraggedSong>().is_some()
             || response.dnd_hover_payload::<Dragged>().is_some();
         let is_wanted = tab == Tab::Playlists && !is_shown && is_drop_coming;
         if pressed(ui, &response) || is_wanted {
-            *click = Some(Click::Show(tab));
+            around.click = Some(Click::Show(tab));
         }
     }
+}
+
+/// Its name gives way to its icon while the panel folds.
+fn tab_at(
+    ui: &mut Ui,
+    area: Rect,
+    icon: Icon,
+    name: &str,
+    is_shown: bool,
+    openness: f32,
+) -> Response {
+    let id = Id::unique(("tab", name));
+    let is_named = openness > 0.5;
+    let opacity = (2.0 * openness - 1.0).abs();
+    let mut ui = ui.new_child(UiBuilder::new());
+    ui.multiply_opacity(opacity);
+    if is_named {
+        return widgets::tab(&ui, id, area, name, is_shown);
+    }
+    let response = ui.interact(area, id, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, is_shown, name));
+    let color = if is_shown {
+        accent(&ui)
+    } else if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    icons::paint(ui.painter(), icon, area, TAB_ICON, color);
+    response.on_hover_text(name)
+}
+
+/// Below the name of the tab, or at the left of its icon.
+fn paint_tab_line(ui: &Ui, tab: Rect, openness: f32) {
+    let below = tab.with_min_y(tab.bottom() - TAB_LINE);
+    let beside = tab.shrink2(vec2(0.0, 6.0));
+    let beside = beside.with_max_x(tab.left() + TAB_LINE);
+    let line = beside.lerp_towards(&below, openness);
+    // While the panel moves, it stays with its tab.
+    let is_still = openness == 0.0 || openness == 1.0;
+    let glide = |side: &str, place: f32| {
+        let offset = motion::glide(ui.ctx(), Id::unique(("tab line", side)), place);
+        if is_still { place + offset } else { place }
+    };
+    let line = Rect::from_min_max(
+        pos2(glide("left", line.left()), glide("top", line.top())),
+        pos2(glide("right", line.right()), glide("bottom", line.bottom())),
+    );
+    ui.painter().rect_filled(line, 1, accent(ui));
 }
 
 /// An album or a podcast.
@@ -558,12 +674,14 @@ fn rows<Item>(
 }
 
 fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>) {
-    let (area, response) = row(ui, shown.uri, around.current == shown.uri, offset);
+    let (area, response) = row(ui, shown.uri, shown.name, offset, around);
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
     let cover = shown.cover.and_then(&mut *around.cover);
     paint_cover(ui, cover, picture);
-    two_lines(ui, text, shown.name, shown.below);
-    let plays = play_button::over_cover(ui, &response, picture);
+    beside(ui, around.openness, |ui| {
+        two_lines(ui, text, shown.name, shown.below);
+    });
+    let plays = is_play_button(ui, &response, picture, around);
     if response.clicked() {
         let list = List {
             uri: shown.uri.to_owned(),
