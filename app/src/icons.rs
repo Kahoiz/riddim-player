@@ -32,6 +32,8 @@ pub enum Icon {
     Gear,
     Microphone,
     Search,
+    /// Open, or folded away.
+    Sidebar(bool),
     /// Filled, or only its outline.
     Heart(bool),
 }
@@ -119,6 +121,19 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         Icon::Gear => canvas.gear(),
         Icon::Microphone => canvas.microphone(),
         Icon::Search => canvas.magnifier(),
+        Icon::Sidebar(is_open) => {
+            canvas.line(&[
+                (-0.95, -0.75),
+                (0.95, -0.75),
+                (0.95, 0.75),
+                (-0.95, 0.75),
+                (-0.95, -0.85),
+            ]);
+            canvas.line(&[(-0.25, -0.75), (-0.25, 0.75)]);
+            if is_open {
+                canvas.block((-0.95, -0.75), (-0.25, 0.75), 0.0);
+            }
+        }
         Icon::Heart(is_filled) => canvas.heart(is_filled),
     }
 }

@@ -31,6 +31,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) -> f32 {
     let place = UiBuilder::new().max_rect(row).layout(from_the_right);
     let mut buttons = ui.new_child(place.id_salt("header"));
     app.options_button(&mut buttons);
+    app.side_panel_button(&mut buttons);
     divider(&mut buttons);
     app.queue_button(&mut buttons);
     app.lyrics_button(&mut buttons);

@@ -13,6 +13,7 @@ mod leaving;
 mod lyrics_page;
 mod options_page;
 mod queue_page;
+mod side_panel;
 mod undo;
 
 use std::{
@@ -1006,6 +1007,8 @@ impl App {
             }
             SongClick::AddTo(playlist) => self.request(Request::AddSong { playlist, song }),
             SongClick::AddToNew => {
+                // Its name is typed there.
+                self.fold_side_panel(false);
                 if let Err(error) = self.collection.start_playlist(vec![song]) {
                     log::error!("sidebar: {error:#}");
                 }
@@ -1021,7 +1024,7 @@ impl App {
 
     fn player(&mut self, ui: &mut Ui) {
         let Some(playback) = self.playback.clone() else {
-            if self.settings.record != Place::Off {
+            if self.record_place() != Place::Off {
                 ui.horizontal_centered(|ui| self.small_picture(ui));
             }
             return;
@@ -1041,11 +1044,11 @@ impl App {
 
     /// The record, or only the cover, beside the name of the song.
     fn small_picture(&mut self, ui: &mut Ui) {
-        if self.settings.record == Place::Sidebar {
+        if self.record_place() == Place::Sidebar {
             return;
         }
         let (area, _) = ui.allocate_exact_size(Vec2::splat(VINYL_SIZE), Sense::hover());
-        if self.settings.record == Place::Player {
+        if self.record_place() == Place::Player {
             self.record(ui, area);
             return;
         }
@@ -1246,9 +1249,7 @@ impl eframe::App for App {
         egui::Panel::bottom("player")
             .exact_size(PLAYER_HEIGHT)
             .show(ui, |ui| self.player(ui));
-        egui::Panel::left("playlists")
-            .exact_size(SIDEBAR_WIDTH)
-            .show(ui, |ui| self.sidebar(ui));
+        self.side_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.main_area(ui));
         self.open_after_one_click(&context);
         self.save_volume(&context);
@@ -1565,9 +1566,7 @@ mod tests {
                 egui::Panel::bottom("player")
                     .exact_size(PLAYER_HEIGHT)
                     .show(ui, |ui| app.player(ui));
-                egui::Panel::left("playlists")
-                    .exact_size(SIDEBAR_WIDTH)
-                    .show(ui, |ui| app.sidebar(ui));
+                app.side_panel(ui);
                 egui::CentralPanel::default().show(ui, |ui| app.main_area(ui));
                 app.open_after_one_click(&ui.ctx().clone());
                 app.save_volume(&ui.ctx().clone());
@@ -1747,6 +1746,44 @@ mod tests {
         window.click_sort();
         assert_eq!(window.songs(), "abcd");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_side_panel_folds_away_and_stays_so() {
+        let (store, mut window) = with_playlists("side-panel");
+        window.app.settings.record = Place::Sidebar;
+        let button = |window: &Window| {
+            let mut buttons = window.drawn(Vec2::splat(34.0));
+            buttons.retain(|button| button.top() < 40.0);
+            buttons.sort_by(|one, other| other.left().total_cmp(&one.left()));
+            buttons[1].center()
+        };
+        window.settle();
+        let title = window.find("l").unwrap();
+
+        window.click(button(&window));
+        window.settle();
+        assert_eq!(window.find("Two"), None);
+        assert!(window.find("l").unwrap().x < title.x - 200.0);
+        assert!(window.app.record_place() == Place::Player);
+        let mut again = Window::open(&store);
+        again.app.settings.record = Place::Sidebar;
+        assert!(again.app.settings.is_sidebar_folded);
+        assert_eq!(again.find("Albums"), None);
+
+        let context = window.context.clone();
+        window
+            .app
+            .obey_about(&context, named("l"), SongClick::AddToNew);
+        window.settle();
+        assert!(window.find("Two").is_some(), "to type the name");
+        window.click(button(&window));
+        window.settle();
+        window.click(button(&window));
+        window.settle();
+        assert_eq!(window.find("l"), Some(title));
+        assert!(window.app.record_place() == Place::Sidebar);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]
@@ -2789,8 +2826,8 @@ mod tests {
     }
 
     /// To the left of the options, in the top right corner.
-    const QUEUE_BUTTON: Pos2 = pos2(1008.0, 31.0);
-    const LYRICS_BUTTON: Pos2 = pos2(966.0, 31.0);
+    const QUEUE_BUTTON: Pos2 = pos2(966.0, 31.0);
+    const LYRICS_BUTTON: Pos2 = pos2(924.0, 31.0);
 
     #[test]
     fn the_lyrics_follow_the_song_and_a_click_on_a_line_goes_there() {
