@@ -39,7 +39,7 @@ pub struct Settings {
     pub shows_time_left: bool,
     pub sound: Sound,
     pub tone: Tone,
-    pub song_cache: CacheLimit,
+    pub song_cache_gigabytes: CacheLimit,
 }
 
 impl Default for Settings {
@@ -57,7 +57,7 @@ impl Default for Settings {
             shows_time_left: false,
             sound: Sound::default(),
             tone: Tone::default(),
-            song_cache: CacheLimit::default(),
+            song_cache_gigabytes: CacheLimit::default(),
         }
     }
 }

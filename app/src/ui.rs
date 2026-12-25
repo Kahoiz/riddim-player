@@ -147,6 +147,8 @@ pub struct App {
     sound_in_use: Sound,
     sound_devices: Vec<Device>,
     typed_key: TypedKey,
+    /// To type another limit. The one before counts until then.
+    song_cache_is_emptied: bool,
     /// What the smallest size of the window was last measured in.
     size_of_window: f32,
     account: Option<Account>,
@@ -203,7 +205,7 @@ impl App {
             volume,
             Wanted {
                 sound: settings.sound.clone(),
-                song_cache: settings.song_cache,
+                song_cache: settings.song_cache_gigabytes,
                 new_key: None,
             },
             settings.tone,
@@ -244,6 +246,7 @@ impl App {
             sound_in_use: settings.sound.clone(),
             sound_devices: Vec::new(),
             typed_key: TypedKey::default(),
+            song_cache_is_emptied: false,
             settings,
             size_of_window: 1.0,
             account: None,
@@ -312,6 +315,7 @@ impl App {
             sound_in_use: settings.sound.clone(),
             sound_devices: Vec::new(),
             typed_key: TypedKey::default(),
+            song_cache_is_emptied: false,
             settings,
             size_of_window: 1.0,
             account: None,
@@ -1503,7 +1507,6 @@ mod tests {
         queue::Queued,
         ratings::STARS,
         soloist::ApiKey,
-        song_cache::CacheLimit,
         sound::Normalization,
         switch,
         themes::{Accent, Theme},
@@ -2419,23 +2422,50 @@ mod tests {
     }
 
     #[test]
-    fn the_song_cache_is_limited_without_stopping_the_music() {
+    fn the_song_cache_takes_only_numbers_and_does_not_stop_the_music() {
         let root = std::env::temp_dir().join(format!("riddim-cache-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
         let mut window = Window::open(&store);
-        assert_eq!(window.app.settings.song_cache, CacheLimit::Gigabytes2);
         let _others = listen(&mut window.app);
         let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
         window.scroll(-600.0);
-        let place = window.find("5 GB").unwrap();
-        window.click(place);
+        let limit = |window: &Window| window.app.settings.song_cache_gigabytes.gigabytes();
+        assert_eq!(limit(&window), 2);
+
+        let field = window.find("2").unwrap();
+        window.click(field);
+        window.draw(vec![Input::Text("x".into())]);
+        assert_eq!(limit(&window), 2);
+        window.draw(vec![Input::Text("5".into())]);
         window.draw(Vec::new());
+        assert_eq!(limit(&window), 25);
+        window.draw(vec![Input::Text("0".into())]);
+        window.draw(Vec::new());
+        assert_eq!(limit(&window), 50, "that is the most");
+
+        let select_all = Input::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        window.draw(vec![select_all, Input::Text("e".into())]);
+        window.draw(Vec::new());
+        assert!(
+            window.find("50").is_none(),
+            "it can be emptied to type anew"
+        );
+        assert_eq!(limit(&window), 50);
+        window.click(field + vec2(0.0, 200.0));
+        window.draw(Vec::new());
+        assert!(window.find("50").is_some(), "the last one is back");
+
         assert!(!wanted.has_changed().unwrap(), "the music goes on");
-        assert_eq!(wanted.borrow().song_cache, CacheLimit::Gigabytes5);
-        let after = Window::open(&store).app.settings.song_cache;
-        assert_eq!(after, CacheLimit::Gigabytes5);
+        assert_eq!(wanted.borrow().song_cache.gigabytes(), 50);
+        assert_eq!(limit(&Window::open(&store)), 50);
         fs::remove_dir_all(root).unwrap();
     }
 
