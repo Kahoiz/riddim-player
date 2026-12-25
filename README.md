@@ -3,6 +3,9 @@
 A small, fast desktop player for Spotify Premium, for Windows and Mac. Written in
 Rust.
 
+The goal is a snappy app that never makes you sit and wait. Features that get in the
+way of that are left out.
+
 ![A playlist sorted by its star ratings, with a red marble record in the sidebar](docs/screenshots/playlist.png)
 
 | | |
@@ -45,7 +48,6 @@ Ratings and folders stay on your computer.
 | --- | --- | --- |
 | Memory while playing, with Soloist | about 61 MB; Spotify's own app uses about 1 GB while idle (916 to 1,116 MB) | Windows, in Task Manager |
 | Memory while playing, with Soloist | about 117 MB | Mac, M4 |
-| Click until the song is heard | 0.2 to 0.8 seconds | Windows |
 | Size of the program | 25 MB, and 23 MB for Soloist | Windows |
 
 Measured in December 2026, each on one computer.
