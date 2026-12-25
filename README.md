@@ -32,6 +32,7 @@ Ratings and folders stay on your computer. Spotify does not see them.
   mode.
 - **Equalizer**: ten bands and eight presets (Windows 11 only).
 - **Queue**: add, reorder and remove songs. Shuffle does not touch it.
+- **Shuffle**: truly random. Every order is equally likely, and each song plays once.
 - **Lyrics**: they follow the song. Click a line to jump to it.
 - **Resume**: Riddim opens with the last song, and with those before and after it.
 - **Media keys**: these and the media controls of the system work as usual.
