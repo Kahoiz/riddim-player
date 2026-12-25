@@ -1774,6 +1774,16 @@ mod tests {
             text == "One" && place.x > SIDEBAR_WIDTH && (place.y - glass.y).abs() < 5.0
         }));
         assert_eq!(field(&window), None);
+        let shortcut = window.find("Ctrl+F").unwrap();
+        assert!(shortcut.x > glass.x && (shortcut.y - glass.y).abs() < 5.0);
+
+        window.click(shortcut);
+        window.settle();
+        assert!(field(&window).is_some());
+        assert_eq!(window.find("Ctrl+F"), None);
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.settle();
+        assert_eq!(field(&window), None);
 
         window.click(glass);
         window.settle();
