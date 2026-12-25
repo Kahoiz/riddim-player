@@ -1,0 +1,79 @@
+# Tests and builds every pull request. A version tag, such as v0.1.0, also makes
+# a release.
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Riddim would otherwise update to the same release again and again.
+      - name: Compare the tag with the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" app/Cargo.toml
+      # The container writes as this user, which is not that of the runner.
+      - run: sudo chown -R 1000:1000 .
+      - run: docker compose build
+      - run: docker compose run --rm -T -w /app/app rust cargo fmt --check
+      - run: docker compose run --rm -T -w /app/app rust cargo clippy --locked --all-targets -- -D warnings
+      - run: docker compose run --rm -T -w /app/app rust cargo test --locked
+      - run: docker compose run --rm -T -w /app/app rust cargo build --locked --release --target x86_64-pc-windows-gnu
+      - name: List the licences of the libraries
+        run: docker compose run --rm -T -w /app/app rust ./licences.sh
+      - name: Package
+        run: |
+          mkdir "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP/release"
+          app="$GITHUB_WORKSPACE/app"
+          zip -j Riddim-Windows.zip "$app/target/x86_64-pc-windows-gnu/release/riddim.exe"
+          cp "$app/target/licences.txt" licences.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same as in the Dockerfile.
+      - run: rustup toolchain install 1.98 --profile minimal && rustup default 1.98
+      - run: cd app && cargo test --locked
+      - run: mac/package.sh
+      - run: ditto -c -k --keepParent app/target/Riddim.app Riddim-Mac.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: Riddim-Mac.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    # Not the Mac app, until it has been tried.
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" Riddim-Windows.zip licences.txt --verify-tag --generate-notes --title "Riddim ${TAG#v}"
