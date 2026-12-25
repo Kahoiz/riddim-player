@@ -18,7 +18,7 @@ use crate::{
     },
     folders::Folder,
     icons::{self, Icon},
-    liking::{self, Joy},
+    liking::{self, Goal, Joy},
     model::{LIKED_SONGS, List, Playlist},
     motion, play_button,
     widgets::{
@@ -40,8 +40,8 @@ const TAB_ICON: f32 = 17.0;
 const TAB_LINE: f32 = 2.0;
 /// In front of the tabs, for the button that folds the panel.
 const BUTTON_WIDTH: f32 = 36.0;
-/// From the top of a tab.
-const TAB_HEART: f32 = 3.0;
+/// From the bottom of a tab, clear of its name.
+const TAB_HEART: f32 = 2.0;
 /// The tabs are about as wide as their names: of all, and of the rest.
 const PLAYLISTS_TAB: f32 = 0.38;
 const ALBUMS_TAB: f32 = 0.45;
@@ -161,7 +161,7 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
         (around.request)(Request::Like { song, liked: true });
     }
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
-    let joy = liking::show(ui, area, picture.center());
+    let joy = liking::show(ui, Goal::LikedSongs, area, picture.center());
     let offset = joy.offset + collection.shake(ui, LIKED_SONGS);
     let (picture, text) = (picture.translate(offset), text.translate(offset));
     let tile = accent(ui).gamma_multiply(0.2);
@@ -561,31 +561,39 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
     let podcasts = line(3.0).lerp_towards(&podcasts, openness);
 
     let shown = collection.tab();
-    // The liked songs are out of sight, so this stands in for them.
-    let above_name = playlists.center_top() + vec2(0.0, TAB_HEART);
-    let joy = if shown == Tab::Playlists {
-        Joy::default()
-    } else {
-        liking::show(ui, playlists, above_name)
-    };
-    joy.paint_heart(ui, above_name);
     let place = match shown {
         Tab::Playlists => playlists,
         Tab::Albums => albums,
         Tab::Podcasts => podcasts,
     };
     paint_tab_line(ui, place, openness);
-    for (tab, icon, name, place) in [
+    for (tab, icon, name, place, goal) in [
         (
             Tab::Playlists,
             Icon::Playlists,
             "Playlists",
-            playlists.translate(joy.offset),
+            playlists,
+            Goal::LikedSongs,
         ),
-        (Tab::Albums, Icon::Albums, "Albums", albums),
-        (Tab::Podcasts, Icon::Podcasts, "Podcasts", podcasts),
+        (Tab::Albums, Icon::Albums, "Albums", albums, Goal::Albums),
+        (
+            Tab::Podcasts,
+            Icon::Podcasts,
+            "Podcasts",
+            podcasts,
+            Goal::Podcasts,
+        ),
     ] {
         let is_shown = shown == tab;
+        let below_name = place.center_bottom() + vec2(0.0, TAB_HEART);
+        // The liked songs have a row of their own, when that is in sight.
+        let joy = if is_shown && goal == Goal::LikedSongs {
+            Joy::default()
+        } else {
+            liking::show(ui, goal, place, below_name)
+        };
+        joy.paint_heart(ui, below_name);
+        let place = place.translate(joy.offset);
         let response = tab_at(ui, place, icon, name, is_shown, openness);
         // Neither can be dropped on an album or a podcast.
         let is_drop_coming = response.dnd_hover_payload::<DraggedSong>().is_some()

@@ -1,6 +1,8 @@
 //! Things glide to a new place instead of jumping there, and pages come into
 //! view instead of popping in.
 
+use std::f32::consts::PI;
+
 use eframe::egui::{Context, Id, emath::easing, style::ScrollAnimation};
 
 /// Slow enough to follow, short enough not to wait for.
@@ -88,6 +90,31 @@ pub fn glide(context: &Context, id: Id, place: f32) -> f32 {
         context.request_repaint();
     }
     offset
+}
+
+pub fn start_beat(context: &Context, id: Id) {
+    let now = context.input(|input| input.time);
+    context.data_mut(|data| data.insert_temp(beat_id(id), now));
+    context.request_repaint();
+}
+
+/// From 0 to 1 and back, once after it was started.
+pub fn beat(context: &Context, id: Id) -> f32 {
+    let Some(since) = context.data(|data| data.get_temp::<f64>(beat_id(id))) else {
+        return 0.0;
+    };
+    let now = context.input(|input| input.time);
+    let progress = progress((now - since) as f32, pace(context));
+    if progress >= 1.0 {
+        context.data_mut(|data| data.remove::<f64>(beat_id(id)));
+        return 0.0;
+    }
+    context.request_repaint();
+    (progress * PI).sin()
+}
+
+fn beat_id(id: Id) -> Id {
+    id.with("beat")
 }
 
 /// 0 when `id` is first drawn, then up to 1.
