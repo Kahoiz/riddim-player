@@ -8,7 +8,7 @@ use eframe::egui::{
     Rect, RichText, Sense, TextEdit, Ui, UiBuilder, lerp, vec2,
 };
 
-use super::{App, Page, SEARCH, TYPING_PAUSE, divider};
+use super::{App, Page, TYPING_PAUSE, divider, is_search};
 use crate::{
     icons::{self, Icon},
     sidebar::select_all,
@@ -62,7 +62,7 @@ impl App {
     fn search_button(&mut self, ui: &mut Ui) {
         let field = Id::unique("search");
         let is_focused = ui.memory(|memory| memory.has_focus(field));
-        let has_results = matches!(&self.page, Page::Songs(list) if list.uri.starts_with(SEARCH));
+        let has_results = matches!(&self.page, Page::Songs(list) if is_search(&list.uri));
         let was_open = is_focused || has_results || self.search.due.is_some();
 
         let opened = ui

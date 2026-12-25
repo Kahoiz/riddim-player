@@ -180,12 +180,17 @@ impl Collection {
 
     /// Without those the user no longer has in Spotify.
     pub fn playlists_in(&self, folder: &Folder) -> Vec<&Playlist> {
-        let playlist = |uri: &String| self.playlists.iter().find(|it| it.uri == *uri);
+        let playlist = |uri: &String| self.playlist(uri);
         folder.items.iter().filter_map(playlist).collect()
     }
 
     pub fn albums(&self) -> &[Album] {
         &self.albums
+    }
+
+    /// One of the user's.
+    pub fn playlist(&self, uri: &str) -> Option<&Playlist> {
+        self.playlists.iter().find(|playlist| playlist.uri == uri)
     }
 
     /// One the user has saved.

@@ -1,7 +1,6 @@
 //! The window. Every click changes the screen in the same frame; the worker
 //! catches up behind it.
 
-mod album_page;
 mod arrival;
 mod artist_page;
 mod columns;
@@ -10,6 +9,7 @@ mod header;
 mod heart;
 mod history;
 mod leaving;
+mod list_page;
 mod lyrics_page;
 mod options_page;
 mod queue_page;
@@ -61,7 +61,7 @@ use crate::{
     sidebar, slider,
     soloist::Wanted,
     sound::{Device, Sound},
-    spotify::{is_album, is_artist},
+    spotify::is_artist,
     stars,
     store::Store,
     vinyl::{Place, Vinyl},
@@ -120,6 +120,8 @@ pub struct App {
     artist_pages: ArtistPages,
     /// By album, for those opened without being saved.
     opened_albums: HashMap<String, Album>,
+    /// Playlists of others that a search has led to.
+    found_playlists: HashMap<String, Playlist>,
     search: Search,
     /// The buttons are beside it.
     name_ends_at: f32,
@@ -225,6 +227,7 @@ impl App {
             found_entrance: None,
             artist_pages: ArtistPages::default(),
             opened_albums: HashMap::new(),
+            found_playlists: HashMap::new(),
             search: Search::default(),
             name_ends_at: 0.0,
             tracks: Vec::new(),
@@ -294,6 +297,7 @@ impl App {
             found_entrance: None,
             artist_pages: ArtistPages::default(),
             opened_albums: HashMap::new(),
+            found_playlists: HashMap::new(),
             search: Search::default(),
             name_ends_at: 0.0,
             tracks,
@@ -517,6 +521,10 @@ impl App {
                         found.playlists =
                             self.collection.with_own_playlists(query, found.playlists);
                     }
+                    for playlist in &found.playlists {
+                        self.found_playlists
+                            .insert(playlist.uri.clone(), playlist.clone());
+                    }
                     if self.found.is_empty() {
                         self.found_entrance = Some(Entrance::new(Way::AtOnce));
                     }
@@ -724,11 +732,11 @@ impl App {
     }
 
     fn songs_heading(&mut self, ui: &mut Ui, list: &List) {
-        if !is_album(&list.uri) {
+        if is_artist(&list.uri) || is_search(&list.uri) {
             header::name_row(ui, self.name_ends_at, |ui| self.name_of_list(ui, list));
             return;
         }
-        self.album_heading(ui, list);
+        self.list_heading(ui, list);
     }
 
     fn name_of_list(&mut self, ui: &mut Ui, list: &List) {
@@ -740,10 +748,8 @@ impl App {
             ui.multiply_opacity(self.artist_pages.heading_opacity());
         }
         header::name(ui, &list.name);
-        if is_artist(&list.uri) || is_album(&list.uri) {
-            return;
-        }
-        if !matches!(self.arrival, Arrival::Awaited) || self.search.running {
+        let is_known = !matches!(self.arrival, Arrival::Awaited) || self.search.running;
+        if is_search(&list.uri) && is_known {
             ui.weak(self.summary());
         }
     }
@@ -1457,6 +1463,10 @@ fn saved_volume(store: &Store) -> Option<u8> {
     store.read(VOLUME).filter(|volume| *volume <= 100)
 }
 
+fn is_search(list: &str) -> bool {
+    list.starts_with(SEARCH)
+}
+
 fn uris_of(songs: &[Track]) -> HashSet<String> {
     songs.iter().map(|song| song.uri.clone()).collect()
 }
@@ -1808,7 +1818,7 @@ mod tests {
         buttons.sort_by(|one, other| one.left().total_cmp(&other.left()));
         let glass = buttons[0].center();
         assert!(window.texts.iter().any(|(text, place)| {
-            text == "One" && place.x > SIDEBAR_WIDTH && (place.y - glass.y).abs() < 5.0
+            text == "One" && place.x > SIDEBAR_WIDTH && place.y > glass.y
         }));
         assert_eq!(field(&window), None);
         let shortcut = window.find("Ctrl+F").unwrap();
@@ -2250,9 +2260,7 @@ mod tests {
             ..Track::default()
         };
         let songs = [song];
-        for list in ["spotify:album:new", "playlist"] {
-            store.write(list, &songs).unwrap();
-        }
+        store.write("spotify:album:new", &songs).unwrap();
         let mut window = Window::open(&store);
         let (mut asked, events) = listen(&mut window.app);
         let mut covers = move || -> Vec<String> {
@@ -2269,9 +2277,8 @@ mod tests {
                 name: "Name".into(),
             }));
             window.settle();
-            window.drawn(Vec2::splat(album_page::COVER_SIZE))
+            window.drawn(Vec2::splat(list_page::COVER_SIZE))
         };
-        assert_eq!(open(&mut window, "playlist"), [], "only albums have one");
         let cover = open(&mut window, "spotify:album:new")[0];
         assert!(cover.bottom() < window.find("Hit").unwrap().y);
         assert_eq!(covers(), ["small"]);
@@ -2289,6 +2296,65 @@ mod tests {
         assert!(window.find("22 June 1971 · 1 song").is_some());
         assert_eq!(window.find("Name"), Some(still));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_playlist_shows_its_picture_above_the_songs() {
+        let (store, mut window) = with_playlists("playlist-picture");
+        let (mut asked, mut commands, events) = listen_to_all(&mut window.app);
+        let playlist = |uri: &str, covers: &[&str], owner: Option<&str>| Playlist {
+            uri: uri.into(),
+            name: uri.to_uppercase(),
+            covers: covers.iter().map(|id| (*id).to_owned()).collect(),
+            owner: owner.map(str::to_owned),
+            ..Playlist::default()
+        };
+        let small = |digit: &str| format!("ab67616d00004851{}", digit.repeat(24));
+        let large = |digit: &str| format!("ab67616d00001e02{}", digit.repeat(24));
+        let four = ["1", "2", "3", "4"].map(small);
+        let four = four.each_ref().map(String::as_str);
+        let own = vec![playlist("one", &four, None), playlist("two", &[], None)];
+        events.send(Event::Playlists(own)).unwrap();
+        window.app.search.text = "blue".into();
+        window.app.search();
+        let found = Found {
+            playlists: vec![playlist("theirs", &["wide"], Some("Ella"))],
+            ..Found::default()
+        };
+        let list = "search:blue".to_owned();
+        events.send(Event::Found { list, found }).unwrap();
+        window.settle();
+
+        let picture = Vec2::splat(list_page::COVER_SIZE);
+        assert_eq!(window.drawn(picture), [], "not above search results");
+        let mut open = |window: &mut Window, uri: &str| -> Vec<String> {
+            while asked.try_recv().is_ok() {}
+            window.app.open(Page::Songs(List {
+                uri: uri.into(),
+                name: uri.to_uppercase(),
+            }));
+            window.settle();
+            assert_eq!(window.drawn(picture).len(), 1, "{uri}");
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Cover(id) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(open(&mut window, "one"), ["1", "2", "3", "4"].map(large));
+        assert!(window.find("6 songs").is_some());
+        window.click(window.drawn(picture)[0].center());
+        assert_eq!(played(&mut commands), [], "only its button plays");
+        window.click(window.drawn(picture)[0].max - Vec2::splat(28.0));
+        assert_eq!(played(&mut commands), [("abcdef".to_owned(), 0)]);
+        assert!(open(&mut window, "two").is_empty());
+        assert!(open(&mut window, LIKED_SONGS).is_empty());
+
+        store.write("theirs", &[named("x")]).unwrap();
+        open(&mut window, "theirs");
+        assert!(window.find("Ella · 1 song").is_some());
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]

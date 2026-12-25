@@ -1,31 +1,36 @@
-//! The top of the page of an album: its cover, and next to it when it came out
-//! and who else is on it.
+//! The top of the page of a playlist or an album: its picture, and next to it
+//! what there is to know about it.
 
 use eframe::egui::{
-    Align, Align2, FontId, Id, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, CornerRadius, FontId, Id, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+    pos2, vec2,
 };
 
 use super::{App, Page, ROW_PADDING, arrival::Arrival, cover, header};
 use crate::{
+    covers::large_version,
+    icons::{self, Icon},
     links::{self, Pointed},
-    model::{Album, List, Track},
+    model::{Album, LIKED_SONGS, List, Playlist, Track},
     play_button,
-    widgets::{is_fully_shown, one_line, paint_cover},
+    spotify::is_album,
+    widgets::{accent, is_fully_shown, one_line, paint_cover, quarters},
 };
 
 pub(super) const COVER_SIZE: f32 = 140.0;
 const NAME_HEIGHT: f32 = 36.0;
 const FACT_HEIGHT: f32 = 22.0;
 const FACT_SIZE: f32 = 13.0;
+const HEART_SIZE: f32 = 56.0;
 
 impl App {
-    pub(super) fn album_heading(&mut self, ui: &mut Ui, album: &List) {
+    pub(super) fn list_heading(&mut self, ui: &mut Ui, list: &List) {
         let size = vec2(ui.available_width(), COVER_SIZE);
         let (area, _) = ui.allocate_exact_size(size, Sense::hover());
         // In line with the covers of the songs.
         let corner = area.min + vec2(ROW_PADDING, 0.0);
         let picture = Rect::from_min_size(corner, Vec2::splat(COVER_SIZE));
-        self.album_cover(ui, &album.uri, picture);
+        self.list_picture(ui, list, picture);
 
         // Every line has its place, so that nothing moves when more is known.
         let height = NAME_HEIGHT + 2.0 * FACT_HEIGHT;
@@ -42,17 +47,20 @@ impl App {
         let place = UiBuilder::new()
             .max_rect(line(0.0, NAME_HEIGHT))
             .layout(Layout::left_to_right(Align::Center));
-        self.name_of_list(&mut ui.new_child(place), album);
-        let released = self
-            .known_album(&album.uri)
-            .and_then(|album| album.released);
-        let mut facts: Vec<String> = released.iter().map(ToString::to_string).collect();
+        self.name_of_list(&mut ui.new_child(place), list);
+        let mut facts = Vec::new();
+        if let Some(released) = self.known_album(&list.uri).and_then(|it| it.released) {
+            facts.push(released.to_string());
+        }
+        let owner = self.known_playlist(&list.uri);
+        let owner = owner.and_then(|playlist| playlist.owner.clone());
+        facts.extend(owner.filter(|owner| !owner.is_empty()));
         if !matches!(self.arrival, Arrival::Awaited) {
             facts.push(self.summary());
         }
         let facts = RichText::new(facts.join(" · ")).size(FACT_SIZE).weak();
         one_line(ui, line(NAME_HEIGHT, FACT_HEIGHT), facts);
-        self.featured_artists(ui, album, line(NAME_HEIGHT + FACT_HEIGHT, FACT_HEIGHT));
+        self.featured_artists(ui, list, line(NAME_HEIGHT + FACT_HEIGHT, FACT_HEIGHT));
     }
 
     fn known_album(&self, uri: &str) -> Option<&Album> {
@@ -60,24 +68,56 @@ impl App {
         saved.or_else(|| self.opened_albums.get(uri))
     }
 
-    /// The small cover of its songs fills in until the large one is here.
-    fn album_cover(&mut self, ui: &mut Ui, album: &str, area: Rect) {
-        let id = Id::unique("album cover");
-        let response = ui.interact(area, id, Sense::click());
-        let large = self.known_album(album);
-        let large = large.and_then(|album| album.large_cover.clone());
-        let small = self.tracks.first().and_then(|track| track.cover.as_ref());
-        let large = cover(&mut self.covers, &self.worker, large.as_deref());
+    pub(super) fn known_playlist(&self, uri: &str) -> Option<&Playlist> {
+        let own = self.collection.playlist(uri);
+        own.or_else(|| self.found_playlists.get(uri))
+    }
+
+    fn list_picture(&mut self, ui: &mut Ui, list: &List, area: Rect) {
+        let response = ui.interact(area, Id::unique("picture"), Sense::click());
+        if list.uri == LIKED_SONGS {
+            let tile = accent(ui).gamma_multiply(0.2);
+            ui.painter().rect_filled(area, CornerRadius::same(3), tile);
+            icons::paint(
+                ui.painter(),
+                Icon::Heart(true),
+                area,
+                HEART_SIZE,
+                accent(ui),
+            );
+        } else if is_album(&list.uri) {
+            let large = self.known_album(&list.uri);
+            let large = large.and_then(|album| album.large_cover.clone());
+            let small = self.tracks.first().and_then(|track| track.cover.clone());
+            self.large_cover(ui, small.as_deref(), large.as_deref(), area);
+        } else {
+            let covers = self.known_playlist(&list.uri);
+            let covers = covers.map_or_else(Vec::new, |playlist| playlist.covers.clone());
+            if let [_, _, _, _] = covers.as_slice() {
+                for (id, area) in covers.iter().zip(quarters(area)) {
+                    self.large_cover(ui, Some(id), large_version(id).as_deref(), area);
+                }
+            } else {
+                let id = covers.first().map(String::as_str);
+                let large = id.and_then(large_version);
+                self.large_cover(ui, id, large.as_deref(), area);
+            }
+        }
+        if play_button::in_corner(ui, &response, area) && response.clicked() {
+            self.play(0);
+        }
+    }
+
+    /// The small one fills in until the large one is here.
+    fn large_cover(&mut self, ui: &Ui, small: Option<&str>, large: Option<&str>, area: Rect) {
+        let large = cover(&mut self.covers, &self.worker, large);
         let is_large_there = large.is_some_and(|large| is_fully_shown(ui, large));
         if !is_large_there {
-            let small = cover(&mut self.covers, &self.worker, small.map(String::as_str));
+            let small = cover(&mut self.covers, &self.worker, small);
             paint_cover(ui, small, area);
         }
         if large.is_some() {
             paint_cover(ui, large, area);
-        }
-        if play_button::in_corner(ui, &response, area) && response.clicked() {
-            self.play(0);
         }
     }
 

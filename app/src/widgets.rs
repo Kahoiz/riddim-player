@@ -88,16 +88,21 @@ pub fn paint_covers(
     area: Rect,
     cover: &mut dyn FnMut(&str) -> Option<TextureId>,
 ) {
-    let [first, second, third, fourth] = covers else {
+    let [_, _, _, _] = covers else {
         paint_cover(ui, covers.first().and_then(|id| cover(id)), area);
         return;
     };
-    let (top, bottom) = area.split_top_bottom_at_fraction(0.5);
-    for (half, left, right) in [(top, first, second), (bottom, third, fourth)] {
-        let (left_area, right_area) = half.split_left_right_at_fraction(0.5);
-        paint_cover(ui, cover(left), left_area);
-        paint_cover(ui, cover(right), right_area);
+    for (id, quarter) in covers.iter().zip(quarters(area)) {
+        paint_cover(ui, cover(id), quarter);
     }
+}
+
+/// Where the covers of a collage lie, in the order they are read.
+pub fn quarters(area: Rect) -> [Rect; 4] {
+    let (top, bottom) = area.split_top_bottom_at_fraction(0.5);
+    let (first, second) = top.split_left_right_at_fraction(0.5);
+    let (third, fourth) = bottom.split_left_right_at_fraction(0.5);
+    [first, second, third, fourth]
 }
 
 /// Covers fade in when they are first drawn.
