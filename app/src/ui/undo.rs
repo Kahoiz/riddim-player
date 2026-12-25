@@ -1,13 +1,14 @@
-//! Offers to put a song back that was just removed from a playlist.
+//! Offers to put back a song that was just removed from a playlist, or playlists
+//! that were just deleted.
 
 use eframe::egui::{
     Align2, Area, Context, Frame, Id, Label, Order, RichText, TextWrapMode, Ui, pos2,
 };
 
-use super::{App, PLAYER_HEIGHT};
+use super::{App, PLAYER_HEIGHT, Page};
 use crate::{
-    model::{List, Track},
-    motion,
+    model::{List, Playlist, Track},
+    motion::{self, Way},
     widgets::{accent, pressed},
     worker::Request,
 };
@@ -18,11 +19,40 @@ const ABOVE_PLAYER: f32 = 14.0;
 const LONGEST_TEXT: f32 = 360.0;
 
 pub(super) struct Removed {
-    playlist: List,
-    song: Track,
-    /// Where it was on screen.
-    index: usize,
+    what: What,
+    id: Id,
     since: f64,
+}
+
+enum What {
+    Song {
+        playlist: List,
+        song: Box<Track>,
+        /// Where it was on screen.
+        index: usize,
+    },
+    Playlists(Vec<(usize, Playlist)>),
+}
+
+impl Removed {
+    fn new(context: &Context, what: What) -> Self {
+        let since = context.input(|input| input.time);
+        Self {
+            what,
+            id: Id::unique(("undo", since.to_bits())),
+            since,
+        }
+    }
+
+    fn told(&self) -> String {
+        match &self.what {
+            What::Song { song, .. } => format!("Removed \"{}\"", song.title),
+            What::Playlists(deleted) => match deleted.as_slice() {
+                [(_, playlist)] => format!("Deleted \"{}\"", playlist.name),
+                deleted => format!("Deleted {} playlists", deleted.len()),
+            },
+        }
+    }
 }
 
 impl App {
@@ -37,22 +67,38 @@ impl App {
             playlist: playlist.uri.clone(),
             song: song.uri.clone(),
         });
-        self.removed = Some(Removed {
+        let what = What::Song {
             playlist: playlist.clone(),
-            song,
+            song: Box::new(song),
             index,
-            since: context.input(|input| input.time),
-        });
+        };
+        self.removed = Some(Removed::new(context, what));
+    }
+
+    /// They are gone from the sidebar already.
+    fn delete_playlists(&mut self, context: &Context, deleted: Vec<(usize, Playlist)>) {
+        let uris: Vec<String> = deleted.iter().map(|(_, it)| it.uri.clone()).collect();
+        if uris.iter().any(|uri| self.page.shows(uri)) {
+            self.turn_to(Page::Songs(List::liked_songs()), Way::AtOnce);
+        }
+        self.request(Request::DeletePlaylists(uris));
+        self.removed = Some(Removed::new(context, What::Playlists(deleted)));
+        context.request_repaint();
     }
 
     pub(super) fn offer_undo(&mut self, context: &Context) {
+        let deleted = self.collection.take_deleted();
+        if !deleted.is_empty() {
+            self.delete_playlists(context, deleted);
+        }
         let side_panel = self.side_panel_width(context);
         let Some(removed) = &mut self.removed else {
             return;
         };
         let now = context.input(|input| input.time);
         let is_offered = now - removed.since < OFFERED_FOR;
-        let id = Id::unique(("undo", &removed.playlist.uri, &removed.song.uri));
+        let id = removed.id;
+        let told = removed.told();
         let opacity = context.animate_bool(id.with("stays"), is_offered);
         if !is_offered && opacity == 0.0 {
             self.removed = None;
@@ -72,9 +118,7 @@ impl App {
             .show(context, |ui| {
                 ui.multiply_opacity(opacity * motion::fade_in(context, id.with("comes")));
                 Frame::popup(ui.style())
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| offer(ui, &removed.song.title)).inner
-                    })
+                    .show(ui, |ui| ui.horizontal(|ui| offer(ui, told)).inner)
                     .inner
             });
         // It does not go away from under the pointer.
@@ -83,35 +127,47 @@ impl App {
         }
         context.request_repaint_after_secs((removed.since + OFFERED_FOR - now).max(0.0) as f32);
         if offer.inner {
-            self.undo_remove();
+            self.undo();
         }
     }
 
     /// Shown at once. The worker tells when Spotify does not agree.
-    fn undo_remove(&mut self) {
+    fn undo(&mut self) {
         let Some(removed) = self.removed.take() else {
             return;
         };
-        let list = removed.playlist.uri;
-        if self.page.shows(&list) && self.position_of(&removed.song.uri).is_none() {
+        match removed.what {
+            What::Song {
+                playlist,
+                song,
+                index,
+            } => self.put_song_back(playlist.uri, *song, index),
+            What::Playlists(deleted) => {
+                self.collection.put_back(deleted);
+                self.request(Request::RestorePlaylists);
+            }
+        }
+    }
+
+    fn put_song_back(&mut self, list: String, song: Track, index: usize) {
+        if self.page.shows(&list) && self.position_of(&song.uri).is_none() {
             let mut tracks = std::mem::take(&mut self.tracks);
-            tracks.insert(removed.index.min(tracks.len()), removed.song.clone());
+            tracks.insert(index.min(tracks.len()), song.clone());
             self.arrange(&list, &mut tracks);
             self.tracks = tracks;
             self.selected = None;
         }
         self.request(Request::PutBack {
             playlist: list,
-            song: removed.song,
+            song,
         });
     }
 }
 
 /// Gives whether it is accepted.
-fn offer(ui: &mut Ui, title: &str) -> bool {
+fn offer(ui: &mut Ui, told: String) -> bool {
     ui.scope(|ui| {
         ui.set_max_width(LONGEST_TEXT);
-        let told = format!("Removed \"{title}\"");
         ui.add(Label::new(told).wrap_mode(TextWrapMode::Truncate));
     });
     let undo = ui.button(RichText::new("Undo").color(accent(ui)));

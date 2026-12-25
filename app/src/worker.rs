@@ -79,6 +79,9 @@ pub enum Request {
         name: String,
         songs: Vec<String>,
     },
+    DeletePlaylists(Vec<String>),
+    /// After they were deleted.
+    RestorePlaylists,
     AddSong {
         playlist: String,
         song: String,
@@ -244,6 +247,7 @@ impl Worker {
                         cover_downloads: Semaphore::new(COVER_DOWNLOADS),
                         playlist_changes: Mutex::new(()),
                         last_removal: Mutex::new(None),
+                        last_deleted: Mutex::new(Vec::new()),
                         playlist_reads: Mutex::new(()),
                         liked_songs: Mutex::new(()),
                         likes_under_way: AtomicUsize::new(0),
@@ -325,6 +329,8 @@ struct Library {
     /// One at a time, as each builds on the playlist as it is.
     playlist_changes: Mutex<()>,
     last_removal: Mutex<Option<Removal>>,
+    /// Where the playlists that were deleted last had been.
+    last_deleted: Mutex<Vec<Place>>,
     /// One at a time, so that the newest answer is shown last.
     playlist_reads: Mutex<()>,
     /// Held to read or change them, so that neither misses the other.
@@ -385,6 +391,8 @@ impl Library {
             Request::List(uri) => self.list(uri).await,
             Request::Search { list, query } => self.search(list, query).await,
             Request::CreatePlaylist { name, songs } => self.create_playlist(name, songs).await,
+            Request::DeletePlaylists(playlists) => self.delete_playlists(playlists).await,
+            Request::RestorePlaylists => self.restore_playlists().await,
             Request::AddSong { playlist, song } => self.add_song(playlist, song).await,
             Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
@@ -583,6 +591,42 @@ impl Library {
     }
 
     /// Refuses a song the playlist already has.
+    async fn delete_playlists(&self, playlists: &[String]) -> Result<()> {
+        let delete = async {
+            // If it fails, there is nothing to put back.
+            let mut last = self.last_deleted.lock().await;
+            last.clear();
+            *last = self.spotify.delete_playlists(playlists).await?;
+            Ok(())
+        };
+        if let Err(error) = self.change(delete).await {
+            self.show_saved_playlists();
+            return Err(error.context(Failed("Nothing was deleted.")));
+        }
+        self.playlists().await
+    }
+
+    async fn restore_playlists(&self) -> Result<()> {
+        let restore = async {
+            let places = std::mem::take(&mut *self.last_deleted.lock().await);
+            if places.is_empty() {
+                return Ok(());
+            }
+            self.spotify.restore_playlists(&places).await
+        };
+        if let Err(error) = self.change(restore).await {
+            self.show_saved_playlists();
+            return Err(error.context(Failed("The playlists were not put back.")));
+        }
+        self.playlists().await
+    }
+
+    fn show_saved_playlists(&self) {
+        if let Some(saved) = self.store.read(PLAYLISTS) {
+            self.events.send(Event::Playlists(saved));
+        }
+    }
+
     async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
         let is_added = self
             .change(self.add_missing(playlist, song))
@@ -638,9 +682,7 @@ impl Library {
             let Some(removal) = last.take_if(is_it) else {
                 return Ok(());
             };
-            self.spotify
-                .put_back(playlist, &song.uri, &removal.places)
-                .await?;
+            self.spotify.put_back(playlist, &removal.places).await?;
             let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
             saved.insert(removal.index.min(saved.len()), song.clone());
             self.store.write(playlist, &saved)

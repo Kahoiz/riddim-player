@@ -40,9 +40,10 @@ use crate::{
     search,
 };
 
-/// Of a song in a playlist.
+/// Of a song in a playlist, or of a playlist among those of the user.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
+    uri: String,
     index: usize,
     /// In milliseconds since 1970, if Spotify knows.
     added_at: Option<i64>,
@@ -487,12 +488,55 @@ impl Spotify {
             .context("naming the new playlist")?;
 
         // Last, so that a playlist that failed halfway is never listed.
+        self.change_playlists(|_| vec![add_first(created.uri())])
+            .await
+            .context("adding the new playlist to your playlists")
+    }
+
+    /// Spotify's own apps delete a playlist the same way: it still exists, but is
+    /// no longer among those of the user. Gives where they were.
+    pub async fn delete_playlists(&self, playlists: &[String]) -> Result<Vec<Place>> {
+        let places = places_of(playlists, &self.all_playlist_items().await?);
+        self.change_playlists(|_| playlists.iter().map(|uri| remove(uri)).collect())
+            .await
+            .context("deleting playlists")?;
+        Ok(places)
+    }
+
+    pub async fn restore_playlists(&self, places: &[Place]) -> Result<()> {
+        self.change_playlists(|length| put_back(places, length))
+            .await
+            .context("putting playlists back")
+    }
+
+    /// With the folders of Spotify's own apps, which count for the places.
+    async fn all_playlist_items(&self) -> Result<Vec<Item>> {
+        let session = self.session().await?;
+        let mut items = Vec::new();
+        loop {
+            let body = session
+                .spclient()
+                .get_rootlist(items.len(), Some(LIST_PAGE_SIZE))
+                .await
+                .context("reading your playlists")?;
+            let mut page = SelectedListContent::parse_from_bytes(&body)?;
+            let added = std::mem::take(&mut page.contents.mut_or_insert_default().items);
+            let is_last = added.is_empty();
+            items.extend(added);
+            if is_last || items.len() >= page.length() as usize {
+                return Ok(items);
+            }
+        }
+    }
+
+    /// `changes` gets the length of the list of playlists.
+    async fn change_playlists(&self, changes: impl FnOnce(usize) -> Vec<Op>) -> Result<()> {
+        let session = self.session().await?;
         let body = session.spclient().get_rootlist(0, Some(1)).await?;
         let list = SelectedListContent::parse_from_bytes(&body)?;
         let endpoint = format!("/playlist/v2/user/{}/rootlist", session.username());
-        self.change(&endpoint, list.revision(), vec![add_first(created.uri())])
-            .await
-            .context("adding the new playlist to your playlists")
+        let changes = changes(list.length() as usize);
+        self.change(&endpoint, list.revision(), changes).await
     }
 
     pub async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
@@ -503,15 +547,16 @@ impl Spotify {
 
     /// Every copy of it. Gives where they were.
     pub async fn remove_song(&self, playlist: &str, song: &str) -> Result<Vec<Place>> {
-        let places = places_of(song, &self.playlist_items(playlist).await?);
+        let songs = [song.to_owned()];
+        let places = places_of(&songs, &self.playlist_items(playlist).await?);
         self.change_playlist(playlist, |_| vec![remove(song)])
             .await
             .context("removing the song from the playlist")?;
         Ok(places)
     }
 
-    pub async fn put_back(&self, playlist: &str, song: &str, places: &[Place]) -> Result<()> {
-        self.change_playlist(playlist, |length| put_back(song, places, length))
+    pub async fn put_back(&self, playlist: &str, places: &[Place]) -> Result<()> {
+        self.change_playlist(playlist, |length| put_back(places, length))
             .await
             .context("putting the song back in the playlist")
     }
@@ -705,27 +750,29 @@ fn add_first(playlist: &str) -> Op {
     op
 }
 
-fn places_of(song: &str, items: &[Item]) -> Vec<Place> {
+/// In order.
+fn places_of(uris: &[String], items: &[Item]) -> Vec<Place> {
     items
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.uri() == song)
+        .filter(|(_, item)| uris.iter().any(|uri| uri == item.uri()))
         .map(|(index, item)| Place {
+            uri: item.uri().to_owned(),
             index,
             added_at: item.attributes.timestamp,
         })
         .collect()
 }
 
-/// `length` is that of the playlist now, which may have changed meanwhile.
-fn put_back(song: &str, places: &[Place], length: usize) -> Vec<Op> {
+/// `length` is that of the list now, which may have changed meanwhile.
+fn put_back(places: &[Place], length: usize) -> Vec<Op> {
     let put_back = |(earlier, place): (usize, &Place)| {
         let index = place.index.min(length + earlier);
         let mut op = Op::new();
         op.set_kind(Kind::ADD);
         let add = op.add.mut_or_insert_default();
         add.set_from_index(i32::try_from(index).unwrap_or(i32::MAX));
-        let mut item = new_item(song);
+        let mut item = new_item(&place.uri);
         if let Some(added_at) = place.added_at {
             item.attributes
                 .mut_or_insert_default()
@@ -737,12 +784,12 @@ fn put_back(song: &str, places: &[Place], length: usize) -> Vec<Op> {
     places.iter().enumerate().map(put_back).collect()
 }
 
-fn remove(song: &str) -> Op {
+fn remove(uri: &str) -> Op {
     let mut op = Op::new();
     op.set_kind(Kind::REM);
     let remove = op.rem.mut_or_insert_default();
     remove.set_items_as_key(true);
-    remove.items = vec![item(song)];
+    remove.items = vec![item(uri)];
     op
 }
 
@@ -1097,11 +1144,12 @@ mod tests {
             item
         };
         let items = [added("a", 1), added("b", 2), added("c", 3), added("b", 4)];
-        let places = places_of("b", &items);
-        assert_eq!(places_of("x", &items), []);
+        let b = ["b".to_owned()];
+        let places = places_of(&b, &items);
+        assert_eq!(places_of(&["x".to_owned()], &items), []);
 
         let put_in = |length: usize| -> Vec<(i32, i64)> {
-            put_back("b", &places, length)
+            put_back(&places, length)
                 .iter()
                 .map(|op| {
                     let [item] = &op.add.items[..] else {
@@ -1115,8 +1163,15 @@ mod tests {
         assert_eq!(put_in(2), [(1, 2), (3, 4)]);
         assert_eq!(put_in(0), [(0, 2), (1, 4)], "others are gone too");
 
-        let undated = places_of("a", &[item("a")]);
-        let op = &put_back("a", &undated, 0)[0];
+        let both = places_of(&["c".to_owned(), "a".to_owned()], &items);
+        let order: Vec<String> = put_back(&both, 2)
+            .iter()
+            .map(|op| format!("{}{}", op.add.items[0].uri(), op.add.from_index()))
+            .collect();
+        assert_eq!(order, ["a0", "c2"], "each goes in front of the next");
+
+        let undated = places_of(&["a".to_owned()], &[item("a")]);
+        let op = &put_back(&undated, 0)[0];
         assert!(op.add.items[0].attributes.timestamp() > 0, "it is new");
     }
 
