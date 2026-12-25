@@ -39,6 +39,7 @@ use crate::{
     spotify::{Place, Spotify, is_album, is_artist, is_show},
     store::{Store, write_whole},
     tone::Tone,
+    updates::{CHECKED_EVERY, Installed, Updates},
 };
 
 pub const PLAYLISTS: &str = "playlists";
@@ -149,6 +150,8 @@ pub enum Event {
     },
     PlayerProblem(Option<String>),
     LibraryProblem(Option<String>),
+    /// This newer Riddim runs from the next start on.
+    Updated(Installed),
 }
 
 #[derive(Clone)]
@@ -224,6 +227,7 @@ impl Worker {
             .name("worker".into())
             .spawn(move || {
                 runtime.block_on(async {
+                    tokio::spawn(keep_updated(sender.clone()));
                     let playing = player::run(
                         Installation::new(store.root().join(SOLOIST)),
                         player_receiver,
@@ -261,6 +265,29 @@ impl Worker {
             },
             thread,
         ))
+    }
+}
+
+async fn keep_updated(events: Events) {
+    let updates = match Updates::new() {
+        Ok(Some(updates)) => updates,
+        Ok(None) => return,
+        Err(error) => return log::warn!("no updates: {error:#}"),
+    };
+    if let Err(error) = updates.clean_up() {
+        log::warn!("after the last update: {error:#}");
+    }
+    loop {
+        match updates.install_newer(env!("CARGO_PKG_VERSION")).await {
+            Ok(Some(installed)) => {
+                log::info!("Riddim {} is ready", installed.version);
+                events.send(Event::Updated(installed));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("updating: {error:#}"),
+        }
+        tokio::time::sleep(CHECKED_EVERY).await;
     }
 }
 

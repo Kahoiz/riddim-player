@@ -106,6 +106,11 @@ mac/package.sh
 That makes `app/target/Riddim.app`, which that Mac opens without a warning. For
 other Macs that takes a paid Apple Developer Program membership.
 
+## Updates
+
+Riddim looks for a newer release on GitHub when it starts and every hour, and puts it
+in its own place. A banner then offers to restart.
+
 ## Soloist
 
 [Soloist](https://developer.spotify.com/documentation/soloist) is Spotify's own

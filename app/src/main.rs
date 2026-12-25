@@ -41,6 +41,7 @@ mod tone;
 mod tone_graph;
 mod ui;
 mod unfolding;
+mod updates;
 mod vinyl;
 mod widgets;
 mod worker;
