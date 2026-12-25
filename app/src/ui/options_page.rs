@@ -29,6 +29,8 @@ const SECTION_GAP: f32 = 18.0;
 const FACT_HEIGHT: f32 = 24.0;
 const DEVICE_WIDTH: f32 = 320.0;
 const PRESET_WIDTH: f32 = 160.0;
+pub(super) const RECORDING_SETTINGS: &str =
+    "System Settings > Privacy & Security > Screen & System Audio Recording.";
 /// Between the equalizer and the next option.
 const GRAPH_GAP: f32 = 12.0;
 const KEY_WIDTH: f32 = 300.0;
@@ -103,8 +105,9 @@ impl App {
         section(ui, "Usability");
         usability(ui, &mut chosen);
         section(ui, "Sound");
-        if cfg!(windows) {
-            equalizer(ui, &mut chosen.tone, self.sound_in_use.exclusive);
+        if crate::equalizer::is_offered() {
+            let is_exclusive = self.sound_in_use.exclusive;
+            equalizer(ui, &mut chosen.tone, is_exclusive, self.equalizer_is_deaf);
         }
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
@@ -383,7 +386,7 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
 }
 
 /// Heard at once, unlike the other choices about the sound.
-fn equalizer(ui: &mut Ui, chosen: &mut Tone, is_exclusive: bool) {
+fn equalizer(ui: &mut Ui, chosen: &mut Tone, is_exclusive: bool, is_deaf: bool) {
     ui.add_enabled_ui(!is_exclusive, |ui| {
         preset_choice(ui, chosen);
         row(ui, tone_graph::HEIGHT, "", |ui| {
@@ -393,6 +396,12 @@ fn equalizer(ui: &mut Ui, chosen: &mut Tone, is_exclusive: bool) {
     });
     if is_exclusive {
         hint(ui, "Not with exclusive sound.");
+    } else if is_deaf && !chosen.is_flat() {
+        hint(
+            ui,
+            "Riddim needs your permission to change the sound. Allow it under",
+        );
+        hint(ui, RECORDING_SETTINGS);
     }
     ui.add_space(GRAPH_GAP);
 }

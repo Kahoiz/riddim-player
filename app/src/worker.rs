@@ -152,6 +152,8 @@ pub enum Event {
         list: Option<String>,
     },
     PlayerProblem(Option<String>),
+    /// Whether the equalizer may not hear the song that plays.
+    EqualizerIsDeaf(bool),
     LibraryProblem(Option<String>),
     /// This newer Riddim runs from the next start on.
     Updated(Installed),

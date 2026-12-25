@@ -14,6 +14,8 @@
     <string>APPL</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>The equalizer hears the music that Riddim plays, and changes it. Nothing is saved.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

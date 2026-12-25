@@ -152,6 +152,7 @@ pub struct App {
     settings: Settings,
     /// What Soloist was started with.
     sound_in_use: Sound,
+    equalizer_is_deaf: bool,
     sound_devices: Vec<Device>,
     typed_key: TypedKey,
     /// To type another limit. The one before counts until then.
@@ -254,6 +255,7 @@ impl App {
             seeking: None,
             options,
             sound_in_use: settings.sound.clone(),
+            equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
             typed_key: TypedKey::default(),
@@ -328,6 +330,7 @@ impl App {
             seeking: None,
             options: store.read(OPTIONS).unwrap_or_default(),
             sound_in_use: settings.sound.clone(),
+            equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
             typed_key: TypedKey::default(),
@@ -564,6 +567,7 @@ impl App {
                 Event::UpNext(up_next) => self.up_next = up_next,
                 Event::Chosen { track, list } => self.show_at_once(track, list),
                 Event::PlayerProblem(problem) => self.player_problem = problem,
+                Event::EqualizerIsDeaf(is_deaf) => self.equalizer_is_deaf = is_deaf,
                 Event::LibraryProblem(problem) => {
                     self.search.running &= problem.is_none();
                     if problem.is_some() {
@@ -1622,6 +1626,13 @@ mod tests {
         vinyl::Finish,
     };
 
+    /// What is below the equalizer on the options page is that much further down.
+    const EQUALIZER_HEIGHT: f32 = if cfg!(any(windows, target_os = "macos")) {
+        270.0
+    } else {
+        0.0
+    };
+
     /// Everything in the window, without a real one around it.
     struct Window {
         app: App,
@@ -1948,13 +1959,14 @@ mod tests {
             text == "One" && place.x > SIDEBAR_WIDTH && place.y > glass.y
         }));
         assert_eq!(field(&window), None);
-        let shortcut = window.find("Ctrl+F").unwrap();
+        let name = window.context.format_shortcut(&header::SEARCH_SHORTCUT);
+        let shortcut = window.find(&name).unwrap();
         assert!(shortcut.x > glass.x && (shortcut.y - glass.y).abs() < 5.0);
 
         window.click(shortcut);
         window.settle();
         assert!(field(&window).is_some());
-        assert_eq!(window.find("Ctrl+F"), None);
+        assert_eq!(window.find(&name), None);
         window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
         window.settle();
         assert_eq!(field(&window), None);
@@ -2736,21 +2748,22 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn the_equalizer_is_heard_at_once_and_stays() {
+        use super::options_page::RECORDING_SETTINGS;
         use crate::tone::{MOST, PRESETS};
 
         let root = std::env::temp_dir().join(format!("riddim-tone-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
         let mut window = Window::open(&store);
-        let _channels = listen(&mut window.app);
+        let (_asked, events) = listen(&mut window.app);
         let worker = window.app.worker.as_ref().unwrap();
         let mut told = worker.tone.subscribe();
         let restarts = worker.soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-250.0);
+        window.scroll(-400.0);
         for choice in ["Flat", "Voice"] {
             let place = window.find(choice).unwrap();
             window.click(place);
@@ -2776,8 +2789,16 @@ mod tests {
         assert!(window.find("Apply").is_none());
         assert_eq!(Window::open(&store).app.settings.tone, chosen);
 
-        window.app.sound_in_use.exclusive = true;
         window.scroll(-200.0);
+        let asks_for_permission = |window: &Window| window.find(RECORDING_SETTINGS).is_some();
+        assert!(!asks_for_permission(&window));
+        events.send(Event::EqualizerIsDeaf(true)).unwrap();
+        window.settle();
+        assert!(asks_for_permission(&window));
+
+        window.app.sound_in_use.exclusive = true;
+        window.settle();
+        assert!(!asks_for_permission(&window));
         assert!(window.find("Not with exclusive sound.").is_some());
         fs::remove_dir_all(root).unwrap();
     }
@@ -2798,8 +2819,7 @@ mod tests {
             .unwrap();
         window.app.open_from_here(Page::Options);
         window.settle();
-        // Past the equalizer, which only Windows has.
-        window.scroll(if cfg!(windows) { -500.0 } else { -250.0 });
+        window.scroll(-250.0 - EQUALIZER_HEIGHT);
         assert!(window.find("Apply").is_none(), "nothing has changed");
 
         for choice in ["Loud", "System default", "Speakers"] {
@@ -2832,7 +2852,7 @@ mod tests {
         let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-600.0);
+        window.scroll(-600.0 - EQUALIZER_HEIGHT);
         let limit = |window: &Window| window.app.settings.song_cache.limit.gigabytes();
         assert_eq!(limit(&window), 2);
 
@@ -2843,9 +2863,9 @@ mod tests {
         window.draw(vec![Input::Text("5".into())]);
         window.draw(Vec::new());
         assert_eq!(limit(&window), 25);
-        window.draw(vec![Input::Text("0".into())]);
+        window.draw(vec![Input::Text("6".into())]);
         window.draw(Vec::new());
-        assert_eq!(limit(&window), 250);
+        assert_eq!(limit(&window), 256);
 
         let select_all = Input::Key {
             key: Key::A,
@@ -2857,26 +2877,26 @@ mod tests {
         window.draw(vec![select_all, Input::Text("e".into())]);
         window.draw(Vec::new());
         assert!(
-            window.find("250").is_none(),
+            window.find("256").is_none(),
             "it can be emptied to type anew"
         );
-        assert_eq!(limit(&window), 250);
+        assert_eq!(limit(&window), 256);
         window.click(field + vec2(0.0, 200.0));
         window.draw(Vec::new());
-        assert!(window.find("250").is_some(), "the last one is back");
+        assert!(window.find("256").is_some(), "the last one is back");
 
         assert!(!wanted.has_changed().unwrap(), "the music goes on");
-        assert_eq!(wanted.borrow().song_cache.megabytes(), 250_000);
+        assert_eq!(wanted.borrow().song_cache.megabytes(), 256_000);
         window.flip("No limit");
         assert!(!wanted.has_changed().unwrap(), "the music still goes on");
         assert_eq!(wanted.borrow().song_cache.megabytes(), 0);
         window.click(field);
         window.draw(vec![Input::Text("1".into())]);
         window.draw(Vec::new());
-        assert_eq!(limit(&window), 250, "it cannot be changed now");
+        assert_eq!(limit(&window), 256, "it cannot be changed now");
         let after = Window::open(&store).app.settings.song_cache;
         assert!(after.is_unlimited);
-        assert_eq!(after.limit.gigabytes(), 250, "for when it is limited again");
+        assert_eq!(after.limit.gigabytes(), 256, "for when it is limited again");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2887,7 +2907,7 @@ mod tests {
         let _others = listen(&mut window.app);
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-600.0);
+        window.scroll(-600.0 - EQUALIZER_HEIGHT);
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
@@ -2926,7 +2946,7 @@ mod tests {
         let mut wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-600.0);
+        window.scroll(-600.0 - EQUALIZER_HEIGHT);
         let field = window.find("Paste your key").unwrap();
         let save = window.find("Save").unwrap();
 
