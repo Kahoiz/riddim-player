@@ -1,0 +1,64 @@
+[package]
+name = "riddim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+env_logger = "0.11"
+fastrand = "2"
+form_urlencoded = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-oauth = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-protocol = "0.8"
+log = "0.4"
+prost = "0.14"
+protobuf = "3"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.28"
+
+# Only for the smoothness test, which compares ways of drawing the window.
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# For the equalizer. The first builds on the second, which can also set volumes.
+wasapi = "0.28"
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com"] }
+
+# Lists the sound devices.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+# Only for the smoothness test.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+smoothness-test = ["dep:libc", "dep:wgpu", "windows-sys/Win32_UI_WindowsAndMessaging", "eframe/wgpu_no_default_features"]
+
+[profile.quick]
+inherits = "release"
+lto = false
+
+[profile.release]
+lto = "thin"
+strip = true

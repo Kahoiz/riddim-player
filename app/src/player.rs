@@ -1,0 +1,1531 @@
+//! Keeps Soloist playing what the queue says.
+
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    sync::{mpsc::UnboundedReceiver, watch},
+    task::JoinSet,
+    time::sleep,
+};
+
+use crate::{
+    installation::{Installation, NotDownloaded},
+    media_keys::MediaKeys,
+    model::{Links, List, Track},
+    queue::{Action, Options, Queue, Queued, Repeat, SavedQueue},
+    soloist::{self, DEVICE_NAME, Expired, KeyMissing, Soloist, Wanted},
+    store::Store,
+    tone::Tone,
+    worker::{Event, Events},
+};
+
+/// What played when the app was last open.
+const LAST_PLAYED: &str = "last-played";
+const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(10);
+const HAND_OVER_CHECK: Duration = Duration::from_millis(500);
+/// How much of a long list is shown as coming up.
+const UPCOMING: usize = 50;
+const RESTART_DELAY: Duration = Duration::from_secs(3);
+/// Spares Spotify, and the disk when it is full.
+const DOWNLOAD_AGAIN_AFTER: Duration = Duration::from_secs(60);
+const CLOSED_CHECK: Duration = Duration::from_millis(100);
+
+pub enum Command {
+    Play {
+        songs: Vec<Track>,
+        index: usize,
+    },
+    Resume,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+    Seek(Duration),
+    Volume(u8),
+    Shuffle(bool),
+    Repeat(Repeat),
+    PlayNext(Track),
+    /// In front of the queued song `before`, or last for `None`.
+    AddToQueue {
+        song: Track,
+        before: Option<u64>,
+    },
+    MoveQueued {
+        id: u64,
+        before: Option<u64>,
+    },
+    RemoveQueued(u64),
+    ClearQueue,
+    PlayQueued(u64),
+    /// The song `uri` at a place in the play order.
+    PlayInList {
+        place: usize,
+        uri: String,
+    },
+}
+
+/// What plays after the current song.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpNext {
+    pub queued: Vec<Queued>,
+    pub list: Vec<Upcoming>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upcoming {
+    /// In the play order.
+    pub place: usize,
+    pub song: Track,
+}
+
+/// Where playback stood at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clock {
+    pub playing: bool,
+    pub position: Duration,
+    pub at: Instant,
+}
+
+impl Clock {
+    pub fn now(&self) -> Duration {
+        if self.playing {
+            self.position + self.at.elapsed()
+        } else {
+            self.position
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Playback {
+    pub track: Track,
+    pub clock: Clock,
+    pub volume: u8,
+    /// Riddim makes the sound, and not another device.
+    pub is_here: bool,
+    /// Of the sound, unless Soloist does not know it.
+    pub quality: Option<String>,
+}
+
+impl Playback {
+    pub fn duration(&self) -> Duration {
+        Duration::from_millis(self.track.duration_ms)
+    }
+}
+
+/// From when the app was last open.
+pub struct LastTime {
+    pub store: Store,
+    pub options: Options,
+    pub volume: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LastPlayed<'a> {
+    songs: Cow<'a, [Track]>,
+    queue: SavedQueue,
+    position: Duration,
+}
+
+pub async fn run(
+    installation: Installation,
+    mut commands: UnboundedReceiver<Command>,
+    events: Events,
+    last_time: LastTime,
+    mut media_keys: Option<MediaKeys>,
+    mut wanted: watch::Receiver<Wanted>,
+    mut tones: watch::Receiver<Tone>,
+) {
+    let mut kept = Kept::from(&last_time);
+    let LastTime {
+        store, mut volume, ..
+    } = last_time;
+    if let Some(playback) = &kept.shown {
+        tell(playback, &events, &mut media_keys);
+    }
+    let mut saved_key = None;
+    // The channel closes with the app.
+    while !commands.is_closed() {
+        let mut now_wanted = wanted.borrow_and_update().clone();
+        now_wanted
+            .new_key
+            .take_if(|key| saved_key.as_ref() == Some(key));
+        let started = tokio::select! {
+            started = start(&installation, &now_wanted, volume, &events) => started,
+            () = closed(&commands) => return,
+        };
+        match &started {
+            Ok(_) => {
+                saved_key = now_wanted.new_key.or(saved_key);
+                events.send(Event::ApiKey(true));
+            }
+            Err(error) if error.is::<KeyMissing>() => events.send(Event::ApiKey(false)),
+            Err(_) => {}
+        }
+        let result = match started {
+            Ok(mut soloist) => {
+                let tone = *tones.borrow_and_update();
+                if let Err(error) = soloist.equalize(&now_wanted.sound, tone) {
+                    log::error!("{error:#}");
+                }
+                // Dropping it stops the download.
+                let mut renewal = JoinSet::new();
+                renewal.spawn(renew(installation.clone()));
+                let before = std::mem::take(&mut kept);
+                let mut player = Player::new(soloist, &events, &store, before, &mut media_keys);
+                let result = player.run(&mut commands, &mut wanted, &mut tones).await;
+                player.save();
+                volume = player.volume.or(volume);
+                if let Ok(End::Restart) = result {
+                    let stopped;
+                    (kept, stopped) = player.leave().await;
+                    stopped.map(|()| End::Restart)
+                } else {
+                    let queued = player.queue.queued().cloned().collect();
+                    kept.queue = Queue::with_queued(player.queue.options(), queued);
+                    result
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let delay = match result {
+            Ok(End::Closed) => return,
+            Ok(End::Restart) => continue,
+            Err(error) => {
+                log::error!("player: {error:#}");
+                events.send(Event::PlayerProblem(Some(format!("{error:#}"))));
+                if error.is::<NotDownloaded>() {
+                    DOWNLOAD_AGAIN_AFTER
+                } else {
+                    RESTART_DELAY
+                }
+            }
+        };
+        tokio::select! {
+            () = sleep(delay) => {}
+            () = closed(&commands) => return,
+            // Another device or a key may be all it takes.
+            Ok(()) = wanted.changed() => {}
+        }
+    }
+}
+
+/// Gets Soloist first when there is none, or when it has expired.
+async fn start(
+    installation: &Installation,
+    wanted: &Wanted,
+    volume: Option<u8>,
+    events: &Events,
+) -> Result<Soloist> {
+    if let Err(error) = installation.switch_to_next() {
+        log::warn!("switching to a newer Soloist: {error:#}");
+    }
+    if installation.is_missing() {
+        get_soloist(installation, events).await?;
+    }
+    match start_with_key(installation, wanted, volume, events).await {
+        Err(error) if error.is::<Expired>() => {
+            get_soloist(installation, events).await?;
+            start_with_key(installation, wanted, volume, events).await
+        }
+        started => started,
+    }
+}
+
+/// Saves the key first, if there is a new one.
+async fn start_with_key(
+    installation: &Installation,
+    wanted: &Wanted,
+    volume: Option<u8>,
+    events: &Events,
+) -> Result<Soloist> {
+    if let Some(key) = &wanted.new_key {
+        soloist::save_key(installation.directory(), key).await?;
+        events.send(Event::ApiKey(true));
+    }
+    Soloist::start(installation.directory(), &wanted.sound, volume).await
+}
+
+async fn get_soloist(installation: &Installation, events: &Events) -> Result<()> {
+    events.send(Event::PlayerProblem(Some(
+        "Downloading Soloist, Spotify's own player, which makes the sound.".into(),
+    )));
+    installation.download().await?;
+    installation.switch_to_next()
+}
+
+async fn renew(installation: Installation) {
+    if let Err(error) = installation.renew().await {
+        log::warn!("renewing Soloist: {error:#}");
+    }
+}
+
+/// Ends when the app closes.
+async fn closed(commands: &UnboundedReceiver<Command>) {
+    while !commands.is_closed() {
+        sleep(CLOSED_CHECK).await;
+    }
+}
+
+enum End {
+    Closed,
+    /// To make the sound in another way, or with another key.
+    Restart,
+}
+
+/// What outlives a restart that was asked for.
+#[derive(Default)]
+struct Kept {
+    queue: Queue,
+    songs: Vec<Track>,
+    shown: Option<Playback>,
+    left: Option<Left>,
+}
+
+impl Kept {
+    /// The song waits until it is resumed.
+    fn from(last_time: &LastTime) -> Self {
+        let nothing = Self {
+            queue: Queue::new(last_time.options),
+            ..Self::default()
+        };
+        let Some(played) = last_time.store.read::<LastPlayed>(LAST_PLAYED) else {
+            return nothing;
+        };
+        let songs = played.songs.into_owned();
+        let uris = songs.iter().map(|song| song.uri.clone()).collect();
+        let Some(queue) = Queue::from_saved(last_time.options, uris, played.queue) else {
+            log::warn!("ignoring what played last, as it is damaged");
+            return nothing;
+        };
+        let playing = queue.current().and_then(|uri| song(&queue, &songs, uri));
+        let Some(track) = playing.cloned() else {
+            return Self { queue, ..nothing };
+        };
+        let has_ended = played.position >= Duration::from_millis(track.duration_ms);
+        let position = if has_ended {
+            Duration::ZERO
+        } else {
+            played.position
+        };
+        Self {
+            queue,
+            songs,
+            shown: Some(Playback {
+                track,
+                clock: stopped_at(position),
+                volume: last_time.volume.unwrap_or(100),
+                is_here: true,
+                quality: None,
+            }),
+            left: Some(Left {
+                position,
+                playing: false,
+            }),
+        }
+    }
+}
+
+/// Where a song was when Soloist was stopped.
+#[derive(Clone, Copy)]
+struct Left {
+    position: Duration,
+    playing: bool,
+}
+
+struct Player<'a> {
+    soloist: Soloist,
+    events: &'a Events,
+    store: &'a Store,
+    media_keys: &'a mut Option<MediaKeys>,
+    queue: Queue,
+    /// Details of the songs in the queue.
+    songs: Vec<Track>,
+    active: bool,
+    /// Of this Soloist, once it is known.
+    volume: Option<u8>,
+    shown: Option<Playback>,
+    /// The song has yet to go on after a restart.
+    left: Option<Left>,
+    /// Where the song that was asked for is to start, unless at its beginning.
+    starts_at: Option<Duration>,
+    /// The song Soloist was last told whether to repeat.
+    repeat_told_for: Option<String>,
+    /// What the window was last told comes next.
+    up_next_told: Option<UpNext>,
+    /// The song that played when the queue was last saved.
+    saved_at: Option<String>,
+}
+
+impl<'a> Player<'a> {
+    fn new(
+        soloist: Soloist,
+        events: &'a Events,
+        store: &'a Store,
+        kept: Kept,
+        media_keys: &'a mut Option<MediaKeys>,
+    ) -> Self {
+        Self {
+            soloist,
+            events,
+            store,
+            media_keys,
+            queue: kept.queue,
+            songs: kept.songs,
+            active: false,
+            volume: None,
+            shown: kept.shown,
+            left: kept.left,
+            starts_at: None,
+            repeat_told_for: None,
+            up_next_told: None,
+            saved_at: None,
+        }
+    }
+
+    async fn run(
+        &mut self,
+        commands: &mut UnboundedReceiver<Command>,
+        wanted: &mut watch::Receiver<Wanted>,
+        tones: &mut watch::Receiver<Tone>,
+    ) -> Result<End> {
+        self.soloist
+            .send(json!({"command": "get_auth_state"}))
+            .await?;
+        let mut check = tokio::time::interval(HAND_OVER_CHECK);
+        loop {
+            self.tell_up_next();
+            if self.queue.current() != self.saved_at.as_deref() {
+                self.save();
+            }
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.obey(command).await?,
+                    None => return Ok(End::Closed),
+                },
+                Ok(()) = wanted.changed() => return Ok(End::Restart),
+                Ok(()) = tones.changed() => {
+                    self.soloist.set_tone(*tones.borrow_and_update());
+                }
+                event = self.soloist.next_event() => self.hear(&event?).await?,
+                _ = check.tick() => {
+                    self.start_clock_over();
+                    if self.is_near_end() {
+                        let action = self.queue.hand_over();
+                        self.act(action).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn leave(mut self) -> (Kept, Result<()>) {
+        if self.active {
+            self.left = self.leaves_at();
+        }
+        if let (Some(left), Some(mut shown)) = (self.left, self.shown.clone()) {
+            shown.clock = stopped_at(left.position);
+            self.show(shown);
+        }
+        self.queue.player_restarted();
+        let kept = Kept {
+            queue: self.queue,
+            songs: self.songs,
+            shown: self.shown,
+            left: self.left,
+        };
+        (kept, self.soloist.stop().await)
+    }
+
+    /// Where our song is now.
+    fn leaves_at(&self) -> Option<Left> {
+        self.queue.current()?;
+        if self.left.is_some() {
+            return self.left;
+        }
+        if self.queue.is_awaiting() {
+            return Some(Left {
+                position: self.starts_at.unwrap_or_default(),
+                playing: true,
+            });
+        }
+        self.shown.as_ref().map(|shown| Left {
+            position: shown.clock.now(),
+            playing: shown.clock.playing,
+        })
+    }
+
+    /// For the next time the app is open.
+    fn save(&mut self) {
+        self.saved_at = self.queue.current().map(str::to_owned);
+        let songs: &[Track] = if self.queue.has_list() {
+            &self.songs
+        } else {
+            &[]
+        };
+        let played = LastPlayed {
+            songs: songs.into(),
+            queue: self.queue.to_saved(),
+            position: self
+                .leaves_at()
+                .map(|left| left.position)
+                .unwrap_or_default(),
+        };
+        if let Err(error) = self.store.write(LAST_PLAYED, &played) {
+            log::error!("what played last: {error:#}");
+        }
+    }
+
+    /// Plays the song from where it was before a restart.
+    async fn go_on(&mut self) -> Result<()> {
+        let Some(left) = self.left.take() else {
+            return Ok(());
+        };
+        let action = self.queue.replay();
+        self.act(action).await?;
+        self.starts_at = Some(left.position);
+        Ok(())
+    }
+
+    async fn obey(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Play { songs, index } => {
+                let uris = songs.iter().map(|song| song.uri.clone()).collect();
+                self.songs = songs;
+                let action = self.queue.start(uris, index);
+                self.act(action).await
+            }
+            Command::Next => {
+                let action = self.queue.next();
+                self.show_chosen(&action);
+                self.act(action).await
+            }
+            Command::Previous => {
+                let action = self.queue.previous();
+                self.show_chosen(&action);
+                self.act(action).await
+            }
+            Command::Toggle => {
+                let playing = self.shown.as_ref().is_some_and(|shown| shown.clock.playing);
+                let command = if playing {
+                    Command::Pause
+                } else {
+                    Command::Resume
+                };
+                Box::pin(self.obey(command)).await
+            }
+            Command::Shuffle(shuffle) => {
+                self.queue.set_shuffle(shuffle);
+                Ok(())
+            }
+            Command::PlayNext(song) => self.edit(|queue| queue.add_first(song)).await,
+            Command::AddToQueue { song, before } => {
+                self.edit(|queue| queue.add(song, before)).await
+            }
+            Command::MoveQueued { id, before } => {
+                self.edit(|queue| queue.move_queued(id, before)).await
+            }
+            Command::RemoveQueued(id) => self.edit(|queue| queue.remove(id)).await,
+            Command::ClearQueue => self.edit(Queue::clear).await,
+            Command::PlayQueued(id) => {
+                let action = self.queue.play_queued(id);
+                self.act(action).await
+            }
+            Command::PlayInList { place, uri } => {
+                let action = self.queue.play_in_list(place, &uri);
+                self.act(action).await
+            }
+            Command::Repeat(repeat) => {
+                self.queue.set_repeat(repeat);
+                if self.active {
+                    self.tell_repeat().await?;
+                }
+                Ok(())
+            }
+            Command::Resume if self.left.is_some() => self.go_on().await,
+            Command::Resume => {
+                self.activate().await?;
+                self.soloist.send(json!({"command": "play"})).await
+            }
+            Command::Pause if self.left.is_some() => {
+                self.left = self.left.map(|left| Left {
+                    playing: false,
+                    ..left
+                });
+                Ok(())
+            }
+            Command::Pause => self.soloist.send(json!({"command": "pause"})).await,
+            Command::Seek(position) if self.left.is_some() => {
+                self.left = self.left.map(|left| Left { position, ..left });
+                if let Some(mut shown) = self.shown.clone() {
+                    shown.clock = stopped_at(position);
+                    self.show(shown);
+                }
+                Ok(())
+            }
+            Command::Seek(position) if self.starts_at.is_some() => {
+                self.starts_at = Some(position);
+                Ok(())
+            }
+            Command::Seek(position) => self.seek(position).await,
+            Command::Volume(volume) => {
+                if self.active || self.left.is_some() {
+                    self.volume = Some(volume);
+                }
+                self.soloist
+                    .send(json!({"command": "set_volume", "volume": volume}))
+                    .await
+            }
+        }
+    }
+
+    async fn seek(&mut self, position: Duration) -> Result<()> {
+        let position_ms = position.as_millis() as u64;
+        self.soloist
+            .send(json!({"command": "seek", "position_ms": position_ms}))
+            .await
+    }
+
+    /// Changes the queued songs. A list of one song repeats only without them.
+    async fn edit(&mut self, change: impl FnOnce(&mut Queue)) -> Result<()> {
+        let repeated = self.queue.repeats_current();
+        change(&mut self.queue);
+        if self.active && self.queue.repeats_current() != repeated {
+            self.tell_repeat().await?;
+        }
+        Ok(())
+    }
+
+    fn tell_up_next(&mut self) {
+        let list = self
+            .queue
+            .rest_of_list()
+            .take(UPCOMING)
+            .filter_map(|(place, index)| {
+                let song = self.songs.get(index)?.clone();
+                Some(Upcoming { place, song })
+            })
+            .collect();
+        let queued = self.queue.queued().cloned().collect();
+        let up_next = UpNext { queued, list };
+        if self.up_next_told.as_ref() != Some(&up_next) {
+            self.events.send(Event::UpNext(up_next.clone()));
+            self.up_next_told = Some(up_next);
+        }
+    }
+
+    async fn act(&mut self, action: Option<Action>) -> Result<()> {
+        let Some(action) = action else {
+            return Ok(());
+        };
+        let command = match action {
+            Action::Play(uri) => {
+                self.left = None;
+                self.starts_at = None;
+                self.activate().await?;
+                json!({"command": "play", "uri": uri})
+            }
+            Action::AddToQueue(uri) => json!({"command": "add_to_queue", "uri": uri}),
+            Action::SkipNext => json!({"command": "skip_next"}),
+            Action::Pause => json!({"command": "pause"}),
+        };
+        self.soloist.send(command).await
+    }
+
+    async fn activate(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        self.soloist.send(json!({"command": "activate"})).await
+    }
+
+    async fn tell_repeat(&mut self) -> Result<()> {
+        let repeats = self.queue.repeats_current();
+        self.soloist
+            .send(json!({"command": "set_repeat_track", "enabled": repeats}))
+            .await
+    }
+
+    /// Changes the screen before Soloist has caught up.
+    fn show_chosen(&self, action: &Option<Action>) {
+        if action.is_some()
+            && let Some(uri) = self.queue.current()
+            && let Some(song) = song(&self.queue, &self.songs, uri)
+        {
+            self.events.send(Event::Chosen(song.clone()));
+        }
+    }
+
+    async fn hear(&mut self, event: &Value) -> Result<()> {
+        match event["type"].as_str().unwrap_or_default() {
+            "auth_state" => return self.hear_sign_in(event).await,
+            "playback_state" => return self.hear_playback(event).await,
+            "position_sync" => self.hear_position(&event["position"])?,
+            "error" => {
+                let message = event["message"].as_str().unwrap_or("unknown problem");
+                log::warn!("Soloist refused a command: {message}");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn hear_sign_in(&mut self, event: &Value) -> Result<()> {
+        let signed_in = event["logged_in"] == true;
+        self.events.send(Event::PlayerProblem((!signed_in).then(|| {
+            format!("In Spotify, open the device list and choose \"{DEVICE_NAME}\" once.")
+        })));
+        if signed_in && self.left.is_some_and(|left| left.playing) {
+            self.go_on().await?;
+        }
+        Ok(())
+    }
+
+    async fn hear_playback(&mut self, state: &Value) -> Result<()> {
+        self.active = state["is_active"] == true;
+        if self.active {
+            self.volume = Some(volume(state));
+        }
+        let playing = state["status"] == "playing";
+        if self.left.is_some() {
+            if !playing {
+                return Ok(());
+            }
+            // Another device plays by now.
+            self.left = None;
+        }
+        let Some(mut track) = track(&state["item"]) else {
+            return Ok(());
+        };
+        let action = self.queue.reported(&track.uri);
+        self.act(action).await?;
+
+        if self.queue.is_awaiting() {
+            return Ok(());
+        }
+        // The list the user is looking at knows the song by the queue's URI,
+        // and the library knows more about it than Soloist does.
+        if let Some(uri) = self.queue.current() {
+            uri.clone_into(&mut track.uri);
+        }
+        if let Some(known) = song(&self.queue, &self.songs, &track.uri) {
+            track = known.or_links_of(track);
+        }
+        let repeats = state["options"]["repeat"] == "track";
+        let is_told = self.repeat_told_for.as_ref() == Some(&track.uri);
+        if self.active
+            && self.queue.current().is_some()
+            && repeats != self.queue.repeats_current()
+            && !is_told
+        {
+            self.repeat_told_for = Some(track.uri.clone());
+            self.tell_repeat().await?;
+        }
+        let mut clock = clock(&state["position"], playing, unix_ms()?);
+        if let Some(position) = self.starts_at.take() {
+            self.seek(position).await?;
+            clock.position = position;
+        }
+        self.notice_start_over(&clock);
+        self.show(Playback {
+            track,
+            clock,
+            volume: volume(state),
+            is_here: self.active,
+            quality: quality(&state["audio_quality"]),
+        });
+        Ok(())
+    }
+
+    fn hear_position(&mut self, position: &Value) -> Result<()> {
+        // Soloist starts at zero, wherever the song that waits was left.
+        if self.left.is_some() || self.queue.is_awaiting() {
+            return Ok(());
+        }
+        if let Some(mut shown) = self.shown.clone() {
+            shown.clock = clock(position, shown.clock.playing, unix_ms()?);
+            self.notice_start_over(&shown.clock);
+            self.show(shown);
+        }
+        Ok(())
+    }
+
+    /// Soloist reports the same song twice in a row only with its position.
+    fn notice_start_over(&mut self, clock: &Clock) {
+        let Some(shown) = &self.shown else {
+            return;
+        };
+        let was_near_end = is_near_end(&shown.clock, shown.duration());
+        if was_near_end && !is_near_end(clock, shown.duration()) {
+            self.queue.started_over();
+        }
+    }
+
+    /// Soloist may not say so when it starts a song over.
+    fn start_clock_over(&mut self) {
+        let starts_over = self.queue.repeats_current() || self.queue.is_current_handed_over();
+        if !starts_over || self.queue.is_awaiting() {
+            return;
+        }
+        if let Some(mut shown) = self.shown.clone()
+            && shown.clock.playing
+            && let Some(position) = shown.clock.now().checked_sub(shown.duration())
+        {
+            shown.clock = Clock {
+                playing: true,
+                position,
+                at: Instant::now(),
+            };
+            self.queue.started_over();
+            self.show(shown);
+        }
+    }
+
+    fn show(&mut self, playback: Playback) {
+        tell(&playback, self.events, self.media_keys);
+        self.shown = Some(playback);
+    }
+
+    fn is_near_end(&self) -> bool {
+        !self.queue.is_awaiting()
+            && self.shown.as_ref().is_some_and(|shown| {
+                shown.clock.playing && is_near_end(&shown.clock, shown.duration())
+            })
+    }
+}
+
+fn tell(playback: &Playback, events: &Events, media_keys: &mut Option<MediaKeys>) {
+    if let Some(media_keys) = media_keys
+        && let Err(error) = media_keys.show(playback)
+    {
+        log::warn!("{error:#}");
+    }
+    events.send(Event::Playback(playback.clone()));
+}
+
+/// A song that plays, from the queue or from the `songs` of its list.
+fn song<'a>(queue: &'a Queue, songs: &'a [Track], uri: &str) -> Option<&'a Track> {
+    let queued = queue.playing_queued().filter(|song| song.uri == uri);
+    queued.or_else(|| songs.iter().find(|song| song.uri == uri))
+}
+
+fn is_near_end(clock: &Clock, duration: Duration) -> bool {
+    clock.now() + HAND_OVER_BEFORE_END >= duration
+}
+
+fn unix_ms() -> Result<u64> {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => Ok(elapsed.as_millis() as u64),
+        Err(error) => bail!("the computer's clock is set before 1970: {error}"),
+    }
+}
+
+fn clock(position: &Value, playing: bool, now_ms: u64) -> Clock {
+    let measured_at = position["timestamp_ms"].as_u64().unwrap_or(now_ms);
+    let since = if playing {
+        now_ms.saturating_sub(measured_at)
+    } else {
+        0
+    };
+    Clock {
+        playing,
+        position: Duration::from_millis(position["position_ms"].as_u64().unwrap_or(0) + since),
+        at: Instant::now(),
+    }
+}
+
+fn stopped_at(position: Duration) -> Clock {
+    Clock {
+        playing: false,
+        position,
+        at: Instant::now(),
+    }
+}
+
+fn quality(reported: &Value) -> Option<String> {
+    let tier = match reported["tier"].as_str()? {
+        "low" => "Low",
+        "normal" => "Normal",
+        "high" => "High",
+        "very_high" => "Very high",
+        "lossless" => "Lossless",
+        _ => return None,
+    };
+    Some(match reported["source_bit_depth"].as_u64() {
+        Some(bits) => format!("{tier} {bits}-bit"),
+        None => tier.to_owned(),
+    })
+}
+
+fn volume(state: &Value) -> u8 {
+    state["volume"].as_u64().unwrap_or(100).min(100) as u8
+}
+
+fn track(item: &Value) -> Option<Track> {
+    let details = &item["decorations"];
+    let artists: Vec<List> = details["creators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(list)
+        .collect();
+    let names: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
+    let album = list(&details["parent"]);
+    Some(Track {
+        uri: item["uri"].as_str()?.to_owned(),
+        title: name(item).unwrap_or_default().to_owned(),
+        artists: names.join(", "),
+        album: album.name.clone(),
+        duration_ms: details["playback"]["duration_ms"].as_u64().unwrap_or(0),
+        cover: None,
+        links: Some(Links { artists, album }),
+    })
+}
+
+/// An artist or album. Soloist's documentation has it under "entity".
+fn list(related: &Value) -> List {
+    let entity = related.get("entity").unwrap_or(related);
+    List {
+        uri: entity["uri"].as_str().unwrap_or_default().to_owned(),
+        name: name(entity).unwrap_or_default().to_owned(),
+    }
+}
+
+fn name(entity: &Value) -> Option<&str> {
+    entity["decorations"]["identity"]["name"].as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn position_at(now_ms: u64, playing: bool) -> Duration {
+        let position = json!({"position_ms": 1000, "timestamp_ms": 5000, "speed": 1.0});
+        clock(&position, playing, now_ms).position
+    }
+
+    #[test]
+    fn a_playing_position_counts_the_time_since_it_was_measured() {
+        assert_eq!(position_at(5400, true), Duration::from_millis(1400));
+        assert_eq!(position_at(5400, false), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_clock_behind_spotifys_does_not_rewind() {
+        assert_eq!(position_at(100, true), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_song_needs_only_its_uri() {
+        assert!(track(&Value::Null).is_none());
+        assert_eq!(track(&json!({"uri": "x"})).unwrap().title, "");
+    }
+
+    #[test]
+    fn a_song_from_soloist_names_its_artists_and_album() {
+        let plain = |uri: &str, name: &str| json!({"uri": uri, "decorations": {"identity": {"name": name}}});
+        let documented = |uri: &str, name: &str| json!({"entity": plain(uri, name)});
+        let song = |creators: Value, parent: Value| {
+            let decorations = json!({"creators": creators, "parent": parent});
+            track(&json!({"uri": "x", "decorations": decorations})).unwrap()
+        };
+        let songs = [
+            song(
+                json!([plain("a", "Miles"), plain("b", "Coltrane")]),
+                plain("c", "Blue"),
+            ),
+            song(
+                json!([documented("a", "Miles"), documented("b", "Coltrane")]),
+                documented("c", "Blue"),
+            ),
+        ];
+        for song in songs {
+            assert_eq!(song.artists, "Miles, Coltrane");
+            assert_eq!(song.album, "Blue");
+            let links = song.links.unwrap();
+            assert_eq!(links.artists[1].uri, "b");
+            assert_eq!(links.album.uri, "c");
+        }
+    }
+
+    #[test]
+    fn the_quality_is_named_when_it_is_known() {
+        let named = |tier: Value, bits: Value| {
+            quality(&json!({"tier": tier, "source_bit_depth": bits})).unwrap_or_default()
+        };
+        assert_eq!(named(json!("lossless"), json!(24)), "Lossless 24-bit");
+        assert_eq!(named(json!("lossless"), Value::Null), "Lossless");
+        assert_eq!(named(json!("very_high"), Value::Null), "Very high");
+        assert_eq!(named(json!("unknown"), Value::Null), "");
+        assert_eq!(named(json!(3), json!("x")), "");
+        assert_eq!(quality(&Value::Null), None);
+    }
+
+    #[test]
+    fn odd_volumes_stay_in_range() {
+        assert_eq!(volume(&json!({"volume": 40})), 40);
+        assert_eq!(volume(&json!({"volume": 900})), 100);
+        assert_eq!(volume(&json!({})), 100);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod restart_tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::mpsc::{Receiver, TryRecvError},
+    };
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::mpsc::{UnboundedSender, unbounded_channel},
+        time::timeout,
+    };
+    use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+
+    use super::*;
+    use crate::{
+        installation::tests::{installation, packed, put_soloist},
+        soloist::ApiKey,
+        soloist::EXECUTABLE,
+        sound::{Normalization, Sound},
+    };
+
+    const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+    fn script(directory: &Path, port: u16) -> String {
+        let folder = directory.display();
+        format!(
+            "echo \"$@\" > '{folder}/told'\n\
+             case \"$*\" in *broken*) exit 1;; esac\n\
+             echo {port} > '{folder}/data/ws.port'\nexec sleep 60"
+        )
+    }
+
+    /// A Soloist that does nothing but open the socket the test answers on.
+    struct StandIn {
+        directory: PathBuf,
+        listener: TcpListener,
+    }
+
+    impl StandIn {
+        async fn new(name: &str) -> Self {
+            let name = format!("riddim-{name}-{}", std::process::id());
+            let directory = std::env::temp_dir().join(name);
+            fs::create_dir_all(directory.join("data")).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            put_soloist(&directory, 1, &script(&directory, port));
+            Self {
+                directory,
+                listener,
+            }
+        }
+
+        /// With this answer from Spotify to a download.
+        async fn installation(&self, status: &str, body: Vec<u8>) -> Installation {
+            installation(&self.directory, status, body).await
+        }
+
+        fn packed(&self) -> Vec<u8> {
+            let port = self.listener.local_addr().unwrap().port();
+            packed(&self.directory, 1, &script(&self.directory, port))
+        }
+
+        fn remove_soloist(&self) {
+            fs::remove_file(self.directory.join(EXECUTABLE)).unwrap();
+        }
+
+        fn told(&self) -> String {
+            fs::read_to_string(self.directory.join("told")).unwrap()
+        }
+
+        async fn connection(&self) -> Connection {
+            let accepted = timeout(LONGEST_WAIT, self.listener.accept()).await;
+            let (stream, _) = accepted.expect("it was not started").unwrap();
+            let mut connection = Connection(accept_async(stream).await.unwrap());
+            assert_eq!(connection.command().await["command"], "get_auth_state");
+            connection
+        }
+    }
+
+    struct Connection(WebSocketStream<TcpStream>);
+
+    impl Connection {
+        async fn command(&mut self) -> Value {
+            let message = timeout(LONGEST_WAIT, self.0.next()).await;
+            let message = message.expect("no command came").unwrap().unwrap();
+            serde_json::from_str(message.to_text().unwrap()).unwrap()
+        }
+
+        async fn say(&mut self, event: Value) {
+            self.0.send(Message::text(event.to_string())).await.unwrap();
+        }
+
+        async fn sign_in(&mut self) {
+            self.say(json!({"type": "auth_state", "logged_in": true}))
+                .await;
+        }
+
+        async fn plays(&mut self, song: &str, position_ms: u64) {
+            self.say(json!({
+                "type": "playback_state",
+                "status": "playing",
+                "is_active": true,
+                "volume": 65,
+                "item": {"uri": song},
+                "position": {"position_ms": position_ms},
+            }))
+            .await;
+        }
+
+        async fn expect_play(&mut self, song: &str) {
+            assert_eq!(self.command().await["command"], "activate");
+            let play = self.command().await;
+            assert_eq!(
+                (&play["command"], &play["uri"]),
+                (&json!("play"), &json!(song))
+            );
+        }
+    }
+
+    fn start(stand_in: &StandIn) -> Started {
+        start_from(Installation::new(stand_in.directory.clone()))
+    }
+
+    type Started = (
+        UnboundedSender<Command>,
+        watch::Sender<Wanted>,
+        Receiver<Event>,
+    );
+
+    fn start_from(installation: Installation) -> Started {
+        let last_time = LastTime {
+            store: Store::open(installation.directory().join("store")).unwrap(),
+            options: Options::default(),
+            volume: Some(20),
+        };
+        let (commands, received) = unbounded_channel();
+        let (sound, wanted) = watch::channel(Wanted::default());
+        let (sender, events) = std::sync::mpsc::channel();
+        let events_to = Events::to(sender);
+        tokio::spawn(run(
+            installation,
+            received,
+            events_to,
+            last_time,
+            None,
+            wanted,
+            watch::channel(Tone::default()).1,
+        ));
+        (commands, sound, events)
+    }
+
+    fn play(commands: &UnboundedSender<Command>) {
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            duration_ms: 200_000,
+            ..Track::default()
+        };
+        let songs = vec![song("a"), song("b"), song("c")];
+        assert!(commands.send(Command::Play { songs, index: 1 }).is_ok());
+    }
+
+    /// Waits for the song to be shown at `seconds`.
+    async fn shown_at(events: &Receiver<Event>, seconds: u64, playing: bool) {
+        song_shown_at(events, "b", seconds, playing).await;
+    }
+
+    async fn song_shown_at(events: &Receiver<Event>, uri: &str, seconds: u64, playing: bool) {
+        let shown = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::Playback(playback))
+                        if playback.clock.now().as_secs() == seconds
+                            && playback.clock.playing == playing =>
+                    {
+                        assert_eq!(playback.track.uri, uri);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, shown).await.expect("it is not shown");
+    }
+
+    fn louder() -> Wanted {
+        sounding(Sound {
+            normalization: Some(Normalization::Loud),
+            ..Sound::default()
+        })
+    }
+
+    fn sounding(sound: Sound) -> Wanted {
+        Wanted {
+            sound,
+            new_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_song_goes_on_where_it_was_and_so_does_its_list() {
+        let stand_in = StandIn::new("goes-on").await;
+        let (commands, sound, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        let told = stand_in.told();
+        assert!(!told.contains("--volume-normalization"), "{told}");
+        assert!(told.contains("--initial-volume 20"), "{told}");
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 90_000).await;
+        shown_at(&events, 90, true).await;
+
+        sound.send_replace(louder());
+        let mut second = stand_in.connection().await;
+        let told = stand_in.told();
+        assert!(told.contains("--volume-normalization loud"), "{told}");
+        assert!(told.contains("--initial-volume 65"), "{told}");
+        shown_at(&events, 90, false).await;
+        second.sign_in().await;
+        second.expect_play("b").await;
+        second.plays("b", 0).await;
+        let seek = second.command().await;
+        assert_eq!(seek["command"], "seek");
+        assert!((90_000..95_000).contains(&seek["position_ms"].as_u64().unwrap()));
+        shown_at(&events, 90, true).await;
+
+        assert!(commands.send(Command::Next).is_ok());
+        let next = second.command().await;
+        assert_eq!(
+            (&next["command"], &next["uri"]),
+            (&json!("play"), &json!("c"))
+        );
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paused_song_stays_paused_until_it_is_resumed() {
+        let stand_in = StandIn::new("stays-paused").await;
+        let (commands, sound, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 90_000).await;
+        shown_at(&events, 90, true).await;
+
+        sound.send_replace(louder());
+        // The old one is gone, and the new one is not signed in.
+        shown_at(&events, 90, false).await;
+        assert!(commands.send(Command::Pause).is_ok());
+        assert!(
+            commands
+                .send(Command::Seek(Duration::from_secs(30)))
+                .is_ok()
+        );
+        let mut second = stand_in.connection().await;
+        shown_at(&events, 30, false).await;
+        second.sign_in().await;
+        assert!(commands.send(Command::Volume(10)).is_ok());
+        assert_eq!(second.command().await["command"], "set_volume", "no play");
+
+        assert!(commands.send(Command::Resume).is_ok());
+        second.expect_play("b").await;
+        second.plays("b", 0).await;
+        assert_eq!(second.command().await["position_ms"], 30_000);
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    /// Waits for the player to have saved what plays, and closed.
+    async fn close(commands: UnboundedSender<Command>, events: &Receiver<Event>) {
+        drop(commands);
+        let closed = async {
+            while !matches!(events.try_recv(), Err(TryRecvError::Disconnected)) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(LONGEST_WAIT, closed).await.expect("it is open");
+    }
+
+    #[tokio::test]
+    async fn the_last_song_and_its_list_are_there_when_the_app_opens_again() {
+        let stand_in = StandIn::new("opens-again").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 90_000).await;
+        shown_at(&events, 90, true).await;
+        close(commands, &events).await;
+
+        let (commands, _wanted, events) = start(&stand_in);
+        shown_at(&events, 90, false).await;
+        let mut second = stand_in.connection().await;
+        second.sign_in().await;
+        close(commands, &events).await;
+
+        let (commands, _wanted, events) = start(&stand_in);
+        shown_at(&events, 90, false).await;
+        let mut third = stand_in.connection().await;
+        third.sign_in().await;
+        assert!(commands.send(Command::Resume).is_ok());
+        third.expect_play("b").await;
+        third.plays("b", 0).await;
+        let seek = third.command().await;
+        assert_eq!(seek["command"], "seek");
+        assert!((90_000..95_000).contains(&seek["position_ms"].as_u64().unwrap()));
+        assert!(commands.send(Command::Previous).is_ok());
+        assert_eq!(third.command().await["uri"], "a");
+        third.plays("a", 0).await;
+        assert!(commands.send(Command::Next).is_ok());
+        assert_eq!(third.command().await["uri"], "b");
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_song_that_waits_is_shown_where_it_was() {
+        let stand_in = StandIn::new("waits").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 90_000).await;
+        shown_at(&events, 90, true).await;
+        close(commands, &events).await;
+
+        let (_commands, _wanted, events) = start(&stand_in);
+        shown_at(&events, 90, false).await;
+        let mut second = stand_in.connection().await;
+        second
+            .say(json!({"type": "position_sync", "position": {"position_ms": 0}}))
+            .await;
+        // The answer to this one tells that the position has been heard.
+        second
+            .say(json!({"type": "auth_state", "logged_in": false}))
+            .await;
+        let heard = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::Playback(playback)) => {
+                        assert_eq!(playback.clock.now().as_secs(), 90);
+                    }
+                    Ok(Event::PlayerProblem(Some(_))) => return,
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, heard).await.expect("it is not heard");
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_list_goes_on_after_a_switch_to_a_phone_and_back() {
+        let stand_in = StandIn::new("switch").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        play(&commands);
+        soloist.expect_play("b").await;
+        soloist.plays("b", 6_000).await;
+        // As Soloist 2.1.1 does while the phone takes over.
+        soloist.plays("b, another release", 6_000).await;
+        soloist.plays("b", 9_000).await;
+        shown_at(&events, 9, true).await;
+
+        assert!(commands.send(Command::Next).is_ok());
+        assert_eq!(soloist.command().await["uri"], "c");
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_song_on_another_device_is_shown_instead_of_the_last_one() {
+        let stand_in = StandIn::new("elsewhere").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 90_000).await;
+        shown_at(&events, 90, true).await;
+        close(commands, &events).await;
+
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut second = stand_in.connection().await;
+        second.sign_in().await;
+        second
+            .say(json!({
+                "type": "playback_state",
+                "status": "playing",
+                "is_active": false,
+                "item": {"uri": "phone"},
+                "position": {"position_ms": 5_000},
+            }))
+            .await;
+        song_shown_at(&events, "phone", 5, true).await;
+        assert!(commands.send(Command::Volume(10)).is_ok());
+        assert_eq!(second.command().await["command"], "set_volume", "no pause");
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_device_helps_when_soloist_does_not_start() {
+        let stand_in = StandIn::new("does-not-start").await;
+        let (commands, sound, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 90_000).await;
+        shown_at(&events, 90, true).await;
+
+        sound.send_replace(sounding(Sound {
+            device: Some(crate::sound::Device {
+                id: "broken".into(),
+                name: String::new(),
+            }),
+            ..Sound::default()
+        }));
+        let problem = async {
+            while !matches!(events.try_recv(), Ok(Event::PlayerProblem(Some(_)))) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(LONGEST_WAIT, problem).await.expect("no problem");
+        sound.send_replace(Wanted::default());
+        let mut second = stand_in.connection().await;
+        second.sign_in().await;
+        second.expect_play("b").await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    /// Waits for the player to report a problem that says `text`.
+    async fn told_of(events: &Receiver<Event>, text: &str) {
+        let told = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::PlayerProblem(Some(problem))) if problem.contains(text) => return,
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, told).await.expect("it is not told");
+    }
+
+    /// Waits for the player to tell whether Soloist has a key.
+    async fn told_of_key(events: &Receiver<Event>, expected: bool) {
+        let told = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::ApiKey(has_key)) => return has_key,
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        let told = timeout(LONGEST_WAIT, told).await.expect("it is not told");
+        assert_eq!(told, expected);
+    }
+
+    #[tokio::test]
+    async fn soloist_starts_as_soon_as_it_gets_its_key() {
+        let stand_in = StandIn::new("gets-key").await;
+        let port = stand_in.listener.local_addr().unwrap().port();
+        let key_file = stand_in.directory.join("key");
+        let needs_key = format!(
+            "[ \"$1\" = setup-api-key ] && exec cat >> '{key}'\n\
+             [ -e '{key}' ] || {{ echo 'Error: API key setup is incomplete. Run soloist' >&2; exit 1; }}\n{script}",
+            key = key_file.display(),
+            script = script(&stand_in.directory, port),
+        );
+        stand_in.remove_soloist();
+        put_soloist(&stand_in.directory, 1, &needs_key);
+        let (commands, wanted, events) = start(&stand_in);
+        told_of_key(&events, false).await;
+        told_of(&events, "Paste it under Options").await;
+
+        wanted.send_modify(|wanted| wanted.new_key = ApiKey::read("secret"));
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        told_of_key(&events, true).await;
+
+        wanted.send_modify(|wanted| wanted.sound = louder().sound);
+        stand_in.connection().await;
+        assert_eq!(fs::read_to_string(&key_file).unwrap(), "secret\n", "once");
+        wanted.send_modify(|wanted| wanted.new_key = ApiKey::read("other"));
+        stand_in.connection().await;
+        assert_eq!(fs::read_to_string(&key_file).unwrap(), "secret\nother\n");
+
+        drop(commands);
+        let (_commands, _wanted, events) = start(&stand_in);
+        stand_in.connection().await;
+        told_of_key(&events, true).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn soloist_is_downloaded_when_it_is_missing_or_expired() {
+        let stand_in = StandIn::new("downloads").await;
+        for expired in [false, true] {
+            stand_in.remove_soloist();
+            if expired {
+                put_soloist(&stand_in.directory, 90, "exit 10");
+            }
+            let installation = stand_in.installation("200 OK", stand_in.packed()).await;
+            let (commands, _sound, events) = start_from(installation);
+            told_of(&events, "Downloading").await;
+            play(&commands);
+            let mut connection = stand_in.connection().await;
+            connection.sign_in().await;
+            connection.expect_play("b").await;
+        }
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_app_closes_at_once_though_soloist_cannot_be_downloaded() {
+        let stand_in = StandIn::new("no-download").await;
+        stand_in.remove_soloist();
+        let installation = stand_in.installation("404 Not Found", Vec::new()).await;
+        let (commands, received) = unbounded_channel();
+        let (_sound, wanted) = watch::channel(Wanted::default());
+        let (sender, events) = std::sync::mpsc::channel();
+        let last_time = LastTime {
+            store: Store::open(stand_in.directory.join("store")).unwrap(),
+            options: Options::default(),
+            volume: None,
+        };
+        let events_to = Events::to(sender);
+        let player = tokio::spawn(run(
+            installation,
+            received,
+            events_to,
+            last_time,
+            None,
+            wanted,
+            watch::channel(Tone::default()).1,
+        ));
+        told_of(&events, "could not be downloaded").await;
+        drop::<UnboundedSender<Command>>(commands);
+        let ended = timeout(Duration::from_secs(2), player).await;
+        ended.expect("it is still waiting").unwrap();
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+}

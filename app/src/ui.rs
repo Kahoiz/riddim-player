@@ -1,0 +1,3794 @@
+//! The window. Every click changes the screen in the same frame; the worker
+//! catches up behind it.
+
+mod album_page;
+mod arrival;
+mod artist_page;
+mod columns;
+mod first_click;
+mod header;
+mod heart;
+mod history;
+mod leaving;
+mod lyrics_page;
+mod options_page;
+mod queue_page;
+mod undo;
+
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::c_void,
+    ops::Range,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{
+    self, Align, Align2, CursorIcon, FontData, FontFamily, FontId, Id, Key, Layout, Rect, Role,
+    ScrollArea, Sense, TextStyle, TextureId, Ui, UiBuilder, Vec2, WidgetInfo,
+    epaint::text::{FontInsert, FontPriority, InsertFontFamily},
+    pos2,
+    scroll_area::ScrollBarVisibility,
+    vec2,
+};
+
+use arrival::Arrival;
+use artist_page::ArtistPages;
+use columns::{Columns, NAMES_HEIGHT};
+use first_click::{Awaited, FirstClick};
+use history::History;
+use leaving::Leaving;
+use lyrics_page::LyricsPage;
+use options_page::TypedKey;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use undo::Removed;
+
+use crate::{
+    collection::{Collection, DraggedSong, Opened, QUEUE, paint_dragged},
+    covers::{self, Covers},
+    folder_page, found,
+    icons::{self, Icon},
+    liking,
+    links::{self, Pointed},
+    model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Track},
+    motion::{Entrance, Way},
+    play_button,
+    player::{Clock, Command, Playback, UpNext},
+    queue::{Options, Repeat},
+    ratings::{Rating, Ratings},
+    settings::Settings,
+    sidebar, slider,
+    sound::{Device, Sound},
+    spotify::{is_album, is_artist},
+    stars,
+    store::Store,
+    vinyl::{Place, Vinyl},
+    widgets::{paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
+    worker::{Event, Request, Worker, with_like},
+};
+
+const SIDEBAR_WIDTH: f32 = 250.0;
+const OPTIONS: &str = "playback-options";
+const RATINGS: &str = "ratings";
+const VOLUME: &str = "volume";
+const PLAYER_HEIGHT: f32 = 76.0;
+pub const SMALLEST_WINDOW: Vec2 = vec2(820.0, 420.0);
+const SONG_HEIGHT: f32 = 48.0;
+const COMPACT_SONG_HEIGHT: f32 = 28.0;
+const COVER_SIZE: f32 = 38.0;
+const ROW_PADDING: f32 = 6.0;
+const VINYL_SIZE: f32 = 62.0;
+/// In the place of the small record.
+const PLAYING_COVER_SIZE: f32 = 54.0;
+/// Of the song that plays.
+const NAMES_WIDTH: f32 = 190.0;
+/// The part of the sidebar a large record may fill.
+const RECORD_SHARE: f32 = 0.4;
+const RECORD_GAP: f32 = 8.0;
+const DIVIDER: Vec2 = vec2(17.0, 20.0);
+const VOLUME_WIDTH: f32 = 90.0;
+const TIME_SIZE: f32 = 12.0;
+const TIME_HEIGHT: f32 = 24.0;
+const QUALITY_SIZE: f32 = 11.0;
+const CLOCK_REFRESH: Duration = Duration::from_millis(250);
+/// How long the song just chosen stays on screen while Soloist catches up.
+const CLICK_WINS_FOR: Duration = Duration::from_secs(4);
+/// How long typing has to pause before a search starts.
+const TYPING_PAUSE: Duration = Duration::from_millis(200);
+/// Starts the name of a list of search results.
+const SEARCH: &str = "search:";
+const MENU_HEIGHT: f32 = 320.0;
+const SLOW_FRAME: Duration = Duration::from_millis(16);
+
+pub struct App {
+    worker: Option<Worker>,
+    worker_thread: Option<JoinHandle<()>>,
+    store: Store,
+    started: Instant,
+    drew_first_frame: bool,
+
+    collection: Collection,
+    page: Page,
+    history: History,
+    page_turned: Instant,
+    entrance: Entrance,
+    arrival: Arrival,
+    /// An artist's albums come after the songs.
+    found_entrance: Option<Entrance>,
+    artist_pages: ArtistPages,
+    /// By album, for those opened without being saved.
+    opened_albums: HashMap<String, Album>,
+    search: Search,
+    /// The buttons are beside it.
+    name_ends_at: f32,
+    tracks: Vec<Track>,
+    /// The liked songs, wherever they are shown.
+    liked: HashSet<String>,
+    leaving: Vec<Leaving>,
+    removed: Option<Removed>,
+    found: Found,
+    selected: Option<usize>,
+    ratings: Ratings,
+
+    playback: Option<Playback>,
+    /// Of Riddim itself, once it is known.
+    volume: Option<u8>,
+    saved_volume: Option<u8>,
+    up_next: UpNext,
+    lyrics: LyricsPage,
+    clicked: Option<(String, Instant)>,
+    first_click: Option<FirstClick>,
+    awaited: Option<Awaited>,
+    seeking: Option<f32>,
+    options: Options,
+    settings: Settings,
+    /// What Soloist was started with.
+    sound_in_use: Sound,
+    sound_devices: Vec<Device>,
+    typed_key: TypedKey,
+    /// What the smallest size of the window was last measured in.
+    size_of_window: f32,
+    account: Option<Account>,
+    soloist_version: Option<String>,
+    vinyl: Vinyl,
+    covers: Covers,
+    player_problem: Option<String>,
+    library_problem: Option<String>,
+}
+
+/// What the large part of the window shows.
+#[derive(Clone, PartialEq)]
+enum Page {
+    Songs(List),
+    Folder(String),
+    Queue,
+    Lyrics,
+    Options,
+}
+
+impl Page {
+    fn shows(&self, list_uri: &str) -> bool {
+        matches!(self, Self::Songs(list) if list.uri == list_uri)
+    }
+}
+
+#[derive(Default)]
+struct Search {
+    text: String,
+    due: Option<Instant>,
+    /// Waiting for Spotify to answer.
+    running: bool,
+    /// What to go back to when the search box is emptied.
+    before: Option<Page>,
+}
+
+impl App {
+    pub fn new(
+        creation: &eframe::CreationContext<'_>,
+        store: Store,
+        started: Instant,
+    ) -> anyhow::Result<Self> {
+        let context = &creation.egui_ctx;
+        let settings = Settings::saved_in(&store);
+        settings.apply(context);
+        context.add_font(font());
+        let options: Options = store.read(OPTIONS).unwrap_or_default();
+        let volume = saved_volume(&store);
+        let (worker, worker_thread) = Worker::start(
+            store.clone(),
+            context.clone(),
+            window_handle(creation),
+            options,
+            volume,
+            settings.sound.clone(),
+            settings.tone,
+        )?;
+        let mut app = Self {
+            worker: Some(worker),
+            worker_thread: Some(worker_thread),
+            started,
+            drew_first_frame: false,
+            collection: Collection::new(store.clone())?,
+            page: Page::Songs(List::liked_songs()),
+            history: History::default(),
+            page_turned: Instant::now(),
+            entrance: Entrance::new(Way::AtOnce),
+            arrival: Arrival::default(),
+            found_entrance: None,
+            artist_pages: ArtistPages::default(),
+            opened_albums: HashMap::new(),
+            search: Search::default(),
+            name_ends_at: 0.0,
+            tracks: Vec::new(),
+            liked: HashSet::new(),
+            leaving: Vec::new(),
+            removed: None,
+            found: Found::default(),
+            selected: None,
+            ratings: store.read_own(RATINGS)?.unwrap_or_default(),
+            playback: None,
+            volume,
+            saved_volume: volume,
+            up_next: UpNext::default(),
+            lyrics: LyricsPage::default(),
+            clicked: None,
+            first_click: None,
+            awaited: None,
+            seeking: None,
+            options,
+            sound_in_use: settings.sound.clone(),
+            sound_devices: Vec::new(),
+            typed_key: TypedKey::default(),
+            settings,
+            size_of_window: 1.0,
+            account: None,
+            soloist_version: None,
+            vinyl: Vinyl::default(),
+            covers: Covers::default(),
+            player_problem: None,
+            library_problem: None,
+            store,
+        };
+        app.request(Request::Playlists);
+        app.request(Request::Albums);
+        app.open(Page::Songs(List::liked_songs()));
+        Ok(app)
+    }
+
+    /// A window with no worker behind it.
+    #[cfg(any(test, feature = "smoothness-test"))]
+    pub fn offline(store: Store, tracks: Vec<Track>, covers: Covers) -> anyhow::Result<Self> {
+        let playback = tracks.first().map(|track| Playback {
+            track: track.clone(),
+            clock: Clock {
+                playing: true,
+                position: Duration::ZERO,
+                at: Instant::now(),
+            },
+            volume: 50,
+            is_here: true,
+            quality: None,
+        });
+        let volume = saved_volume(&store);
+        let settings = Settings::saved_in(&store);
+        Ok(Self {
+            worker: None,
+            worker_thread: None,
+            started: Instant::now(),
+            drew_first_frame: false,
+            collection: Collection::new(store.clone())?,
+            page: Page::Songs(List::liked_songs()),
+            history: History::default(),
+            page_turned: Instant::now(),
+            entrance: Entrance::new(Way::AtOnce),
+            arrival: Arrival::default(),
+            found_entrance: None,
+            artist_pages: ArtistPages::default(),
+            opened_albums: HashMap::new(),
+            search: Search::default(),
+            name_ends_at: 0.0,
+            tracks,
+            liked: HashSet::new(),
+            leaving: Vec::new(),
+            removed: None,
+            found: Found::default(),
+            selected: None,
+            ratings: store.read_own(RATINGS)?.unwrap_or_default(),
+            playback,
+            volume,
+            saved_volume: volume,
+            up_next: UpNext::default(),
+            lyrics: LyricsPage::default(),
+            clicked: None,
+            first_click: None,
+            awaited: None,
+            seeking: None,
+            options: store.read(OPTIONS).unwrap_or_default(),
+            sound_in_use: settings.sound.clone(),
+            sound_devices: Vec::new(),
+            typed_key: TypedKey::default(),
+            settings,
+            size_of_window: 1.0,
+            account: None,
+            soloist_version: None,
+            vinyl: Vinyl::default(),
+            covers,
+            player_problem: None,
+            library_problem: None,
+            store,
+        })
+    }
+
+    fn request(&self, request: Request) {
+        if let Some(worker) = &self.worker {
+            // Fails only while the app closes.
+            let _ = worker.requests.send(request);
+        }
+    }
+
+    fn command(&self, command: Command) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.player.send(command);
+        }
+    }
+
+    /// Songs are only awaited in a list that was never seen before.
+    fn arrival_in(&self, list: &str) -> Arrival {
+        if self.tracks.is_empty() && self.store.read::<Vec<Track>>(list).is_none() {
+            Arrival::Awaited
+        } else {
+            Arrival::WithPage
+        }
+    }
+
+    fn refresh(&self, list: &str) {
+        self.request(match list.strip_prefix(SEARCH) {
+            Some(query) => Request::Search {
+                list: list.to_owned(),
+                query: query.to_owned(),
+            },
+            None => Request::List(list.to_owned()),
+        });
+    }
+
+    /// What to mark in the sidebar: the folder when that is a step back.
+    fn current(&self) -> &str {
+        match (self.history.step_back(), &self.page) {
+            (Some(Page::Folder(folder)), _) | (_, Page::Folder(folder)) => folder,
+            (_, Page::Songs(list)) => &list.uri,
+            (_, Page::Queue) => QUEUE,
+            (_, Page::Lyrics | Page::Options) => "",
+        }
+    }
+
+    fn saved_tracks(&self, list: &str) -> Vec<Track> {
+        let mut tracks: Vec<Track> = self.store.read(list).unwrap_or_default();
+        self.arrange(list, &mut tracks);
+        tracks
+    }
+
+    fn arrange(&self, list: &str, tracks: &mut [Track]) {
+        if self.ratings.sorts(list) {
+            self.ratings.sort(tracks);
+        }
+    }
+
+    /// Keeps earlier results on screen until the new ones are here.
+    fn search(&mut self) {
+        self.search.due = None;
+        let query = self.search.text.trim().to_owned();
+        if query.is_empty() {
+            if let Some(before) = self.search.before.clone() {
+                self.open(before);
+            }
+            return;
+        }
+        let uri = format!("{SEARCH}{query}");
+        if self.page.shows(&uri) {
+            return;
+        }
+        self.refresh(&uri);
+        let list = List {
+            uri,
+            name: format!("“{query}”"),
+        };
+        if self.search.before.is_none() {
+            self.leave();
+            self.history.is_step = false;
+            self.search.before = Some(self.page.clone());
+        }
+        self.page = Page::Songs(list);
+        self.first_click = None;
+        self.selected = None;
+        self.search.running = true;
+        if self.tracks.is_empty() && self.found.is_empty() {
+            self.entrance = Entrance::new(Way::AtOnce);
+            self.arrival = Arrival::Awaited;
+        }
+    }
+
+    fn play(&mut self, index: usize) {
+        self.play_songs(self.tracks.clone(), index);
+    }
+
+    fn play_songs(&mut self, songs: Vec<Track>, index: usize) {
+        let Some(track) = songs.get(index).cloned() else {
+            return;
+        };
+        self.awaited = None;
+        self.show_at_once(track);
+        self.command(Command::Play { songs, index });
+    }
+
+    fn show_at_once(&mut self, track: Track) {
+        let now = Instant::now();
+        self.clicked = Some((track.uri.clone(), now));
+        self.playback = Some(Playback {
+            track,
+            clock: Clock {
+                playing: true,
+                position: Duration::ZERO,
+                at: now,
+            },
+            volume: self.volume.unwrap_or(100),
+            is_here: true,
+            quality: None,
+        });
+    }
+
+    /// Not while the slider is dragged, which changes it many times a second.
+    fn save_volume(&mut self, context: &egui::Context) {
+        if self.volume == self.saved_volume || context.input(|input| input.pointer.any_down()) {
+            return;
+        }
+        // Tried only once, as the next change tries again.
+        self.saved_volume = self.volume;
+        if let Err(error) = self.store.write(VOLUME, &self.volume) {
+            log::error!("volume: {error:#}");
+            self.library_problem = Some(format!("The volume was not saved: {error:#}"));
+        }
+    }
+
+    fn position_of(&self, uri: &str) -> Option<usize> {
+        self.tracks.iter().position(|track| track.uri == uri)
+    }
+
+    fn toggle(&mut self) {
+        let Some(playback) = &mut self.playback else {
+            self.play(self.selected.unwrap_or(0));
+            return;
+        };
+        let playing = !playback.clock.playing;
+        playback.clock = Clock {
+            playing,
+            position: playback.clock.now(),
+            at: Instant::now(),
+        };
+        self.command(if playing {
+            Command::Resume
+        } else {
+            Command::Pause
+        });
+    }
+
+    fn receive(&mut self, context: &egui::Context) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let events: Vec<Event> = worker.events.try_iter().collect();
+        for event in events {
+            match event {
+                Event::Playlists(playlists) => self.collection.set_playlists(playlists),
+                Event::Albums(albums) => self.collection.set_albums(albums),
+                Event::Account(account) => self.account = Some(account),
+                Event::SoloistVersion(version) => self.soloist_version = Some(version),
+                Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
+                Event::SoundDevices(devices) => self.sound_devices = devices,
+                Event::Album(album) => {
+                    self.opened_albums.insert(album.uri.clone(), album);
+                }
+                Event::Tracks { list, mut tracks } => {
+                    if list == LIKED_SONGS {
+                        self.liked = uris_of(&tracks);
+                    }
+                    self.arrange(&list, &mut tracks);
+                    self.play_awaited(&list, &tracks);
+                    if !self.page.shows(&list) {
+                        continue;
+                    }
+                    self.search.running = false;
+                    self.replace_tracks(tracks);
+                    if matches!(self.arrival, Arrival::Awaited) {
+                        self.arrival = Arrival::Later(Entrance::new(Way::AtOnce));
+                    }
+                }
+                Event::Found { list, mut found } if self.page.shows(&list) => {
+                    if let Some(query) = list.strip_prefix(SEARCH) {
+                        found.playlists =
+                            self.collection.with_own_playlists(query, found.playlists);
+                    }
+                    if self.found.is_empty() {
+                        self.found_entrance = Some(Entrance::new(Way::AtOnce));
+                    }
+                    self.found = found;
+                }
+                Event::Found { .. } => {}
+                Event::Banner { artist, picture } => {
+                    self.artist_pages.set_banner(artist, picture);
+                }
+                Event::Refused(playlist) => self.collection.refuse(playlist),
+                Event::Cover { id, image } => self.covers.loaded(context, id, image),
+                Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
+                Event::Playback(playback) => self.hear(playback),
+                Event::UpNext(up_next) => self.up_next = up_next,
+                Event::Chosen(track) => self.show_at_once(track),
+                Event::PlayerProblem(problem) => self.player_problem = problem,
+                Event::LibraryProblem(problem) => {
+                    self.search.running &= problem.is_none();
+                    if problem.is_some() {
+                        self.awaited = None;
+                    }
+                    if problem.is_some() && matches!(self.arrival, Arrival::Awaited) {
+                        self.arrival = Arrival::WithPage;
+                    }
+                    self.library_problem = problem;
+                }
+            }
+        }
+    }
+
+    fn replace_tracks(&mut self, tracks: Vec<Track>) {
+        let selected = self
+            .selected
+            .and_then(|index| self.tracks.get(index))
+            .map(|track| track.uri.clone());
+        self.tracks = tracks;
+        self.selected = selected.and_then(|uri| self.position_of(&uri));
+    }
+
+    fn hear(&mut self, mut playback: Playback) {
+        if playback.is_here {
+            self.volume = Some(playback.volume);
+        }
+        if let Some((uri, at)) = &self.clicked {
+            if *uri != playback.track.uri && at.elapsed() < CLICK_WINS_FOR {
+                return;
+            }
+            self.clicked = None;
+        }
+        // Soloist does not name covers the way the library does.
+        if let Some(known) = self
+            .tracks
+            .iter()
+            .find(|track| track.uri == playback.track.uri)
+            .or(self
+                .playback
+                .as_ref()
+                .map(|shown| &shown.track)
+                .filter(|track| track.uri == playback.track.uri))
+        {
+            playback.track = known.or_links_of(playback.track);
+        }
+        self.playback = Some(playback);
+    }
+
+    fn keys(&mut self, context: &egui::Context) {
+        if context.text_edit_focused() {
+            return;
+        }
+        let (space, enter, up, down) = context.input(|input| {
+            (
+                input.key_pressed(Key::Space),
+                input.key_pressed(Key::Enter),
+                input.key_pressed(Key::ArrowUp),
+                input.key_pressed(Key::ArrowDown),
+            )
+        });
+        // They press the button that Tab has led to.
+        let is_button_focused = context.memory(|memory| memory.focused()).is_some();
+        if space && !is_button_focused {
+            self.toggle();
+        }
+        if !matches!(self.page, Page::Songs(_)) {
+            return;
+        }
+        if let (true, Some(index)) = (enter && !is_button_focused, self.selected) {
+            self.play(index);
+        }
+        if up || down {
+            self.artist_pages.fold();
+        }
+        let last = self.tracks.len().saturating_sub(1);
+        if down {
+            self.selected = Some(self.selected.map_or(0, |index| (index + 1).min(last)));
+        }
+        if up {
+            self.selected = self.selected.map(|index| index.saturating_sub(1));
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        if self.settings.record != Place::Sidebar {
+            self.lists(ui);
+            return;
+        }
+        let area = ui.available_rect_before_wrap();
+        let size = area.width().min(area.height() * RECORD_SHARE);
+        let (above, below) = area.split_top_bottom_at_y(area.bottom() - size - RECORD_GAP);
+        self.lists(&mut ui.new_child(UiBuilder::new().max_rect(above)));
+        let center = pos2(below.center().x, below.top() + size / 2.0);
+        self.record(ui, Rect::from_center_size(center, Vec2::splat(size)));
+    }
+
+    /// With the cover of the song that plays.
+    fn record(&mut self, ui: &Ui, area: Rect) {
+        let shown = self.playing_cover(area.width() > VINYL_SIZE);
+        let playback = self.playback.as_ref();
+        let is_playing = playback.is_some_and(|playback| playback.clock.playing);
+        let look = match &self.playback {
+            Some(playback) if self.settings.random_vinyl => self.vinyl.random_look(&playback.track),
+            _ => self.settings.vinyl,
+        };
+        self.vinyl.show(ui, area, look, shown, is_playing);
+    }
+
+    fn playing_cover(&mut self, is_large: bool) -> Option<TextureId> {
+        let small = self.playback.as_ref()?.track.cover.as_deref();
+        let large = small.filter(|_| is_large).and_then(covers::large_version);
+        let shown = cover(&mut self.covers, &self.worker, large.as_deref());
+        // The small one fills in until the large one is here.
+        shown.or_else(|| cover(&mut self.covers, &self.worker, small))
+    }
+
+    fn lists(&mut self, ui: &mut Ui) {
+        let clicked = self.first_click.as_ref().map(|click| &click.list.uri);
+        let current = clicked.map_or(self.current(), String::as_str).to_owned();
+        let (covers, worker) = (&mut self.covers, &self.worker);
+        let mut cover = |id: &str| cover(covers, worker, Some(id));
+        let mut requests = Vec::new();
+        let opened = sidebar::show(
+            ui,
+            &mut self.collection,
+            &current,
+            &mut cover,
+            &mut |request| requests.push(request),
+        );
+        for request in requests {
+            match request {
+                Request::Like { song, .. } => self.like_dropped(ui.ctx(), song),
+                request => self.request(request),
+            }
+        }
+        if let Some(opened) = self.report_unsaved(opened) {
+            self.obey_click(ui.ctx(), opened, false);
+        }
+    }
+
+    fn report_unsaved(&mut self, result: anyhow::Result<Option<Opened>>) -> Option<Opened> {
+        result.unwrap_or_else(|error| {
+            log::error!("folders: {error:#}");
+            self.library_problem = Some(format!("Your folders were not saved: {error:#}"));
+            None
+        })
+    }
+
+    fn main_area(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        self.name_ends_at = header::show(self, ui);
+        self.entrance.advance(ui.ctx());
+        if let Some(entrance) = &mut self.found_entrance {
+            entrance.advance(ui.ctx());
+        }
+        if let Arrival::Later(entrance) = &mut self.arrival {
+            entrance.advance(ui.ctx());
+        }
+        let offset = vec2(self.entrance.page_offset(), 0.0);
+        let area = ui.available_rect_before_wrap().translate(offset);
+        let place = UiBuilder::new().scope_id(Id::unique("page")).max_rect(area);
+        let ui = &mut ui.new_child(place);
+        ui.multiply_opacity(self.entrance.page_opacity());
+        match self.page.clone() {
+            Page::Songs(list) => {
+                self.songs_heading(ui, &list);
+                self.problems(ui);
+                self.songs(ui, &list);
+            }
+            Page::Queue => self.queue_page(ui),
+            Page::Lyrics => self.lyrics_page(ui),
+            Page::Options => self.options_page(ui),
+            Page::Folder(uri) => match self.collection.folder(&uri).cloned() {
+                Some(folder) => {
+                    header::name_row(ui, self.name_ends_at, |ui| header::name(ui, &folder.name));
+                    self.problems(ui);
+                    let (covers, worker) = (&mut self.covers, &self.worker);
+                    let mut cover = |id: &str| cover(covers, worker, Some(id));
+                    let opened = folder_page::show(ui, &mut self.collection, &folder, &mut cover);
+                    if let Some(opened) = self.report_unsaved(opened) {
+                        self.obey_click(ui.ctx(), opened, true);
+                    }
+                }
+                // It was removed.
+                None => self.turn_to(Page::Songs(List::liked_songs()), Way::AtOnce),
+            },
+        }
+    }
+
+    fn songs_heading(&mut self, ui: &mut Ui, list: &List) {
+        if !is_album(&list.uri) {
+            header::name_row(ui, self.name_ends_at, |ui| self.name_of_list(ui, list));
+            return;
+        }
+        self.album_heading(ui, list);
+    }
+
+    fn name_of_list(&mut self, ui: &mut Ui, list: &List) {
+        if self.history.step_back().is_some() && icons::button(ui, Icon::Back, 12.0, "Back") {
+            self.go_back();
+            return;
+        }
+        if is_artist(&list.uri) {
+            ui.multiply_opacity(self.artist_pages.heading_opacity());
+        }
+        header::name(ui, &list.name);
+        if is_artist(&list.uri) || is_album(&list.uri) {
+            return;
+        }
+        if !matches!(self.arrival, Arrival::Awaited) || self.search.running {
+            ui.weak(self.summary());
+        }
+    }
+
+    fn sort_by_rating(&mut self, list: &str, sorted: bool) {
+        self.ratings.set_sorted(list, sorted);
+        self.save_ratings();
+        self.replace_tracks(self.saved_tracks(list));
+    }
+
+    /// Leaves the song where it is, even in a sorted list, so that it does not
+    /// jump away from the pointer.
+    fn rate(&mut self, song: &str, rating: Option<Rating>) {
+        self.ratings.rate(song, rating);
+        self.save_ratings();
+    }
+
+    fn save_ratings(&mut self) {
+        if let Err(error) = self.store.write(RATINGS, &self.ratings) {
+            log::error!("ratings: {error:#}");
+            self.library_problem = Some(format!("Your ratings were not saved: {error:#}"));
+        }
+    }
+
+    fn problems(&self, ui: &mut Ui) {
+        for problem in [&self.player_problem, &self.library_problem]
+            .into_iter()
+            .flatten()
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, problem);
+        }
+        ui.add_space(4.0);
+    }
+
+    fn summary(&self) -> String {
+        if self.search.running {
+            "Searching…".into()
+        } else if self.search.before.is_some() && self.tracks.is_empty() {
+            "No songs found".into()
+        } else {
+            count(self.tracks.len())
+        }
+    }
+
+    fn songs(&mut self, ui: &mut Ui, list: &List) {
+        // An artist's albums come later, and must not move the songs.
+        let is_plain_list = self.found.is_empty() && !is_artist(&list.uri);
+        let is_awaited = matches!(self.arrival, Arrival::Awaited);
+        if is_plain_list && (is_awaited || !self.tracks.is_empty()) {
+            self.column_names(ui, list, "Songs");
+        }
+        let mut grey_area = ui.available_rect_before_wrap();
+        if is_artist(&list.uri) {
+            self.unfold_banner(ui, list);
+            grey_area.min.y += self.artist_pages.banner_height()
+                + NAMES_HEIGHT
+                + 2.0 * ui.spacing().item_spacing.y;
+        }
+        self.grey_rows(ui, grey_area);
+        let scroll = ScrollArea::vertical().id_salt(&list.uri).auto_shrink(false);
+        let count = self.tracks.len();
+        let height = self.song_height();
+        let click = if is_plain_list {
+            let rows =
+                scroll.show_rows(ui, height, count, |ui, rows| self.song_rows(ui, list, rows));
+            rows.inner
+        } else {
+            let bar = if self.artist_pages.is_folded() {
+                ScrollBarVisibility::VisibleWhenNeeded
+            } else {
+                ScrollBarVisibility::AlwaysHidden
+            };
+            let scroll = scroll.scroll_bar_visibility(bar);
+            let page = scroll.show(ui, |ui| self.songs_and_found(ui, list));
+            self.artist_pages
+                .set_scrolled(page.state.clamped_offset().y);
+            page.inner
+        };
+        if let Some((index, click)) = click {
+            self.obey(ui.ctx(), list, index, click);
+        }
+    }
+
+    /// These lists are short, so every row is laid out.
+    fn songs_and_found(&mut self, ui: &mut Ui, list: &List) -> Option<(usize, SongClick)> {
+        let is_artist = is_artist(&list.uri);
+        let mut opened = None;
+        if is_artist {
+            self.banner(ui, list);
+        } else {
+            opened = self.show_found(ui);
+            ui.add_space(8.0);
+        }
+        let mut click = None;
+        if !self.tracks.is_empty() {
+            let name = if is_artist { "Popular songs" } else { "Songs" };
+            self.column_names(ui, list, name);
+            click = self.song_rows(ui, list, 0..self.tracks.len());
+        }
+        if is_artist {
+            ui.add_space(8.0);
+            opened = self.releases(ui, list);
+        }
+        if let Some(opened) = opened {
+            self.obey_click(ui.ctx(), opened, true);
+            return None;
+        }
+        click
+    }
+
+    fn show_found(&mut self, ui: &mut Ui) -> Option<Opened> {
+        if self.found.is_empty() {
+            return None;
+        }
+        let entrance = self.found_entrance.as_ref();
+        let opacity = entrance.map_or(1.0, Entrance::progress);
+        let (covers, worker) = (&mut self.covers, &self.worker);
+        let mut cover = |id: &str| cover(covers, worker, Some(id));
+        let shown = ui.scope(|ui| {
+            ui.multiply_opacity(opacity);
+            found::show(ui, &self.found, &mut cover)
+        });
+        shown.inner
+    }
+
+    fn song_height(&self) -> f32 {
+        song_height(self.settings.compact)
+    }
+
+    /// The click that turned the page may be the first half of a double click.
+    fn is_page_new(&self, ui: &Ui) -> bool {
+        let longest = ui.options(|options| options.input_options.max_double_click_delay);
+        self.page_turned.elapsed().as_secs_f64() < longest
+    }
+
+    fn song_rows(
+        &mut self,
+        ui: &mut Ui,
+        list: &List,
+        rows: Range<usize>,
+    ) -> Option<(usize, SongClick)> {
+        self.advance_leaving(ui.ctx(), &list.uri);
+        let mut clicked = None;
+        let is_page_new = self.is_page_new(ui);
+        let playing = self
+            .playback
+            .as_ref()
+            .map(|playback| playback.track.uri.as_str());
+        let is_compact = self.settings.compact;
+        ui.multiply_opacity(self.songs_opacity());
+        let is_last_shown = rows.end == self.tracks.len();
+        let mut gaps = Vec::new();
+        for index in rows {
+            gaps.extend(self.leave_gaps(ui, index));
+            let track = &self.tracks[index];
+            let look = RowLook {
+                selected: self.selected == Some(index),
+                playing: playing == Some(track.uri.as_str()),
+                rating: self.ratings.get(&track.uri),
+                is_liked: self.liked.contains(&track.uri),
+                is_compact,
+                can_be_played: true,
+            };
+            let cover = if is_compact {
+                None
+            } else {
+                cover(&mut self.covers, &self.worker, track.cover.as_deref())
+            };
+            let SongRow {
+                response,
+                mut click,
+                selects,
+                is_on_button,
+            } = song_row(ui, track, cover, look, &list.uri);
+            if selects {
+                self.selected = Some(index);
+            }
+            if response.drag_started() {
+                response.dnd_set_drag_payload(DraggedSong {
+                    song: track.clone(),
+                    queued: None,
+                });
+            }
+            if response.double_clicked() && !is_on_button && !is_page_new {
+                click = Some(SongClick::Play);
+            }
+            response.context_menu(|ui| {
+                let playlists = self.collection.editable_playlists();
+                click = song_menu(ui, &playlists, &list.uri, look.is_liked).or(click.take());
+            });
+            clicked = click.map(|click| (index, click)).or(clicked);
+        }
+        if is_last_shown {
+            gaps.extend(self.leave_gaps(ui, self.tracks.len()));
+        }
+        for (which, area) in gaps {
+            self.leaving_row(ui, which, area);
+        }
+        clicked
+    }
+
+    fn obey(&mut self, context: &egui::Context, list: &List, index: usize, click: SongClick) {
+        let Some(track) = self.tracks.get(index).cloned() else {
+            return;
+        };
+        match click {
+            SongClick::Play => self.play(index),
+            SongClick::Remove => self.remove(context, list, track),
+            click => self.obey_about(context, track, click),
+        }
+    }
+
+    /// Shown at once. The worker tells when Spotify does not agree.
+    fn like(&mut self, song: Track, liked: bool) {
+        if liked {
+            self.liked.insert(song.uri.clone());
+        } else {
+            self.liked.remove(&song.uri);
+        }
+        if self.page.shows(LIKED_SONGS) {
+            let mut songs = with_like(std::mem::take(&mut self.tracks), &song, liked);
+            self.arrange(LIKED_SONGS, &mut songs);
+            self.tracks = songs;
+            self.selected = None;
+        }
+        self.request(Request::Like { song, liked });
+    }
+
+    /// Shakes for a song that is there already, as playlists do.
+    fn like_dropped(&mut self, context: &egui::Context, song: Track) {
+        if self.liked.contains(&song.uri) {
+            self.collection.refuse(LIKED_SONGS.to_owned());
+            return;
+        }
+        liking::land_heart(context);
+        self.like(song, true);
+    }
+
+    /// `list` has just been read into the page.
+    fn learn_liked(&mut self, list: &str) {
+        if list == LIKED_SONGS {
+            self.liked = uris_of(&self.tracks);
+        }
+    }
+
+    /// What a click on a song does wherever the song is shown.
+    fn obey_about(&mut self, context: &egui::Context, track: Track, click: SongClick) {
+        let song = track.uri.clone();
+        match click {
+            SongClick::Open(list) => self.open_from_here(Page::Songs(list)),
+            SongClick::Rate(rating) => self.rate(&song, rating),
+            SongClick::Like(true) => {
+                liking::send_heart(context);
+                self.like(track, true);
+            }
+            SongClick::Like(false) => {
+                if self.page.shows(LIKED_SONGS) {
+                    self.slide_away(context, LIKED_SONGS, &track);
+                }
+                self.like(track, false);
+            }
+            SongClick::AddTo(playlist) => self.request(Request::AddSong { playlist, song }),
+            SongClick::AddToNew => {
+                if let Err(error) = self.collection.start_playlist(vec![song]) {
+                    log::error!("sidebar: {error:#}");
+                }
+            }
+            SongClick::PlayNext => self.command(Command::PlayNext(track)),
+            SongClick::AddToQueue => self.command(Command::AddToQueue {
+                song: track,
+                before: None,
+            }),
+            SongClick::Play | SongClick::Remove => {}
+        }
+    }
+
+    fn player(&mut self, ui: &mut Ui) {
+        let Some(playback) = self.playback.clone() else {
+            if self.settings.record != Place::Off {
+                ui.horizontal_centered(|ui| self.small_picture(ui));
+            }
+            return;
+        };
+        if playback.clock.playing {
+            ui.ctx().request_repaint_after(CLOCK_REFRESH);
+        }
+        ui.horizontal_centered(|ui| {
+            self.now_playing(ui, &playback);
+            self.buttons(ui, playback.clock.playing);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.volume_slider(ui, playback.volume);
+                self.seek_slider(ui, &playback);
+            });
+        });
+    }
+
+    /// The record, or only the cover, beside the name of the song.
+    fn small_picture(&mut self, ui: &mut Ui) {
+        if self.settings.record == Place::Sidebar {
+            return;
+        }
+        let (area, _) = ui.allocate_exact_size(Vec2::splat(VINYL_SIZE), Sense::hover());
+        if self.settings.record == Place::Player {
+            self.record(ui, area);
+            return;
+        }
+        // The small one is too coarse for this size.
+        let shown = self.playing_cover(true);
+        let area = Rect::from_center_size(area.center(), Vec2::splat(PLAYING_COVER_SIZE));
+        paint_cover(ui, shown, area);
+    }
+
+    fn now_playing(&mut self, ui: &mut Ui, playback: &Playback) {
+        let track = &playback.track;
+        self.small_picture(ui);
+        let (area, _) = ui.allocate_exact_size(vec2(NAMES_WIDTH, VINYL_SIZE), Sense::hover());
+        let text = area.shrink2(vec2(0.0, 5.0));
+        let names = text.split_top_bottom_at_fraction(0.5);
+        let shown = match &self.page {
+            Page::Songs(list) => list.uri.as_str(),
+            Page::Folder(_) | Page::Queue | Page::Lyrics | Page::Options => "",
+        };
+        let id = Id::unique("now playing");
+        let pointed =
+            links::title_and_artists(ui, id, names, links::ARTISTS_SIZE, track, shown, false);
+        if let Some(Pointed { leads_to, response }) = pointed
+            && response.clicked()
+        {
+            self.open_from_here(Page::Songs(leads_to));
+        }
+    }
+
+    fn buttons(&mut self, ui: &mut Ui, playing: bool) {
+        let shuffle = self.options.shuffle;
+        let name = if shuffle {
+            "Shuffle: on"
+        } else {
+            "Shuffle: off"
+        };
+        if icons::toggle(ui, Icon::Shuffle, 16.0, name, shuffle) {
+            self.options.shuffle = !shuffle;
+            self.command(Command::Shuffle(!shuffle));
+            self.save_options();
+        }
+        if icons::button(ui, Icon::Previous, 16.0, "Previous") {
+            self.command(Command::Previous);
+        }
+        let (icon, name) = if playing {
+            (Icon::Pause, "Pause")
+        } else {
+            (Icon::Play, "Play")
+        };
+        if icons::main_button(ui, icon, name) {
+            self.toggle();
+        }
+        if icons::button(ui, Icon::Next, 16.0, "Next") {
+            self.command(Command::Next);
+        }
+        let repeat = self.options.repeat;
+        let (icon, name, after) = match repeat {
+            Repeat::Off => (Icon::Repeat, "Repeat: off", Repeat::All),
+            Repeat::All => (Icon::Repeat, "Repeat: all", Repeat::One),
+            Repeat::One => (Icon::RepeatOne, "Repeat: one", Repeat::Off),
+        };
+        if icons::toggle(ui, icon, 16.0, name, repeat != Repeat::Off) {
+            self.options.repeat = after;
+            self.command(Command::Repeat(after));
+            self.save_options();
+        }
+    }
+
+    fn save_options(&mut self) {
+        if let Err(error) = self.store.write(OPTIONS, &self.options) {
+            log::error!("options: {error:#}");
+            self.library_problem = Some(format!("Shuffle and repeat were not saved: {error:#}"));
+        }
+    }
+
+    fn seek_slider(&mut self, ui: &mut Ui, playback: &Playback) {
+        let duration = Duration::from_millis(playback.track.duration_ms);
+        let position = playback.clock.now().min(duration);
+        let mut seconds = self.seeking.unwrap_or(position.as_secs_f32());
+        let shown = Duration::from_secs_f32(seconds);
+        // As wide as they can get, so that the timeline stays where it is.
+        let widest = ui.painter().layout_no_wrap(
+            time_left(duration, Duration::ZERO),
+            FontId::proportional(TIME_SIZE),
+            ui.visuals().text_color(),
+        );
+        let time_width = widest.size().x;
+        self.length_or_time_left(ui, time_width, duration, shown);
+        let width = ui.available_width() - time_width - ui.spacing().item_spacing.x;
+        let end = duration.as_secs_f32().max(1.0);
+        let slider = slider::show(ui, width.max(60.0), &mut seconds, 0.0..=end);
+        let (area, _) = ui.allocate_exact_size(vec2(time_width, TIME_HEIGHT), Sense::hover());
+        ui.painter().text(
+            area.right_center(),
+            Align2::RIGHT_CENTER,
+            time(shown),
+            FontId::proportional(TIME_SIZE),
+            ui.visuals().weak_text_color(),
+        );
+        if let Some(quality) = &playback.quality {
+            let below = pos2(slider.rect.center().x, slider.rect.bottom() + 4.0);
+            let color = ui.visuals().weak_text_color();
+            let font = FontId::proportional(QUALITY_SIZE);
+            ui.painter()
+                .text(below, Align2::CENTER_TOP, quality, font, color);
+        }
+        if slider.dragged() || slider.changed() {
+            self.seeking = Some(seconds);
+        }
+        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+            self.seeking = None;
+            self.seek(Duration::from_secs_f32(seconds));
+        }
+    }
+
+    fn seek(&mut self, position: Duration) {
+        if let Some(shown) = &mut self.playback {
+            shown.clock.position = position;
+            shown.clock.at = Instant::now();
+        }
+        self.command(Command::Seek(position));
+    }
+
+    /// A click changes one into the other.
+    fn length_or_time_left(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        duration: Duration,
+        position: Duration,
+    ) {
+        let (text, name) = if self.settings.shows_time_left {
+            (time_left(duration, position), "Show the length")
+        } else {
+            (time(duration), "Show the time left")
+        };
+        let size = vec2(width, TIME_HEIGHT);
+        let (area, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+        let color = if response.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let font = FontId::proportional(TIME_SIZE);
+        ui.painter()
+            .text(area.left_center(), Align2::LEFT_CENTER, text, font, color);
+        paint_focus(ui, &response);
+        let response = response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(name);
+        if pressed(ui, &response) {
+            self.settings.shows_time_left = !self.settings.shows_time_left;
+            self.save_settings();
+        }
+    }
+
+    fn volume_slider(&mut self, ui: &mut Ui, mut volume: u8) {
+        if slider::show(ui, VOLUME_WIDTH, &mut volume, 0..=100)
+            .on_hover_text("Volume")
+            .changed()
+        {
+            if let Some(playback) = &mut self.playback {
+                playback.volume = volume;
+                if playback.is_here {
+                    self.volume = Some(volume);
+                }
+            }
+            self.command(Command::Volume(volume));
+        }
+        let (area, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        let color = ui.visuals().text_color();
+        icons::paint(ui.painter(), Icon::Volume(volume), area, 16.0, color);
+    }
+
+    fn report_speed(&mut self, frame: &eframe::Frame) {
+        if !self.drew_first_frame {
+            self.drew_first_frame = true;
+            log::info!("window ready after {:?}", self.started.elapsed());
+        }
+        let last = Duration::from_secs_f32(frame.info().cpu_usage.unwrap_or(0.0));
+        if last > SLOW_FRAME {
+            log::warn!("slow frame: {last:?}");
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.report_speed(frame);
+        self.covers.begin_frame();
+        let context = ui.ctx().clone();
+        self.receive(&context);
+        self.history_keys(&context);
+        self.keys(&context);
+        self.follow_size(&context);
+
+        egui::Panel::bottom("player")
+            .exact_size(PLAYER_HEIGHT)
+            .show(ui, |ui| self.player(ui));
+        egui::Panel::left("playlists")
+            .exact_size(SIDEBAR_WIDTH)
+            .show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.main_area(ui));
+        self.open_after_one_click(&context);
+        self.save_volume(&context);
+        self.offer_undo(&context);
+        paint_dragged(&context);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        // Waits for Soloist to stop, so the music never outlives the window.
+        self.worker = None;
+        if let Some(thread) = self.worker_thread.take()
+            && thread.join().is_err()
+        {
+            log::error!("the worker crashed");
+        }
+    }
+}
+
+enum SongClick {
+    Play,
+    Open(List),
+    Rate(Option<Rating>),
+    Like(bool),
+    AddTo(String),
+    AddToNew,
+    PlayNext,
+    AddToQueue,
+    /// From the playlist or queue it is shown in.
+    Remove,
+}
+
+/// `playlists` are those the user may change, `shown` the list the song is in.
+fn song_menu(
+    ui: &mut Ui,
+    playlists: &[&Playlist],
+    shown: &str,
+    is_liked: bool,
+) -> Option<SongClick> {
+    let mut click = None;
+    if ui.button("Play next").clicked() {
+        click = Some(SongClick::PlayNext);
+    }
+    if ui.button("Add to queue").clicked() {
+        click = Some(SongClick::AddToQueue);
+    }
+    ui.menu_button("Add to playlist", |ui| {
+        if ui.button("New playlist").clicked() {
+            click = Some(SongClick::AddToNew);
+        }
+        ui.separator();
+        ScrollArea::vertical()
+            .max_height(MENU_HEIGHT)
+            .show(ui, |ui| {
+                for playlist in playlists.iter().filter(|playlist| playlist.uri != shown) {
+                    if ui.button(&playlist.name).clicked() {
+                        click = Some(SongClick::AddTo(playlist.uri.clone()));
+                    }
+                }
+            });
+    });
+    if ui.button(heart::name(is_liked)).clicked() {
+        click = Some(SongClick::Like(!is_liked));
+    }
+    let is_editable = playlists.iter().any(|playlist| playlist.uri == shown);
+    if is_editable && ui.button("Remove from playlist").clicked() {
+        click = Some(SongClick::Remove);
+    }
+    click
+}
+
+#[derive(Clone, Copy)]
+struct RowLook {
+    selected: bool,
+    playing: bool,
+    rating: Option<Rating>,
+    is_liked: bool,
+    is_compact: bool,
+    /// Its cover has a play button.
+    can_be_played: bool,
+}
+
+struct SongRow {
+    response: egui::Response,
+    click: Option<SongClick>,
+    /// The song is to be selected.
+    selects: bool,
+    /// The pointer is on the play button, where one click is enough.
+    is_on_button: bool,
+}
+
+/// `None` anywhere but on Windows.
+fn window_handle(creation: &eframe::CreationContext<'_>) -> Option<*mut c_void> {
+    match creation.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(window) => Some(window.hwnd.get() as *mut c_void),
+        _ => None,
+    }
+}
+
+/// Comes before the built-in fonts, which fill in what it lacks.
+fn font() -> FontInsert {
+    let data = include_bytes!("../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf");
+    let families = [FontFamily::Proportional, FontFamily::Monospace];
+    FontInsert::new(
+        "JetBrains Mono",
+        FontData::from_static(data),
+        families
+            .map(|family| InsertFontFamily {
+                family,
+                priority: FontPriority::Highest,
+            })
+            .to_vec(),
+    )
+}
+
+fn cover(covers: &mut Covers, worker: &Option<Worker>, id: Option<&str>) -> Option<TextureId> {
+    let texture = covers.get(id?, |id| {
+        if let Some(worker) = worker {
+            let _ = worker.requests.send(Request::Cover(id.to_owned()));
+        }
+    });
+    texture.map(|texture| texture.id())
+}
+
+fn song_height(is_compact: bool) -> f32 {
+    if is_compact {
+        COMPACT_SONG_HEIGHT
+    } else {
+        SONG_HEIGHT
+    }
+}
+
+/// `shown` is the list it is in.
+fn song_row(
+    ui: &mut Ui,
+    track: &Track,
+    cover: Option<TextureId>,
+    look: RowLook,
+    shown: &str,
+) -> SongRow {
+    let height = song_height(look.is_compact);
+    let size = vec2(ui.available_width(), height);
+    let (area, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    // The stars and links lie on top of the row and are pointed at on their own.
+    let is_pointed_at = response.contains_pointer();
+    paint_row(ui, area, look.selected, is_pointed_at);
+    paint_focus(ui, &response);
+
+    let columns = Columns::of(area, look.is_compact);
+    let mut is_on_button = false;
+    if let Some(place) = columns.cover {
+        paint_cover(ui, cover, place);
+        is_on_button = look.can_be_played && play_button::over_cover(ui, &response, place);
+    }
+    let names = (columns.title, columns.artists);
+    // On the same line as the album they are as large.
+    let size = if look.is_compact {
+        TextStyle::Body.resolve(ui.style()).size
+    } else {
+        links::ARTISTS_SIZE
+    };
+    let artist = links::title_and_artists(ui, response.id, names, size, track, shown, look.playing);
+    let album = links::album(ui, response.id, columns.album, track, shown);
+    let stars_id = response.id.with("stars");
+    let stars = stars::show(ui, stars_id, columns.stars, look.rating, is_pointed_at);
+    ui.painter().text(
+        columns.duration.right_center(),
+        Align2::RIGHT_CENTER,
+        time(Duration::from_millis(track.duration_ms)),
+        FontId::proportional(13.0),
+        ui.visuals().weak_text_color(),
+    );
+    let mut click = stars.map(|click| match click {
+        stars::Click::Rate(rating) => SongClick::Rate(Some(rating)),
+        stars::Click::Remove => SongClick::Rate(None),
+    });
+    let heart_id = response.id.with("heart");
+    if heart::show(ui, heart_id, columns.heart, look.is_liked, is_pointed_at) {
+        click = Some(SongClick::Like(!look.is_liked));
+    }
+    let link = artist.or(album);
+    let is_on_link = link.is_some();
+    if let Some(link) = link {
+        if link.response.clicked() {
+            click = Some(SongClick::Open(link.leads_to));
+        }
+        if link.response.secondary_clicked() {
+            // Opens the menu of the song.
+            response = response.union(link.response);
+        }
+    }
+    let is_button_clicked = is_on_button && response.clicked() && !response.double_clicked();
+    if is_button_clicked || pressed_with_keys(ui, &response) {
+        click = Some(SongClick::Play);
+    }
+    let is_pressed = pressed(ui, &response) && !is_on_link;
+    SongRow {
+        selects: is_pressed || response.secondary_clicked(),
+        response,
+        click,
+        is_on_button,
+    }
+}
+
+fn saved_volume(store: &Store) -> Option<u8> {
+    store.read(VOLUME).filter(|volume| *volume <= 100)
+}
+
+fn uris_of(songs: &[Track]) -> HashSet<String> {
+    songs.iter().map(|song| song.uri.clone()).collect()
+}
+
+fn count(songs: usize) -> String {
+    match songs {
+        1 => "1 song".to_owned(),
+        _ => format!("{songs} songs"),
+    }
+}
+
+fn time(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Sets buttons that belong together apart from others.
+fn divider(ui: &mut Ui) {
+    let (area, _) = ui.allocate_exact_size(DIVIDER, Sense::hover());
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().vline(area.center().x, area.y_range(), line);
+}
+
+/// In whole seconds, so that it adds up with the time that has passed.
+fn time_left(duration: Duration, position: Duration) -> String {
+    let left = duration.as_secs().saturating_sub(position.as_secs());
+    format!("-{}", time(Duration::from_secs(left)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use eframe::egui::{
+        Context, DragAndDrop, Event as Input, Modifiers, MouseWheelSource, MouseWheelUnit,
+        PointerButton, Pos2, RawInput, Shape, TouchPhase,
+    };
+    use tokio::sync::{
+        mpsc::{UnboundedReceiver, unbounded_channel},
+        watch,
+    };
+
+    use super::*;
+    use crate::{
+        collection::Click,
+        lyrics::{Line, Lyrics},
+        model::{Artist, Links, Release, ReleaseDate},
+        player::Upcoming,
+        queue::Queued,
+        ratings::STARS,
+        soloist::{ApiKey, Wanted},
+        sound::Normalization,
+        switch,
+        themes::{Accent, Theme},
+        tone::Tone,
+        vinyl::Finish,
+    };
+
+    /// Everything in the window, without a real one around it.
+    struct Window {
+        app: App,
+        context: Context,
+        texts: Vec<(String, Pos2)>,
+        hears_keys: bool,
+    }
+
+    fn texts_in(shape: &Shape, texts: &mut Vec<(String, Pos2)>) {
+        match shape {
+            Shape::Text(text) => {
+                let center = text.pos + text.galley.rect.center().to_vec2();
+                texts.push((text.galley.text().to_owned(), center));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts_in(shape, texts)),
+            _ => {}
+        }
+    }
+
+    impl Window {
+        fn open(store: &Store) -> Self {
+            let mut app = App::offline(store.clone(), Vec::new(), Covers::default()).unwrap();
+            app.open(Page::Songs(List::liked_songs()));
+            let mut window = Self {
+                app,
+                context: Context::default(),
+                texts: Vec::new(),
+                hears_keys: false,
+            };
+            window.app.settings.apply(&window.context);
+            window.settle();
+            window
+        }
+
+        fn draw(&mut self, events: Vec<Input>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
+                events,
+                ..RawInput::default()
+            };
+            let hears_keys = self.hears_keys;
+            let app = &mut self.app;
+            let mut output = self.context.run_ui(input, |ui| {
+                app.receive(&ui.ctx().clone());
+                app.history_keys(&ui.ctx().clone());
+                if hears_keys {
+                    app.keys(&ui.ctx().clone());
+                }
+                egui::Panel::bottom("player")
+                    .exact_size(PLAYER_HEIGHT)
+                    .show(ui, |ui| app.player(ui));
+                egui::Panel::left("playlists")
+                    .exact_size(SIDEBAR_WIDTH)
+                    .show(ui, |ui| app.sidebar(ui));
+                egui::CentralPanel::default().show(ui, |ui| app.main_area(ui));
+                app.open_after_one_click(&ui.ctx().clone());
+                app.save_volume(&ui.ctx().clone());
+                app.offer_undo(&ui.ctx().clone());
+            });
+            output.textures_delta.clear();
+            self.texts.clear();
+            for shape in &output.shapes {
+                texts_in(&shape.shape, &mut self.texts);
+            }
+        }
+
+        /// Like a frame of the real window, where keys come first.
+        fn keys(&mut self, events: Vec<Input>) {
+            self.hears_keys = true;
+            self.draw(events);
+            self.hears_keys = false;
+            self.draw(Vec::new());
+        }
+
+        /// Until everything has reached its place.
+        fn settle(&mut self) {
+            for _ in 0..60 {
+                self.draw(Vec::new());
+            }
+        }
+
+        /// With the pointer in the middle of the window.
+        fn scroll(&mut self, distance: f32) {
+            self.draw(vec![
+                Input::PointerMoved(pos2(700.0, 350.0)),
+                Input::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, distance),
+                    phase: TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: MouseWheelSource::Wheel,
+                },
+            ]);
+            self.settle();
+        }
+
+        /// The middle of the first such text, if it is on screen.
+        fn find(&self, text: &str) -> Option<Pos2> {
+            let found = self.texts.iter().find(|(shown, _)| shown == text);
+            found.map(|(_, center)| *center)
+        }
+
+        fn press(&mut self, pos: Pos2, pressed: bool) {
+            self.draw(vec![Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        /// Holds the song `title` over `target`, without letting go.
+        fn drag(&mut self, title: &str, target: &str) -> Pos2 {
+            self.drag_beside(title, target, 0.0)
+        }
+
+        /// The same, but `below` the middle of it.
+        fn drag_beside(&mut self, title: &str, target: &str, below: f32) -> Pos2 {
+            let to = self.find(target).unwrap() + vec2(0.0, below);
+            self.drag_to(title, to)
+        }
+
+        fn drag_to(&mut self, title: &str, to: Pos2) -> Pos2 {
+            self.drag_from(self.find(title).unwrap(), to)
+        }
+
+        fn drag_from(&mut self, from: Pos2, to: Pos2) -> Pos2 {
+            self.draw(vec![Input::PointerMoved(from)]);
+            self.press(from, true);
+            for pos in [from.lerp(to, 0.5), to] {
+                self.draw(vec![Input::PointerMoved(pos)]);
+            }
+            to
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.click_with(PointerButton::Primary, pos);
+        }
+
+        fn click_with(&mut self, button: PointerButton, pos: Pos2) {
+            let button = |pressed| Input::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.draw(vec![Input::PointerMoved(pos)]);
+            self.draw(vec![button(true)]);
+            self.draw(vec![button(false)]);
+        }
+
+        /// What was drawn with this size, from the top down.
+        fn drawn(&self, size: Vec2) -> Vec<Rect> {
+            self.drawn_like(|drawn| (drawn - size).length() < 0.1)
+        }
+
+        fn drawn_like(&self, fits: impl Fn(Vec2) -> bool) -> Vec<Rect> {
+            let mut areas: Vec<Rect> = self.context.viewport(|viewport| {
+                let widgets = &viewport.prev_pass.widgets;
+                widgets
+                    .layers()
+                    .flat_map(|(_, widgets)| widgets)
+                    .map(|widget| widget.rect)
+                    .filter(|area| fits(area.size()))
+                    .collect()
+            });
+            areas.sort_by(|one, other| one.top().total_cmp(&other.top()));
+            areas
+        }
+
+        /// The switch beside this name.
+        fn flip(&mut self, name: &str) {
+            let row = self.find(name).unwrap().y;
+            let switches = self.drawn_like(|size| size.y == switch::HEIGHT);
+            let is_beside = |area: &&Rect| (area.center().y - row).abs() < 5.0;
+            let place = switches.iter().find(is_beside).unwrap().center();
+            self.click(place);
+        }
+
+        fn click_star(&mut self, row: usize, star: f32) {
+            self.click_star_in(COVER_SIZE, row, star);
+        }
+
+        fn click_star_in(&mut self, height: f32, row: usize, star: f32) {
+            let stars = self.drawn(vec2(stars::WIDTH, height))[row];
+            let x = stars.left() + stars::WIDTH * (star - 0.25) / f32::from(STARS);
+            self.click(pos2(x, stars.center().y));
+        }
+
+        fn click_sort(&mut self) {
+            let button = self.drawn(vec2(stars::WIDTH, NAMES_HEIGHT))[0];
+            self.click(button.center());
+        }
+
+        fn songs(&self) -> String {
+            self.app.tracks.iter().map(|t| t.uri.as_str()).collect()
+        }
+
+        fn stars(&self, song: &str) -> Option<f32> {
+            self.app.ratings.get(song).map(Rating::stars)
+        }
+    }
+
+    #[test]
+    fn songs_are_rated_and_sorted_with_the_mouse_and_stay_so() {
+        let root = std::env::temp_dir().join(format!("riddim-rating-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let songs = ["a", "b", "c", "d"].map(|uri| Track {
+            uri: uri.into(),
+            ..Track::default()
+        });
+        store.write(LIKED_SONGS, &songs).unwrap();
+
+        let mut window = Window::open(&store);
+        window.click_star(1, 3.5);
+        window.click_star(2, 5.0);
+        window.click_star(3, 2.0);
+        window.click_star(3, 2.0);
+        assert_eq!(window.stars("b"), Some(3.5));
+        assert_eq!(window.stars("c"), Some(5.0));
+        assert_eq!(window.stars("d"), None, "the second click removes it");
+        assert_eq!(window.songs(), "abcd");
+
+        window.click_sort();
+        assert_eq!(window.songs(), "cbad");
+        window.click_star(3, 4.0);
+        assert_eq!(window.songs(), "cbad", "a song stays under the pointer");
+
+        let mut window = Window::open(&store);
+        assert_eq!(window.songs(), "cdba");
+        window.click_sort();
+        assert_eq!(window.songs(), "abcd");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_search_opens_beside_the_name_and_closes_again() {
+        let (store, mut window) = with_playlists("search-field");
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.settle();
+        let key = |key, modifiers| Input::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let field = |window: &Window| {
+            let field = window.context.read_response(Id::unique("search"));
+            field.filter(|field| field.has_focus()).map(|it| it.rect)
+        };
+        let buttons = window.drawn(Vec2::splat(34.0));
+        let mut buttons: Vec<Rect> = buttons.into_iter().filter(|it| it.top() < 40.0).collect();
+        buttons.sort_by(|one, other| one.left().total_cmp(&other.left()));
+        let glass = buttons[0].center();
+        assert!(window.texts.iter().any(|(text, place)| {
+            text == "One" && place.x > SIDEBAR_WIDTH && (place.y - glass.y).abs() < 5.0
+        }));
+        assert_eq!(field(&window), None);
+
+        window.click(glass);
+        window.settle();
+        let opened = field(&window).unwrap();
+        assert!(opened.width() > 200.0 && opened.left() < glass.x - 200.0);
+        window.draw(vec![Input::Text("blue".into())]);
+        window.app.search();
+        window.settle();
+        assert!(window.app.page.shows("search:blue"));
+        window.click(pos2(700.0, 600.0));
+        window.settle();
+        let query = window
+            .texts
+            .iter()
+            .find(|(text, _)| text == "blue")
+            .cloned();
+        assert!(query.is_some(), "it stays with its results");
+
+        window.draw(vec![key(Key::F, Modifiers::COMMAND)]);
+        window.settle();
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.settle();
+        assert_eq!(window.songs(), "abcdef", "back where it was");
+        assert_eq!(field(&window), None);
+
+        window.draw(vec![key(Key::F, Modifiers::COMMAND)]);
+        window.settle();
+        let glass = field(&window).unwrap().left_center() - vec2(17.0, 0.0);
+        window.click(glass);
+        window.settle();
+        assert_eq!(field(&window), None, "a second click closes it");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_search_leads_to_an_album_and_back() {
+        let root = std::env::temp_dir().join(format!("riddim-found-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            ..Track::default()
+        };
+        store.write(LIKED_SONGS, &[song("liked")]).unwrap();
+        store.write("album", &[song("1"), song("2")]).unwrap();
+
+        let mut window = Window::open(&store);
+        window.app.search.text = "blue".into();
+        window.app.search();
+        window.app.tracks = vec![song("hit")];
+        window.app.found.albums = vec![Album {
+            uri: "album".into(),
+            name: "Blue".into(),
+            ..Album::default()
+        }];
+        window.draw(Vec::new());
+        let album = window.drawn_like(|size| (size.y - found::ROW_HEIGHT).abs() < 0.1)[0];
+        window.click(album.center());
+        window.settle();
+        assert_eq!(window.songs(), "12");
+        assert_eq!(window.app.current(), "album");
+
+        window.draw(Vec::new());
+        let back = window.drawn(Vec2::splat(30.0))[0];
+        window.click(back.center());
+        assert_eq!(window.songs(), "hit");
+        assert_eq!(window.app.found.albums.len(), 1);
+
+        window.app.search.text.clear();
+        window.app.search();
+        assert_eq!(window.songs(), "liked", "an emptied search ends");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_on_a_song_lead_to_its_artists_and_album_and_back() {
+        let root = std::env::temp_dir().join(format!("riddim-links-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let list = |name: &str| List {
+            uri: format!("spotify:{name}"),
+            name: name.into(),
+        };
+        let song = |uri: &str, artists: &[&str]| Track {
+            uri: uri.into(),
+            title: uri.into(),
+            artists: artists.join(", "),
+            album: "Blue".into(),
+            links: Some(Links {
+                artists: artists.iter().map(|name| list(name)).collect(),
+                album: list("Blue"),
+            }),
+            ..Track::default()
+        };
+        let before_links = Track {
+            links: None,
+            ..song("2", &["Old"])
+        };
+        let liked = [song("1", &["Miles", "Coltrane"]), before_links];
+        store.write(LIKED_SONGS, &liked).unwrap();
+        let popular = [song("3", &["Coltrane"]), song("4", &["Coltrane"])];
+        store.write("spotify:Coltrane", &popular).unwrap();
+        store
+            .write("spotify:Blue", &[song("5", &["Miles"])])
+            .unwrap();
+        let mut window = Window::open(&store);
+
+        for (name, songs) in [("Coltrane", "34"), ("Blue", "5")] {
+            let link = window.find(name).unwrap();
+            window.click(link);
+            assert_eq!(window.app.current(), format!("spotify:{name}"));
+            assert_eq!(window.songs(), songs);
+            window.settle();
+            let same = window.texts.iter().rfind(|(text, _)| text == name);
+            let same = same.unwrap().1;
+            window.click(same);
+            assert_eq!(window.app.history.back.len(), 1, "it is the page shown");
+
+            window.app.go_back();
+            window.settle();
+            assert_eq!(window.songs(), "12");
+            assert_eq!(window.app.selected, None);
+        }
+
+        let link = window.find("Coltrane").unwrap();
+        window.click(link);
+        window.click(link);
+        assert_eq!(window.app.current(), "spotify:Coltrane");
+        assert!(window.app.playback.is_none(), "the page turned under it");
+        window.app.go_back();
+        window.settle();
+
+        let old = window.find("Old").unwrap();
+        window.click(old);
+        assert_eq!(window.app.current(), LIKED_SONGS);
+        assert_eq!(window.app.selected, Some(1));
+
+        window.click_with(PointerButton::Secondary, link);
+        window.draw(Vec::new());
+        assert!(window.find("Add to playlist").is_some());
+        assert_eq!(window.app.selected, Some(0));
+        window.click(old);
+
+        window.drag("Miles", "Playlists");
+        let song = DragAndDrop::payload::<DraggedSong>(&window.context).unwrap();
+        assert_eq!(song.song.uri, "1");
+        window.press(old, false);
+
+        window.app.show_at_once(popular[0].clone());
+        window.app.open(Page::Songs(list("Blue")));
+        window.settle();
+        let playing = window.find("Coltrane").unwrap();
+        window.click(playing);
+        assert_eq!(window.app.current(), "spotify:Coltrane");
+        window.app.go_back();
+        assert_eq!(window.songs(), "5");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A worker that only writes down what it is asked.
+    fn listen(app: &mut App) -> (UnboundedReceiver<Request>, std::sync::mpsc::Sender<Event>) {
+        let (asked, _, sender) = listen_to_all(app);
+        (asked, sender)
+    }
+
+    fn listen_to_all(
+        app: &mut App,
+    ) -> (
+        UnboundedReceiver<Request>,
+        UnboundedReceiver<Command>,
+        std::sync::mpsc::Sender<Event>,
+    ) {
+        let (requests, asked) = unbounded_channel();
+        let (player, commands) = unbounded_channel();
+        let (sender, events) = std::sync::mpsc::channel();
+        app.worker = Some(Worker {
+            requests,
+            player,
+            soloist: watch::channel(Wanted::default()).0,
+            tone: watch::channel(Tone::default()).0,
+            events,
+        });
+        (asked, commands, sender)
+    }
+
+    #[test]
+    fn an_artist_seen_for_the_first_time_does_not_pop_in() {
+        let root = std::env::temp_dir().join(format!("riddim-arrive-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let list = "spotify:artist:new";
+        window.app.open(Page::Songs(List {
+            uri: list.into(),
+            name: "New".into(),
+        }));
+        window.settle();
+        assert!(matches!(window.app.arrival, Arrival::Awaited));
+        assert_eq!(window.find("0 songs"), None, "not known yet");
+
+        let song = Track {
+            uri: "song".into(),
+            title: "Hit".into(),
+            ..Track::default()
+        };
+        events
+            .send(Event::Tracks {
+                list: list.into(),
+                tracks: vec![song],
+            })
+            .unwrap();
+        window.draw(Vec::new());
+        assert!(window.app.songs_opacity() < 0.5, "it fades in");
+        window.settle();
+        let place = window.find("Hit").unwrap();
+
+        let mut found = Found::default();
+        found.albums.push(Album {
+            uri: "album".into(),
+            name: "Blue".into(),
+            ..Album::default()
+        });
+        events
+            .send(Event::Found {
+                list: list.into(),
+                found,
+            })
+            .unwrap();
+        window.settle();
+        assert!(window.find("Blue").is_some());
+        assert_eq!(window.find("Hit"), Some(place), "it stays where it was");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_artists_releases_are_in_tabs_and_the_name_is_on_the_banner() {
+        let root = std::env::temp_dir().join(format!("riddim-artist-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, events) = listen(&mut window.app);
+        let artist = List {
+            uri: "spotify:artist:joni".into(),
+            name: "Joni".into(),
+        };
+        store.write(&artist.uri, &[named("hit")]).unwrap();
+        window.app.open_from_here(Page::Songs(artist.clone()));
+        window.settle();
+        let place = window.find("hit").unwrap();
+        assert!(window.find("Joni").is_some());
+
+        let release = |name: &str, release| Album {
+            uri: format!("spotify:album:{name}"),
+            name: name.into(),
+            released: ReleaseDate::new(1971, 6, 22),
+            release,
+            ..Album::default()
+        };
+        let mut albums = vec![release("Song", Release::Single)];
+        albums.extend((0..30).map(|number| release(&format!("LP {number}"), Release::Album)));
+        let found = Found {
+            albums,
+            ..Found::default()
+        };
+        let list = artist.uri.clone();
+        events.send(Event::Found { list, found }).unwrap();
+        events
+            .send(Event::Banner {
+                artist: artist.uri.clone(),
+                picture: "wide".into(),
+            })
+            .unwrap();
+        window.settle();
+        assert_eq!(window.find("hit"), Some(place), "it stays where it was");
+        assert!(window.find("LP 0").is_some() && window.find("22 June 1971").is_some());
+        assert_eq!(window.find("Song"), None);
+        assert_eq!(window.find("EPs"), None, "there are none");
+        let banner = std::iter::from_fn(|| asked.try_recv().ok())
+            .filter(|request| matches!(request, Request::Banner(id) if id == "wide"));
+        assert_eq!(banner.count(), 1);
+
+        window.scroll(-250.0);
+        window.settle();
+        let singles = window.find("Singles").unwrap();
+        window.click(singles);
+        window.draw(Vec::new());
+        let arriving = window.find("Song").unwrap();
+        window.settle();
+        assert!(
+            window.find("Song").unwrap().x < arriving.x,
+            "from the right"
+        );
+        assert_eq!(window.find("Singles"), Some(singles), "it does not jump");
+        assert_eq!(window.find("LP 0"), None);
+
+        window.app.open_from_here(Page::Songs(List::liked_songs()));
+        window.settle();
+        window.app.go_back();
+        window.app.found.albums = vec![
+            release("Song", Release::Single),
+            release("LP", Release::Album),
+        ];
+        window.settle();
+        assert!(window.find("Song").is_some(), "the tab is remembered");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_release_of_one_song_plays_and_others_open() {
+        let (store, mut window) = with_playlists("one-song");
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        let artist = "spotify:artist:joni";
+        store.write("spotify:album:solo", &[named("s")]).unwrap();
+        window.app.open_from_here(Page::Songs(List {
+            uri: artist.into(),
+            name: "Joni".into(),
+        }));
+        window.app.found.albums = [("solo", true), ("pair", false)]
+            .map(|(name, is_one_song)| Album {
+                uri: format!("spotify:album:{name}"),
+                name: name.into(),
+                release: Release::Single,
+                is_one_song,
+                ..Album::default()
+            })
+            .into();
+        window.settle();
+        let solo = window.find("solo").unwrap();
+        window.click(solo);
+        window.settle();
+        assert_eq!(played(&mut commands), [("s".to_owned(), 0)]);
+        assert!(window.app.page.shows(artist));
+
+        let pair = window.find("pair").unwrap();
+        window.click(pair);
+        window.settle();
+        assert_eq!(played(&mut commands), []);
+        assert!(window.app.page.shows("spotify:album:pair"));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn scrolling_up_at_the_top_shows_the_whole_banner_instead_of_the_page() {
+        let root = std::env::temp_dir().join(format!("riddim-banner-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let artist = List {
+            uri: "spotify:artist:joni".into(),
+            name: "Joni".into(),
+        };
+        let songs: Vec<Track> = (0..30)
+            .map(|number| named(&format!("hit {number}")))
+            .collect();
+        store.write(&artist.uri, &songs).unwrap();
+        window.app.open_from_here(Page::Songs(artist.clone()));
+        window.settle();
+        let place = window.find("hit 0").unwrap();
+        window.scroll(80.0);
+        assert_eq!(window.find("hit 0"), Some(place), "there is no picture yet");
+
+        let picture = String::from("wide");
+        events
+            .send(Event::Banner {
+                artist: artist.uri,
+                picture: picture.clone(),
+            })
+            .unwrap();
+        window.settle();
+        events
+            .send(Event::Cover {
+                id: picture,
+                image: egui::ColorImage::filled([100, 50], egui::Color32::RED),
+            })
+            .unwrap();
+        window.settle();
+        assert_eq!(window.find("hit 0"), Some(place), "it stays where it was");
+
+        window.scroll(40.0);
+        let lower = window.find("hit 0").unwrap();
+        assert!((lower.y - place.y - 40.0).abs() < 1.0, "{lower:?}");
+        window.scroll(2000.0);
+        assert_eq!(window.find("hit 0"), None, "only the picture is left");
+        assert!(window.find("Joni").is_some(), "above the page");
+        window.scroll(-2000.0);
+        assert!(window.app.artist_pages.is_folded());
+        window.scroll(5000.0);
+        assert_eq!(window.find("hit 0"), Some(place), "it stops at the top");
+        window.scroll(2000.0);
+        window.app.open_from_here(Page::Songs(List::liked_songs()));
+        window.app.go_back();
+        window.settle();
+        assert_eq!(window.find("hit 0"), Some(place), "it is folded again");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_song_can_be_clicked_before_the_page_has_settled() {
+        let root = std::env::temp_dir().join(format!("riddim-early-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let songs = ["a", "b", "c"].map(|uri| Track {
+            uri: uri.into(),
+            title: uri.into(),
+            ..Track::default()
+        });
+        store.write("album", &songs).unwrap();
+        let mut window = Window::open(&store);
+        window.app.open_from_here(Page::Songs(List {
+            uri: "album".into(),
+            name: "Album".into(),
+        }));
+        for _ in 0..5 {
+            window.draw(Vec::new());
+        }
+        assert!(window.app.entrance.page_offset() > 0.0);
+        let song = window.find("b").unwrap();
+        window.click(song);
+        assert_eq!(window.app.selected, Some(1));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_album_shows_its_cover_above_the_songs() {
+        let root = std::env::temp_dir().join(format!("riddim-album-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = Track {
+            uri: "song".into(),
+            title: "Hit".into(),
+            cover: Some("small".into()),
+            ..Track::default()
+        };
+        let songs = [song];
+        for list in ["spotify:album:new", "playlist"] {
+            store.write(list, &songs).unwrap();
+        }
+        let mut window = Window::open(&store);
+        let (mut asked, events) = listen(&mut window.app);
+        let mut covers = move || -> Vec<String> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Cover(id) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let open = |window: &mut Window, uri: &str| {
+            window.app.open(Page::Songs(List {
+                uri: uri.into(),
+                name: "Name".into(),
+            }));
+            window.settle();
+            window.drawn(Vec2::splat(album_page::COVER_SIZE))
+        };
+        assert_eq!(open(&mut window, "playlist"), [], "only albums have one");
+        let cover = open(&mut window, "spotify:album:new")[0];
+        assert!(cover.bottom() < window.find("Hit").unwrap().y);
+        assert_eq!(covers(), ["small"]);
+
+        let album = Album {
+            uri: "spotify:album:new".into(),
+            large_cover: Some("large".into()),
+            released: ReleaseDate::new(1971, 6, 22),
+            ..Album::default()
+        };
+        let still = window.find("Name").unwrap();
+        events.send(Event::Album(album)).unwrap();
+        window.draw(Vec::new());
+        assert_eq!(covers(), ["large"]);
+        assert!(window.find("22 June 1971 · 1 song").is_some());
+        assert_eq!(window.find("Name"), Some(still));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_gear_opens_a_page_with_themes_and_the_account() {
+        let root = std::env::temp_dir().join(format!("riddim-options-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, events) = listen(&mut window.app);
+        let buttons = window.drawn(Vec2::splat(34.0));
+        let gear = buttons.iter().find(|area| area.top() < 40.0).unwrap();
+        let gear = gear.center();
+        window.click(gear);
+        window.settle();
+        assert!(matches!(asked.try_recv(), Ok(Request::About)));
+        assert!(window.find("Signed in as").is_none(), "it is not known yet");
+
+        let account = Account {
+            name: "Ella".into(),
+            username: "ella17".into(),
+            plan: Some("Premium".into()),
+            country: None,
+        };
+        events.send(Event::Account(account)).unwrap();
+        events.send(Event::SoloistVersion("2.1".into())).unwrap();
+        window.scroll(-1000.0);
+        for shown in ["Ella", "ella17", "Premium", "2.1"] {
+            assert!(window.find(shown).is_some(), "{shown}");
+        }
+        assert!(window.find("Country").is_none());
+        window.scroll(1000.0);
+
+        let is_dark = |window: &Window| window.context.global_style().visuals.dark_mode;
+        assert!(is_dark(&window));
+        let light = window.find("Light").unwrap();
+        window.click(light);
+        window.draw(Vec::new());
+        assert!(!is_dark(&window));
+        assert_eq!(Window::open(&store).app.settings.theme, Theme::Light);
+
+        window.click(gear);
+        window.settle();
+        assert_eq!(window.app.current(), LIKED_SONGS);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_option_works_at_once_and_is_remembered() {
+        let root = std::env::temp_dir().join(format!("riddim-choose-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = Track {
+            uri: "song".into(),
+            title: "Hit".into(),
+            artists: "Ella".into(),
+            cover: Some("small".into()),
+            ..Track::default()
+        };
+        store.write(LIKED_SONGS, &[song]).unwrap();
+        let mut window = Window::open(&store);
+        let title = window.find("Hit").unwrap();
+        assert!(window.find("Ella").unwrap().y > title.y);
+
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.flip("Animations");
+        for choice in ["Compact", "125%"] {
+            let place = window.find(choice).unwrap();
+            window.click(place);
+        }
+        let swatch = window.drawn(Vec2::splat(26.0))[3];
+        window.click(swatch.center());
+        window.draw(Vec::new());
+        let accent = window.context.global_style().visuals.hyperlink_color;
+        assert_eq!(Some(accent), Accent::Orange.color(true));
+        assert_eq!(window.context.zoom_factor(), 1.25);
+
+        window.app.go_back();
+        window.draw(Vec::new());
+        assert_eq!(window.app.entrance.page_offset(), 0.0, "it does not slide");
+        let (_asked, _events) = listen(&mut window.app);
+        let title = window.find("Hit").unwrap();
+        assert!((window.find("Ella").unwrap().y - title.y).abs() < 1.0);
+        assert!(window.find("Artist").is_some());
+        window.click_star_in(COMPACT_SONG_HEIGHT, 0, 4.0);
+        assert_eq!(window.stars("song"), Some(4.0));
+
+        let settings = Window::open(&store).app.settings;
+        assert_eq!(settings, window.app.settings);
+        assert!(settings.compact && !settings.animations);
+        assert_eq!((settings.size, settings.accent), (1.25, Accent::Orange));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_equalizer_is_heard_at_once_and_stays() {
+        use crate::tone::{MOST, PRESETS};
+
+        let root = std::env::temp_dir().join(format!("riddim-tone-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let _channels = listen(&mut window.app);
+        let worker = window.app.worker.as_ref().unwrap();
+        let mut told = worker.tone.subscribe();
+        let restarts = worker.soloist.subscribe();
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-250.0);
+        for choice in ["Flat", "Voice"] {
+            let place = window.find(choice).unwrap();
+            window.click(place);
+            window.draw(Vec::new());
+        }
+        let mut chosen = PRESETS[3].0;
+        assert_eq!(*told.borrow_and_update(), chosen);
+        for (band, decibels) in [(0, MOST), (9, -MOST)] {
+            let id = Id::unique(("equalizer", band));
+            let area = window.context.read_response(id).unwrap().rect;
+            let end = if decibels > 0 {
+                area.top() + 1.0
+            } else {
+                area.bottom() - 1.0
+            };
+            window.click(pos2(area.center().x, end));
+            window.draw(Vec::new());
+            chosen.bands[band] = decibels;
+        }
+        assert_eq!(*told.borrow_and_update(), chosen);
+        assert!(window.find("Custom").is_some());
+        assert!(!restarts.has_changed().unwrap(), "the music goes on");
+        assert!(window.find("Apply").is_none());
+        assert_eq!(Window::open(&store).app.settings.tone, chosen);
+
+        window.app.sound_in_use.exclusive = true;
+        window.scroll(-200.0);
+        assert!(window.find("Not with exclusive sound.").is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn choices_about_the_sound_restart_the_player_once_when_applied() {
+        let root = std::env::temp_dir().join(format!("riddim-sound-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let mut restarts = window.app.worker.as_ref().unwrap().soloist.subscribe();
+        let speakers = Device {
+            id: "7".into(),
+            name: "Speakers".into(),
+        };
+        events
+            .send(Event::SoundDevices(vec![speakers.clone()]))
+            .unwrap();
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        // Past the equalizer, which only Windows has.
+        window.scroll(if cfg!(windows) { -500.0 } else { -250.0 });
+        assert!(window.find("Apply").is_none(), "nothing has changed");
+
+        for choice in ["Loud", "System default", "Speakers"] {
+            let place = window.find(choice).unwrap();
+            window.click(place);
+            window.draw(Vec::new());
+        }
+        assert!(!restarts.has_changed().unwrap(), "the music goes on");
+        let apply = window.find("Apply").unwrap();
+        window.click(apply);
+        window.draw(Vec::new());
+        assert!(restarts.has_changed().unwrap());
+        let chosen = Sound {
+            normalization: Some(Normalization::Loud),
+            device: Some(speakers),
+            exclusive: false,
+        };
+        assert_eq!(restarts.borrow_and_update().sound, chosen);
+        assert!(window.find("Apply").is_none());
+        assert_eq!(Window::open(&store).app.settings.sound, chosen);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_key_of_soloist_is_pasted_and_saved_but_not_kept() {
+        let root = std::env::temp_dir().join(format!("riddim-paste-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let mut wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-600.0);
+        let field = window.find("Paste your key").unwrap();
+        let save = window.find("Save").unwrap();
+
+        window.click(save);
+        assert!(!wanted.has_changed().unwrap(), "there is nothing to save");
+        window.click(field);
+        window.draw(vec![Input::Paste("two words".into())]);
+        window.click(save);
+        window.draw(Vec::new());
+        assert!(!wanted.has_changed().unwrap());
+        let is_told = |window: &Window, start: &str| {
+            window.texts.iter().any(|(text, _)| text.starts_with(start))
+        };
+        assert!(is_told(&window, "That is not a key"));
+
+        window.click(field);
+        let select_all = Input::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        window.draw(vec![select_all, Input::Paste(" secret-1 ".into())]);
+        window.draw(Vec::new());
+        assert!(!is_told(&window, "That is not a key"));
+        assert!(!is_told(&window, " secret") && !is_told(&window, "secret"));
+        window.click(save);
+        window.draw(Vec::new());
+        assert!(wanted.borrow_and_update().new_key == ApiKey::read("secret-1"));
+        assert!(is_told(&window, "Saving"));
+        assert!(
+            window.find("Paste your key").is_some(),
+            "the field is empty"
+        );
+        for is_saved in [false, true, false] {
+            events.send(Event::ApiKey(is_saved)).unwrap();
+            window.draw(Vec::new());
+            assert_eq!(window.find("Saved").is_some(), is_saved);
+            assert_eq!(window.find("Paste your key").is_none(), is_saved);
+        }
+        assert!(is_told(&window, "Get one from Spotify"));
+
+        for file in fs::read_dir(store.root().join("lists")).unwrap() {
+            let saved = fs::read_to_string(file.unwrap().path()).unwrap();
+            assert!(!saved.contains("secret-1"));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tab_and_space_reach_what_the_mouse_does() {
+        let root = std::env::temp_dir().join(format!("riddim-tab-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_requests, mut commands, _events) = listen_to_all(&mut window.app);
+        window.app.show_at_once(Track::default());
+        let key = |key, pressed| Input::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        window.keys(vec![key(Key::Space, true), key(Key::Space, false)]);
+        assert!(commands.try_recv().is_ok(), "it pauses the song");
+
+        window.app.open(Page::Options);
+        window.settle();
+        let swatch = window.drawn(Vec2::splat(26.0))[2];
+        let is_there = |window: &Window| {
+            let focused = window.context.memory(|memory| memory.focused());
+            let response = focused.and_then(|id| window.context.read_response(id));
+            response.is_some_and(|response| response.rect == swatch)
+        };
+        for _ in 0..60 {
+            if is_there(&window) {
+                break;
+            }
+            window.keys(vec![key(Key::Tab, true), key(Key::Tab, false)]);
+        }
+        assert!(is_there(&window));
+        window.keys(vec![key(Key::Space, true), key(Key::Space, false)]);
+        assert_eq!(window.app.settings.accent, Accent::Pink);
+        assert!(commands.try_recv().is_err(), "the song plays on");
+
+        window.context.set_zoom_factor(1.2);
+        window.app.settings.size = 1.2;
+        window.scroll(-200.0);
+        assert!(window.find("120%").is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_the_length_of_a_song_shows_the_time_left() {
+        let root = std::env::temp_dir().join(format!("riddim-left-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        window.app.show_at_once(Track {
+            duration_ms: 200_900,
+            ..Track::default()
+        });
+        window.app.playback.as_mut().unwrap().clock.playing = false;
+        window.settle();
+        let length = window.find("3:20").unwrap();
+        let timeline = window.drawn_like(|size| size.x > 200.0 && size.y < 26.0);
+        let timeline = *timeline.last().unwrap();
+        window.click(timeline.lerp_inside(vec2(0.25, 0.5)));
+        window.draw(Vec::new());
+        let Ok(Command::Seek(position)) = commands.try_recv() else {
+            panic!("a click on the timeline seeks");
+        };
+        assert_eq!(position.as_secs(), 50);
+        assert!(window.find("0:50").is_some());
+
+        window.click(length);
+        window.draw(Vec::new());
+        assert!(window.find("-2:30").is_some() && window.find("3:20").is_none());
+        let after = window.drawn_like(|size| size.x > 200.0 && size.y < 26.0);
+        assert_eq!(after.last(), Some(&timeline), "it does not move");
+        assert!(Window::open(&store).app.settings.shows_time_left);
+        window.click(length);
+        window.draw(Vec::new());
+        assert!(window.find("3:20").is_some());
+        assert!(commands.try_recv().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_time_left_never_gets_below_zero() {
+        let seconds = Duration::from_secs;
+        assert_eq!(time_left(seconds(200), seconds(55)), "-2:25");
+        assert_eq!(time_left(seconds(200), seconds(200)), "-0:00");
+        assert_eq!(time_left(seconds(200), seconds(201)), "-0:00");
+        assert_eq!(time_left(seconds(6000), seconds(0)), "-100:00");
+    }
+
+    #[test]
+    fn a_compact_list_does_not_fetch_covers() {
+        let root = std::env::temp_dir().join(format!("riddim-compact-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = Track {
+            uri: "song".into(),
+            cover: Some("small".into()),
+            ..Track::default()
+        };
+        store.write("list", &[song]).unwrap();
+        for is_compact in [true, false] {
+            let mut window = Window::open(&store);
+            window.app.settings.compact = is_compact;
+            let (mut asked, _events) = listen(&mut window.app);
+            window.app.open(Page::Songs(List {
+                uri: "list".into(),
+                name: "List".into(),
+            }));
+            window.settle();
+            let is_fetched = std::iter::from_fn(|| asked.try_recv().ok())
+                .any(|request| matches!(request, Request::Cover(_)));
+            assert_eq!(is_fetched, !is_compact);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_size_set_with_the_keyboard_is_remembered_too() {
+        let root = std::env::temp_dir().join(format!("riddim-size-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        for size in [1.2, 0.9] {
+            window.context.set_zoom_factor(size);
+            window.draw(Vec::new());
+            let context = window.context.clone();
+            window.app.follow_size(&context);
+            let mut reopened = Window::open(&store);
+            let context = reopened.context.clone();
+            reopened.app.follow_size(&context);
+            assert_eq!(reopened.app.settings.size, size);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn songs_are_queued_moved_and_removed_with_the_mouse() {
+        let root = std::env::temp_dir().join(format!("riddim-queue-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            title: uri.into(),
+            ..Track::default()
+        };
+        store
+            .write(LIKED_SONGS, &[song("one"), song("two")])
+            .unwrap();
+        let mut window = Window::open(&store);
+        let (_requests, mut commands, events) = listen_to_all(&mut window.app);
+        let mut told = move || -> Vec<String> {
+            let name = |id: Option<u64>| id.map_or("the end".into(), |id| id.to_string());
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .map(|command| match command {
+                    Command::PlayNext(song) => format!("{} next", song.uri),
+                    Command::AddToQueue { song, before } => {
+                        format!("{} before {}", song.uri, name(before))
+                    }
+                    Command::MoveQueued { id, before } => format!("{id} before {}", name(before)),
+                    Command::RemoveQueued(id) => format!("remove {id}"),
+                    Command::ClearQueue => "clear".into(),
+                    Command::PlayQueued(id) => format!("play {id}"),
+                    Command::PlayInList { place, uri } => format!("play {uri} at {place}"),
+                    _ => "something else".into(),
+                })
+                .collect()
+        };
+
+        let queue = QUEUE_BUTTON;
+        for (entry, expected) in [
+            ("Play next", "two next"),
+            ("Add to queue", "two before the end"),
+        ] {
+            let row = window.find("two").unwrap();
+            window.click_with(PointerButton::Secondary, row);
+            window.draw(Vec::new());
+            let entry = window.find(entry).unwrap();
+            window.click(entry);
+            assert_eq!(told(), [expected]);
+        }
+        let row = window.drag_to("one", queue);
+        window.press(row, false);
+        assert_eq!(told(), ["one before the end"]);
+
+        window.click(queue);
+        assert_eq!(window.app.current(), QUEUE);
+        window.click(queue);
+        assert_eq!(window.app.current(), LIKED_SONGS, "pressed again");
+        window.click(queue);
+        window.settle();
+
+        let queued = [(7, "x"), (8, "y"), (9, "z")].map(|(id, uri)| Queued {
+            id,
+            song: song(uri),
+        });
+        let list = [Upcoming {
+            place: 3,
+            song: song("later"),
+        }];
+        let up_next = UpNext {
+            queued: queued.to_vec(),
+            list: list.to_vec(),
+        };
+        events.send(Event::UpNext(up_next)).unwrap();
+        window.settle();
+        for (dragged, target, below, expected) in [
+            ("z", "x", -8.0, "9 before 7"),
+            ("x", "y", 18.0, "7 before 9"),
+            ("x", "z", 18.0, "7 before the end"),
+            ("later", "y", -8.0, "later before 8"),
+        ] {
+            let drop = window.drag_beside(dragged, target, below);
+            window.press(drop, false);
+            assert_eq!(told(), [expected]);
+            window.draw(Vec::new());
+        }
+
+        let y = window.find("y").unwrap().y;
+        let remove = window.drawn(Vec2::splat(27.0));
+        let remove = remove.iter().find(|area| area.y_range().contains(y));
+        window.click(remove.unwrap().center());
+        assert_eq!(told(), ["remove 8"]);
+        window.app.page_turned = Instant::now() - Duration::from_secs(1);
+        for (name, expected) in [("y", "play 8"), ("later", "play later at 3")] {
+            // Long enough for the clicks before not to count.
+            window.settle();
+            let row = window.find(name).unwrap();
+            window.click(row);
+            window.click(row);
+            assert_eq!(told(), [expected]);
+            assert_eq!(window.app.playback.as_ref().unwrap().track.uri, name);
+            window.draw(Vec::new());
+        }
+        window.settle();
+        let row = window.find("y").unwrap();
+        window.click(cover_beside(row));
+        assert_eq!(told(), ["play 8"], "one click on the cover");
+        window.settle();
+        let clear = window.drawn(Vec2::splat(31.0))[0];
+        window.click(clear.center());
+        assert_eq!(told(), ["clear"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// To the left of the options, in the top right corner.
+    const QUEUE_BUTTON: Pos2 = pos2(1008.0, 31.0);
+    const LYRICS_BUTTON: Pos2 = pos2(966.0, 31.0);
+
+    #[test]
+    fn the_lyrics_follow_the_song_and_a_click_on_a_line_goes_there() {
+        let (store, mut window) = with_playlists("lyrics");
+        let (mut asked, mut commands, events) = listen_to_all(&mut window.app);
+        let lyrics_asked = |asked: &mut UnboundedReceiver<Request>| {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Lyrics(song) => Some(song),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let answer = |song: &str, lyrics| {
+            let song = song.to_owned();
+            events.send(Event::Lyrics { song, lyrics }).unwrap();
+        };
+        window.settle();
+        window.click(LYRICS_BUTTON);
+        window.settle();
+        assert!(window.find("Nothing is playing").is_some());
+
+        let play = |window: &mut Window, song: &str, seconds: u64| {
+            window.app.show_at_once(named(song));
+            let clock = &mut window.app.playback.as_mut().unwrap().clock;
+            clock.playing = false;
+            clock.position = Duration::from_secs(seconds);
+            window.settle();
+        };
+        play(&mut window, "l", 0);
+        assert_eq!(lyrics_asked(&mut asked), ["l"], "once");
+        let lines = (1..=60).map(|number| Line {
+            start: Duration::from_secs(10 * number),
+            words: format!("line {number}"),
+        });
+        let lyrics = Lyrics {
+            lines: lines.collect(),
+            is_timed: true,
+            provider: "Someone".into(),
+        };
+        answer("another", Ok(Some(lyrics.clone())));
+        window.settle();
+        assert_eq!(window.find("line 1"), None, "of another song");
+        answer("l", Ok(Some(lyrics)));
+        window.settle();
+        assert!(window.find("line 1").is_some());
+        assert_eq!(window.find("line 30"), None);
+
+        play(&mut window, "l", 305);
+        let middle = window.find("line 30").unwrap().y;
+        assert!((250.0..450.0).contains(&middle), "{middle}");
+        play(&mut window, "l", 9999);
+        assert!(window.find("line 60").unwrap().y < 450.0);
+        play(&mut window, "l", 305);
+
+        window.scroll(-200.0);
+        let lower = window.find("line 33").unwrap();
+        assert!(lower.y < middle, "it stays where the user has scrolled to");
+        while commands.try_recv().is_ok() {}
+        window.click(lower);
+        let Ok(Command::Seek(position)) = commands.try_recv() else {
+            panic!("it did not go there");
+        };
+        assert_eq!(position.as_secs(), 330);
+        window.settle();
+        let place = window.find("line 33").unwrap().y;
+        assert!((place - middle).abs() < 2.0, "it follows again");
+
+        play(&mut window, "m", 0);
+        assert_eq!(window.find("line 1"), None);
+        assert_eq!(lyrics_asked(&mut asked), ["m"]);
+        answer("m", Ok(None));
+        window.settle();
+        let none = "Spotify has no lyrics for this song";
+        assert!(window.find(none).is_some());
+
+        play(&mut window, "n", 0);
+        answer("n", Err(anyhow::anyhow!("offline")));
+        window.settle();
+        assert!(window.find("The lyrics could not be loaded").is_some());
+        window.click(LYRICS_BUTTON);
+        window.settle();
+        assert_eq!(window.app.current(), LIKED_SONGS, "pressed again");
+        lyrics_asked(&mut asked);
+        window.click(LYRICS_BUTTON);
+        window.settle();
+        assert_eq!(lyrics_asked(&mut asked), ["n"], "another try");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    fn added(asked: &mut UnboundedReceiver<Request>) -> Vec<(String, String)> {
+        std::iter::from_fn(|| asked.try_recv().ok())
+            .filter_map(|request| match request {
+                Request::AddSong { playlist, song } => Some((playlist, song)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_song_is_dragged_into_a_playlist_which_shakes_if_it_has_it() {
+        let root = std::env::temp_dir().join(format!("riddim-drag-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = Track {
+            uri: "song".into(),
+            title: "Blue".into(),
+            ..Track::default()
+        };
+        store.write(LIKED_SONGS, &[song]).unwrap();
+        let playlist = |uri: &str, editable| Playlist {
+            uri: uri.into(),
+            name: uri.into(),
+            editable,
+            ..Playlist::default()
+        };
+        let mut window = Window::open(&store);
+        let collection = &mut window.app.collection;
+        collection.set_playlists(vec![
+            playlist("mine", true),
+            playlist("theirs", false),
+            playlist("hidden", true),
+        ]);
+        let holding = vec!["hidden".to_owned()];
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        collection.finish_naming().unwrap();
+        let (mut asked, events) = listen(&mut window.app);
+        window.draw(Vec::new());
+
+        let mine = window.drag("Blue", "mine");
+        assert!(added(&mut asked).is_empty(), "not before the button is up");
+        window.press(mine, false);
+        let expected = |playlist: &str| vec![(playlist.to_owned(), "song".to_owned())];
+        assert_eq!(added(&mut asked), expected("mine"));
+
+        let theirs = window.drag("Blue", "theirs");
+        window.press(theirs, false);
+        assert!(added(&mut asked).is_empty());
+
+        assert_eq!(window.find("hidden"), None);
+        window.drag("Blue", "New folder");
+        std::thread::sleep(Duration::from_millis(350));
+        window.settle();
+        let hidden = window.find("hidden").expect("the folder unfolds");
+        window.draw(vec![Input::PointerMoved(hidden)]);
+        window.press(hidden, false);
+        assert_eq!(added(&mut asked), expected("hidden"));
+
+        std::thread::sleep(Duration::from_millis(1600));
+        window.settle();
+        assert_eq!(window.find("hidden"), None, "it folds again");
+        let arrow = pos2(19.0, window.find("New folder").unwrap().y);
+        window.click(arrow);
+        window.settle();
+        let hidden = window.drag("Blue", "hidden");
+        window.press(hidden, false);
+        assert_eq!(added(&mut asked), expected("hidden"));
+        window.click(arrow);
+        window.settle();
+        assert_eq!(window.find("hidden"), None);
+        assert!(matches!(window.app.page, Page::Songs(_)));
+
+        let still = window.find("mine").unwrap();
+        events.send(Event::Refused("mine".into())).unwrap();
+        window.draw(Vec::new());
+        std::thread::sleep(Duration::from_millis(30));
+        window.draw(Vec::new());
+        assert_ne!(window.find("mine").unwrap().x, still.x, "it shakes");
+        assert_eq!(window.find("theirs").unwrap().x, theirs.x);
+        std::thread::sleep(Duration::from_millis(500));
+        window.draw(Vec::new());
+        assert_eq!(window.find("mine").unwrap().x, still.x);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folders_and_what_is_in_them_are_dragged_into_order() {
+        let root = std::env::temp_dir().join(format!("riddim-order-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let collection = &mut window.app.collection;
+        let playlists = ["a", "b", "c", "d"].map(|name| Playlist {
+            uri: name.into(),
+            name: name.into(),
+            ..Playlist::default()
+        });
+        collection.set_playlists(playlists.to_vec());
+        for (name, items) in [("Rock", ["a", "b"]), ("Jazz", ["c", "d"])] {
+            let holding = items.map(String::from).to_vec();
+            collection.obey(Click::CreateFolder { holding }).unwrap();
+            let naming = collection.naming.as_mut().unwrap();
+            naming.text = name.into();
+            let folder = naming.folder.clone();
+            collection.finish_naming().unwrap();
+            collection.obey(Click::OpenOrClose(folder)).unwrap();
+        }
+        let order = |window: &mut Window| {
+            window.settle();
+            let mut rows = ["Rock", "Jazz", "a", "b", "c", "d"]
+                .map(|name| (window.find(name).unwrap().y, name));
+            rows.sort_by(|one, other| one.0.total_cmp(&other.0));
+            rows.map(|(_, name)| name).join(" ")
+        };
+        assert_eq!(order(&mut window), "Rock a b Jazz c d");
+
+        let drops = [
+            ("b", "a", -8.0, "Rock b a Jazz c d"),
+            ("b", "c", 8.0, "Rock a Jazz c b d"),
+            ("Jazz", "Rock", -8.0, "Jazz c b d Rock a"),
+            ("Jazz", "a", 8.0, "Rock a Jazz c b d"),
+        ];
+        for (dragged, target, below, expected) in drops {
+            let drop = window.drag_beside(dragged, target, below);
+            window.press(drop, false);
+            assert_eq!(order(&mut window), expected);
+        }
+        assert!(matches!(window.app.page, Page::Songs(_)), "no page turned");
+
+        let open = window.find("Jazz").unwrap().y;
+        window.click(pos2(19.0, window.find("Rock").unwrap().y));
+        let sliding = window.find("Jazz").unwrap().y;
+        window.settle();
+        let closed = window.find("Jazz").unwrap().y;
+        assert!(closed < sliding && sliding <= open, "it slides");
+        assert_eq!(window.find("a"), None);
+
+        let rock = window.find("Rock").unwrap();
+        window.click(rock);
+        assert!(matches!(window.app.page, Page::Folder(_)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_opens_below_the_edge_scrolls_into_view() {
+        let root = std::env::temp_dir().join(format!("riddim-view-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let collection = &mut window.app.collection;
+        let names: Vec<String> = (0..28).map(|index| format!("list {index}")).collect();
+        let playlists = names.iter().map(|name| Playlist {
+            uri: name.clone(),
+            name: name.clone(),
+            ..Playlist::default()
+        });
+        collection.set_playlists(playlists.collect());
+        for (name, items) in [("First", &names[..5]), ("Second", &names[5..])] {
+            let holding = items.to_vec();
+            collection.obey(Click::CreateFolder { holding }).unwrap();
+            collection.naming.as_mut().unwrap().text = name.into();
+            collection.finish_naming().unwrap();
+        }
+        window.settle();
+        for folder in ["First", "Second"] {
+            let y = window.find(folder).unwrap().y;
+            window.click(pos2(19.0, y));
+            window.settle();
+        }
+        let top = window.find("Second").expect("its name stays in view").y;
+        assert!(window.find("list 5").unwrap().y > top);
+        assert!(window.find("list 9").is_some(), "most of the space is its");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_song_leaves_the_playlist_at_once() {
+        let root = std::env::temp_dir().join(format!("riddim-remove-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let songs = ["a", "b", "a", "c"].map(|uri| Track {
+            uri: uri.into(),
+            ..Track::default()
+        });
+        store.write(LIKED_SONGS, &songs).unwrap();
+        let mut window = Window::open(&store);
+        let context = window.context.clone();
+        window
+            .app
+            .obey(&context, &List::liked_songs(), 2, SongClick::Remove);
+        assert_eq!(window.songs(), "bc", "every copy goes, as in Spotify");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn likes(asked: &mut UnboundedReceiver<Request>) -> Vec<(String, bool)> {
+        std::iter::from_fn(|| asked.try_recv().ok())
+            .filter_map(|request| match request {
+                Request::Like { song, liked } => Some((song.uri, liked)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn songs_are_liked_with_the_heart_and_the_menu() {
+        let root = std::env::temp_dir().join(format!("riddim-like-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let liked = ["a", "b", "c"].map(named);
+        store.write(LIKED_SONGS, &liked).unwrap();
+        store.write("list", &["b", "x"].map(named)).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, events) = listen(&mut window.app);
+        let heart = |window: &Window, row: usize| {
+            window.drawn(vec2(columns::HEART_WIDTH, COVER_SIZE))[row].center()
+        };
+
+        let list = List {
+            uri: "list".into(),
+            name: "List".into(),
+        };
+        window.app.open(Page::Songs(list.clone()));
+        window.settle();
+        let place = heart(&window, 1);
+        window.click(place);
+        assert_eq!(likes(&mut asked), [("x".to_owned(), true)]);
+        assert_eq!(window.songs(), "bx");
+        assert!(window.app.playback.is_none());
+        window.settle();
+        window.click(place);
+        assert_eq!(likes(&mut asked), [("x".to_owned(), false)]);
+
+        for (song, entry, liked) in [
+            ("b", "Remove from Liked Songs", false),
+            ("b", "Add to Liked Songs", true),
+        ] {
+            window.settle();
+            let row = window.find(song).unwrap();
+            window.click_with(PointerButton::Secondary, row);
+            window.draw(Vec::new());
+            let entry = window.find(entry).unwrap();
+            window.click(entry);
+            assert_eq!(likes(&mut asked), [(song.to_owned(), liked)]);
+        }
+
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
+        let place = heart(&window, 0);
+        window.click(place);
+        window.click(place);
+        assert_eq!(likes(&mut asked), [("a".to_owned(), false)]);
+        assert_eq!(window.songs(), "bc", "a double click takes only one away");
+
+        let unchanged = Event::Tracks {
+            list: LIKED_SONGS.into(),
+            tracks: liked.to_vec(),
+        };
+        events.send(unchanged).unwrap();
+        window.settle();
+        assert_eq!(window.songs(), "abc", "it comes back if Spotify refuses");
+        window.app.open(Page::Songs(list));
+        let elsewhere = Event::Tracks {
+            list: LIKED_SONGS.into(),
+            tracks: vec![named("x")],
+        };
+        events.send(elsewhere).unwrap();
+        window.settle();
+        assert_eq!(window.songs(), "bx");
+        let place = heart(&window, 1);
+        window.click(place);
+        assert_eq!(likes(&mut asked), [("x".to_owned(), false)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_song_that_is_no_longer_liked_slides_away_before_the_gap_closes() {
+        let root = std::env::temp_dir().join(format!("riddim-slide-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let liked = ["a", "b", "c"].map(named);
+        store.write(LIKED_SONGS, &liked).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let places = |window: &Window| ["a", "b", "c"].map(|song| window.find(song));
+        let [first, second, third] = places(&window).map(Option::unwrap);
+        let heights = |window: &Window| places(window).map(|place| place.map(|place| place.y));
+        let remove_second = |window: &mut Window| {
+            let hearts = window.drawn(vec2(columns::HEART_WIDTH, COVER_SIZE));
+            window.click(hearts[1].center());
+        };
+
+        remove_second(&mut window);
+        assert_eq!(window.songs(), "ac");
+        for _ in 0..8 {
+            window.draw(Vec::new());
+        }
+        let [a, b, c] = places(&window).map(Option::unwrap);
+        assert_eq!(a, first);
+        assert!(b.x > second.x && b.y == second.y, "{b} was at {second}");
+        assert!((c.y - third.y).abs() < 1.0, "{c} was at {third}");
+        window.settle();
+        assert_eq!(heights(&window), [Some(first.y), None, Some(second.y)]);
+
+        let unchanged = || Event::Tracks {
+            list: LIKED_SONGS.into(),
+            tracks: liked.to_vec(),
+        };
+        events.send(unchanged()).unwrap();
+        window.settle();
+        remove_second(&mut window);
+        window.draw(Vec::new());
+        events.send(unchanged()).unwrap();
+        window.draw(Vec::new());
+        let shown = window.texts.iter().filter(|(text, _)| text == "b").count();
+        assert_eq!(shown, 1, "it came back while it was leaving");
+        window.settle();
+
+        window.app.settings.animations = false;
+        window.app.settings.apply(&window.context);
+        remove_second(&mut window);
+        window.draw(Vec::new());
+        assert_eq!(heights(&window), [Some(first.y), None, Some(second.y)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_song_dropped_on_liked_songs_is_liked_unless_it_is_already() {
+        let root = std::env::temp_dir().join(format!("riddim-drop-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        store.write(LIKED_SONGS, &[named("old")]).unwrap();
+        store.write("list", &["old", "new"].map(named)).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, _events) = listen(&mut window.app);
+        window.app.open(Page::Songs(List {
+            uri: "list".into(),
+            name: "List".into(),
+        }));
+        window.settle();
+        let still = window.find("Liked Songs").unwrap();
+
+        let drop = window.drag("new", "Liked Songs");
+        assert!(likes(&mut asked).is_empty(), "not before the button is up");
+        window.press(drop, false);
+        assert_eq!(likes(&mut asked), [("new".to_owned(), true)]);
+        for _ in 0..6 {
+            window.draw(Vec::new());
+        }
+        let hopping = window.find("Liked Songs").unwrap();
+        assert!(hopping.y < still.y - 1.0 && hopping.x == still.x);
+        window.settle();
+        assert_eq!(window.find("Liked Songs"), Some(still));
+
+        let drop = window.drag("old", "Liked Songs");
+        window.press(drop, false);
+        assert!(likes(&mut asked).is_empty());
+        std::thread::sleep(Duration::from_millis(30));
+        window.draw(Vec::new());
+        let shaking = window.find("Liked Songs").unwrap();
+        assert!(shaking.x != still.x && shaking.y == still.y);
+        assert_eq!(window.songs(), "oldnew", "the page stays");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_removed_song_can_be_put_back_for_a_while() {
+        let root = std::env::temp_dir().join(format!("riddim-undo-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        store.write("list", &["a", "b", "c"].map(named)).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, _events) = listen(&mut window.app);
+        let list = List {
+            uri: "list".into(),
+            name: "List".into(),
+        };
+        window.app.open(Page::Songs(list.clone()));
+        window.settle();
+        let shown = |window: &Window| -> Vec<String> {
+            let tracks = window.app.tracks.iter();
+            tracks.map(|track| track.uri.clone()).collect()
+        };
+        let mut told = || -> Vec<String> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::RemoveSong { playlist, song } => Some(format!("{playlist} -{song}")),
+                    Request::PutBack { playlist, song } => {
+                        Some(format!("{playlist} +{}", song.uri))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let context = window.context.clone();
+        assert!(window.find("Undo").is_none());
+
+        window.app.obey(&context, &list, 1, SongClick::Remove);
+        window.settle();
+        assert_eq!(shown(&window), ["a", "c"]);
+        assert!(window.find("Removed \"b\"").is_some());
+        window.click(window.find("Undo").unwrap());
+        window.settle();
+        assert_eq!(shown(&window), ["a", "b", "c"]);
+        assert!(window.find("Undo").is_none());
+        assert_eq!(told(), ["list -b", "list +b"]);
+
+        window.app.obey(&context, &list, 2, SongClick::Remove);
+        window.app.obey(&context, &list, 0, SongClick::Remove);
+        window.settle();
+        assert!(window.find("Removed \"a\"").is_some(), "only the last one");
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
+        window.click(window.find("Undo").unwrap());
+        window.settle();
+        assert!(shown(&window).is_empty(), "it belongs to another list");
+        assert_eq!(told(), ["list -c", "list -a", "list +a"]);
+
+        window.app.open(Page::Songs(list.clone()));
+        window.settle();
+        window.app.obey(&context, &list, 0, SongClick::Remove);
+        window.settle();
+        let wait = |window: &mut Window| {
+            for _ in 0..(8 * 60) {
+                window.draw(Vec::new());
+            }
+            window.find("Undo").is_some()
+        };
+        assert!(wait(&mut window), "it stays while it is pointed at");
+        window.draw(vec![Input::PointerMoved(Pos2::ZERO)]);
+        assert!(!wait(&mut window), "it took too long");
+        assert_eq!(told().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn liked_songs_hops_only_once_the_heart_is_there() {
+        let root = std::env::temp_dir().join(format!("riddim-heart-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        store.write("list", &[named("new")]).unwrap();
+        let mut window = Window::open(&store);
+        window.app.open(Page::Songs(List {
+            uri: "list".into(),
+            name: "List".into(),
+        }));
+        window.settle();
+        let still = window.find("Liked Songs").unwrap();
+        let heart = window.drawn(vec2(columns::HEART_WIDTH, COVER_SIZE))[0];
+        window.click(heart.center());
+        let mut hops = Vec::new();
+        for _ in 0..90 {
+            window.draw(Vec::new());
+            hops.push(window.find("Liked Songs").unwrap() != still);
+        }
+        assert!(hops[..25].iter().all(|hop| !hop), "it is on its way");
+        assert!(hops[35..60].iter().any(|hop| *hop));
+        assert!(!hops[89]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn named(uri: &str) -> Track {
+        Track {
+            uri: uri.into(),
+            title: uri.into(),
+            ..Track::default()
+        }
+    }
+
+    /// The songs and the first to play, of everything played.
+    fn played(commands: &mut UnboundedReceiver<Command>) -> Vec<(String, usize)> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                Command::Play { songs, index } => {
+                    Some((songs.iter().map(|song| song.uri.as_str()).collect(), index))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn with_playlists(name: &str) -> (Store, Window) {
+        let root = std::env::temp_dir().join(format!("riddim-{name}-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        store.write(LIKED_SONGS, &[named("l")]).unwrap();
+        store
+            .write("one", &["a", "b", "c", "d", "e", "f"].map(named))
+            .unwrap();
+        let mut window = Window::open(&store);
+        let collection = &mut window.app.collection;
+        collection.set_playlists(
+            [("one", "One"), ("two", "Two")]
+                .map(|(uri, name)| Playlist {
+                    uri: uri.into(),
+                    name: name.into(),
+                    ..Playlist::default()
+                })
+                .to_vec(),
+        );
+        window.settle();
+        (store, window)
+    }
+
+    #[test]
+    fn the_albums_have_a_tab_where_songs_cannot_be_dropped() {
+        let (store, mut window) = with_playlists("tabs");
+        let (mut asked, mut commands, _events) = listen_to_all(&mut window.app);
+        store.write("lp", &["x", "y"].map(named)).unwrap();
+        window.app.collection.set_albums(vec![Album {
+            uri: "lp".into(),
+            name: "Hejira".into(),
+            artists: "Joni".into(),
+            ..Album::default()
+        }]);
+        window.settle();
+        assert_eq!(window.find("Hejira"), None);
+        let albums = window.find("Albums").unwrap();
+        window.click(albums);
+        window.settle();
+        assert!(window.find("Joni").is_some());
+        assert_eq!(window.find("One"), None);
+        let album = window.find("Hejira").unwrap();
+        window.click(pos2(30.0, album.y + 8.0));
+        assert_eq!(played(&mut commands), [("xy".to_owned(), 0)]);
+        window.settle();
+        window.click(album);
+        window.settle();
+        assert!(window.app.page.shows("lp"));
+
+        likes(&mut asked);
+        window.drag("y", "Playlists");
+        window.settle();
+        let liked = window.find("Liked Songs").expect("the tab changes");
+        window.draw(vec![Input::PointerMoved(liked)]);
+        window.press(liked, false);
+        assert_eq!(likes(&mut asked), [("y".to_owned(), true)]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_record_can_be_large_in_the_sidebar() {
+        let (store, mut window) = with_playlists("record");
+        let (mut asked, _events) = listen(&mut window.app);
+        let small = "ab67616d00004851387a29c90de3b2398c29c34f";
+        window.app.show_at_once(Track {
+            cover: Some(small.into()),
+            ..named("song")
+        });
+        window.settle();
+        let title = window.find("song").unwrap();
+
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-100.0);
+        let row = window.find("Place").unwrap().y;
+        let sidebar = window.texts.iter().find(|(text, _)| text == "Sidebar");
+        let sidebar = sidebar.unwrap().1;
+        assert!((sidebar.y - row).abs() < 5.0);
+        window.click(sidebar);
+        window.settle();
+        assert!(
+            window.find("song").unwrap().x < title.x,
+            "it takes the place"
+        );
+        assert!(window.find("One").is_some(), "the lists are above it");
+        let covers: Vec<String> = std::iter::from_fn(|| asked.try_recv().ok())
+            .filter_map(|request| match request {
+                Request::Cover(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(covers, [small, "ab67616d00001e02387a29c90de3b2398c29c34f"]);
+        let marble = window.find("Marble").unwrap();
+        window.click(marble);
+        let settings = Window::open(&store).app.settings;
+        assert_eq!(settings.record, Place::Sidebar);
+        assert_eq!(settings.vinyl.finish, Finish::Marble);
+
+        window.flip("Random per album");
+        window.settle();
+        assert_eq!(window.find("Marble"), None, "there is nothing to choose");
+        assert!(Window::open(&store).app.settings.random_vinyl);
+
+        let row = window.find("Place").unwrap().y;
+        let switches = window.texts.iter().filter(|(text, _)| text == "Off");
+        let off = switches.map(|(_, place)| *place);
+        let off = off.min_by(|one, other| (one.y - row).abs().total_cmp(&(other.y - row).abs()));
+        window.click(off.unwrap());
+        window.settle();
+        assert_eq!(window.find("song"), Some(title), "beside the cover");
+        assert_eq!(window.find("Random per album"), None);
+        assert_eq!(Window::open(&store).app.settings.record, Place::Off);
+        window.app.playback = None;
+        window.settle();
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn one_button_makes_playlists_and_folders() {
+        let (store, mut window) = with_playlists("new");
+        let (mut asked, _events) = listen(&mut window.app);
+        let choose = |window: &mut Window, choice: &str, name: &str| {
+            // At the bottom of the sidebar.
+            window.click(pos2(125.0, 604.0));
+            window.settle();
+            let choice = window.find(choice).unwrap();
+            window.click(choice);
+            window.settle();
+            window.draw(vec![Input::Text(name.into())]);
+            window.draw(vec![Input::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            window.settle();
+        };
+        choose(&mut window, "New folder", "Mood");
+        assert!(window.find("Mood").is_some());
+        choose(&mut window, "New playlist", "Rain");
+        let created = std::iter::from_fn(|| asked.try_recv().ok())
+            .filter(|it| matches!(it, Request::CreatePlaylist { name, .. } if name == "Rain"));
+        assert_eq!(created.count(), 1);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_playlist_can_leave_its_folder_when_all_are_in_folders() {
+        let (store, mut window) = with_playlists("leave");
+        let holding = vec!["one".to_owned(), "two".to_owned()];
+        let collection = &mut window.app.collection;
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        collection.finish_naming().unwrap();
+        let folder = Click::OpenOrClose("folder-1".into());
+        collection.obey(folder).unwrap();
+        window.settle();
+        assert!(window.app.collection.loose().is_empty());
+        let drop = window.drag_beside("One", "Two", 60.0);
+        window.press(drop, false);
+        let loose = window.app.collection.loose();
+        assert_eq!(loose.len(), 1);
+        assert_eq!(loose[0].uri, "one");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_double_click_in_the_sidebar_plays_from_the_first_song() {
+        let (store, mut window) = with_playlists("double-sidebar");
+        window.app.settings.double_click_plays_lists = true;
+        let (_asked, mut commands, events) = listen_to_all(&mut window.app);
+
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.click(one);
+        assert_eq!(played(&mut commands), [("abcdef".to_owned(), 0)]);
+        window.settle();
+        assert_eq!(window.app.current(), LIKED_SONGS, "the page stays");
+
+        window.click(one);
+        window.settle();
+        assert_eq!(window.songs(), "abcdef");
+        window.click(one);
+        window.settle();
+        assert!(played(&mut commands).is_empty(), "two slow clicks");
+
+        let liked = window.find("Liked Songs").unwrap();
+        window.click(liked);
+        window.click(liked);
+        assert_eq!(played(&mut commands), [("l".to_owned(), 0)]);
+        window.settle();
+        assert_eq!(window.app.current(), "one");
+
+        // Its songs are not known yet.
+        let two = window.find("Two").unwrap();
+        window.click(two);
+        window.click(two);
+        assert!(played(&mut commands).is_empty());
+        for songs in [["x", "y"], ["x", "z"]] {
+            send_songs(&events, "two", &songs);
+            window.draw(Vec::new());
+        }
+        assert_eq!(played(&mut commands), [("xy".to_owned(), 0)], "only once");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_list_opens_at_once_unless_a_double_click_is_to_play_it() {
+        let (store, mut window) = with_playlists("click-opens");
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        let one = window.find("One").unwrap();
+        window.click(one);
+        assert!(window.app.page.shows("one"), "without a wait");
+        window.click(one);
+        window.settle();
+        assert_eq!(window.songs(), "abcdef");
+        assert!(played(&mut commands).is_empty(), "it only opens");
+
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        let choice = window.find("Songs and lists").unwrap();
+        window.click(choice);
+        let liked = window.find("Liked Songs").unwrap();
+        window.click(liked);
+        assert!(!window.app.page.shows(LIKED_SONGS), "another may follow");
+        window.click(liked);
+        assert_eq!(played(&mut commands), [("l".to_owned(), 0)]);
+        assert!(Window::open(&store).app.settings.double_click_plays_lists);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    fn send_songs(events: &std::sync::mpsc::Sender<Event>, list: &str, songs: &[&str]) {
+        events
+            .send(Event::Tracks {
+                list: list.into(),
+                tracks: songs.iter().map(|song| named(song)).collect(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_list_waits_for_its_songs_until_something_else_plays() {
+        let (store, mut window) = with_playlists("double-waits");
+        window.app.settings.double_click_plays_lists = true;
+        let (_asked, mut commands, events) = listen_to_all(&mut window.app);
+        let one = window.find("One").unwrap();
+        let two = window.find("Two").unwrap();
+        for is_overtaken in [false, true] {
+            window.click(two);
+            window.click(two);
+            window.click(one);
+            window.settle();
+            assert_eq!(window.app.current(), "one", "another page can be opened");
+            if is_overtaken {
+                window.app.play(1);
+                played(&mut commands);
+            }
+            send_songs(&events, "two", &["x"]);
+            window.settle();
+            assert_eq!(played(&mut commands).is_empty(), is_overtaken);
+            assert_eq!(window.songs(), "abcdef");
+        }
+
+        window.click(two);
+        window.click(two);
+        let problem = Event::LibraryProblem(Some("offline".into()));
+        events.send(problem).unwrap();
+        window.settle();
+        send_songs(&events, "two", &["x"]);
+        window.settle();
+        assert!(played(&mut commands).is_empty(), "it is too late");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn songs_newer_than_the_saved_ones_replace_them_in_the_player() {
+        let (store, mut window) = with_playlists("double-newer");
+        window.app.settings.double_click_plays_lists = true;
+        let (_asked, mut commands, events) = listen_to_all(&mut window.app);
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.click(one);
+        send_songs(&events, "one", &["a", "b", "c", "d", "e", "f"]);
+        window.draw(Vec::new());
+        assert_eq!(played(&mut commands).len(), 1, "they are the same");
+        for _ in 0..2 {
+            send_songs(&events, "one", &["new", "a"]);
+        }
+        window.draw(Vec::new());
+        assert_eq!(played(&mut commands), [("newa".to_owned(), 0)]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_cover_opens_the_playlist_and_the_button_on_it_plays_it() {
+        let (store, mut window) = with_playlists("play-cover");
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        // The small cover in the sidebar is all button.
+        let small = window.find("One").unwrap();
+        let small = pos2(30.0, small.y + 8.0);
+        window.click(small);
+        window.click(small);
+        assert_eq!(played(&mut commands), [("abcdef".to_owned(), 0)], "once");
+        window.settle();
+        assert_eq!(window.app.current(), LIKED_SONGS);
+        window.click_with(PointerButton::Secondary, small);
+        window.draw(Vec::new());
+        assert!(window.find("Move to a new folder").is_some());
+        window.settle();
+        window.click(pos2(700.0, 600.0));
+        window.settle();
+
+        let holding = vec!["one".to_owned()];
+        let collection = &mut window.app.collection;
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        collection.finish_naming().unwrap();
+        window.app.open(Page::Folder("folder-1".into()));
+        window.settle();
+        let title = window.texts.iter().rfind(|(text, _)| text == "One");
+        let tile = window.drawn(folder_page::TILE)[0];
+        let picture = Rect::from_min_size(tile.min + Vec2::splat(8.0), Vec2::splat(150.0));
+        assert!(title.unwrap().1.y > picture.bottom());
+
+        // Too long after the clicks above to be the second of a double click.
+        window.app.awaited = None;
+        window.click(picture.max - Vec2::splat(28.0));
+        window.settle();
+        assert_eq!(played(&mut commands), [("abcdef".to_owned(), 0)]);
+        assert!(matches!(window.app.page, Page::Folder(_)));
+        window.click(picture.center());
+        window.settle();
+        assert!(window.app.page.shows("one"));
+        assert!(played(&mut commands).is_empty());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    /// Of the song whose title is at `title`.
+    fn cover_beside(title: Pos2) -> Pos2 {
+        pos2(SIDEBAR_WIDTH + 34.0, title.y + 8.0)
+    }
+
+    #[test]
+    fn a_click_on_the_cover_of_a_song_plays_it_once() {
+        let (store, mut window) = with_playlists("play-song");
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        window.app.open(Page::Songs(List {
+            uri: "one".into(),
+            name: "One".into(),
+        }));
+        window.settle();
+        let title = window.find("c").unwrap();
+        window.click(title);
+        window.settle();
+        assert!(played(&mut commands).is_empty(), "it is only selected");
+        for clicks in [1, 2] {
+            for _ in 0..clicks {
+                window.click(cover_beside(title));
+            }
+            assert_eq!(played(&mut commands), [("abcdef".to_owned(), 2)]);
+            window.settle();
+        }
+        window.click_with(PointerButton::Secondary, cover_beside(title));
+        window.draw(Vec::new());
+        assert!(window.find("Play next").is_some(), "the menu is there too");
+        assert!(played(&mut commands).is_empty());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_double_click_plays_what_was_found() {
+        let (store, mut window) = with_playlists("double-found");
+        window.app.settings.double_click_plays_lists = true;
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        let artist = "spotify:artist:x";
+        store.write(artist, &[named("p")]).unwrap();
+        window.app.search.text = "blue".into();
+        window.app.search();
+        window.app.found.albums = vec![Album {
+            uri: "one".into(),
+            name: "Blue".into(),
+            ..Album::default()
+        }];
+        window.app.found.artists = vec![Artist {
+            uri: artist.into(),
+            name: "Someone".into(),
+            ..Artist::default()
+        }];
+        window.settle();
+        for (name, songs) in [("Someone", "p"), ("Blue", "abcdef")] {
+            let place = window.find(name).unwrap();
+            window.click(place);
+            window.click(place);
+            assert_eq!(played(&mut commands), [(songs.to_owned(), 0)]);
+            window.settle();
+            assert!(window.app.page.shows("search:blue"));
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_mouse_and_the_keyboard_go_back_and_forward() {
+        let (store, mut window) = with_playlists("history");
+        let side = |window: &mut Window, button| {
+            window.click_with(button, pos2(700.0, 600.0));
+            window.settle();
+        };
+        let alt = |window: &mut Window, key| {
+            window.draw(vec![Input::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: history::MODIFIERS,
+            }]);
+            window.settle();
+        };
+        let (back, forward) = (PointerButton::Extra1, PointerButton::Extra2);
+        side(&mut window, back);
+        assert_eq!(
+            window.app.current(),
+            LIKED_SONGS,
+            "there is nothing before it"
+        );
+
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.settle();
+        window.app.search.text = "blue".into();
+        window.app.search();
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        side(&mut window, back);
+        assert!(window.app.page.shows("search:blue"));
+        assert_eq!(window.app.search.text, "blue");
+        side(&mut window, back);
+        assert_eq!(window.songs(), "abcdef");
+        assert_eq!(window.app.search.text, "");
+        alt(&mut window, history::BACK_KEY);
+        assert_eq!(window.songs(), "l");
+        alt(&mut window, history::FORWARD_KEY);
+        assert_eq!(window.songs(), "abcdef");
+        side(&mut window, forward);
+        side(&mut window, forward);
+        assert!(window.app.page == Page::Options);
+        side(&mut window, forward);
+        assert!(
+            window.app.page == Page::Options,
+            "there is nothing after it"
+        );
+
+        side(&mut window, back);
+        window.app.open(Page::Folder("gone".into()));
+        window.settle();
+        assert_eq!(window.app.current(), LIKED_SONGS);
+        side(&mut window, forward);
+        assert_eq!(window.app.current(), LIKED_SONGS, "a new page ends it");
+        side(&mut window, back);
+        assert!(window.app.page.shows("search:blue"), "past the missing one");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_volume_is_remembered_but_not_that_of_another_device() {
+        let (store, mut window) = with_playlists("volume");
+        assert_eq!(saved_volume(&store), None);
+        let (_asked, mut commands, events) = listen_to_all(&mut window.app);
+        window.app.show_at_once(named("a"));
+        window.settle();
+        assert_eq!(saved_volume(&store), None, "Soloist has not told it yet");
+
+        let hear = |window: &mut Window, volume, is_here| {
+            let playback = window.app.playback.clone().unwrap();
+            let playback = Playback {
+                volume,
+                is_here,
+                ..playback
+            };
+            events.send(Event::Playback(playback)).unwrap();
+            window.settle();
+        };
+        hear(&mut window, 40, true);
+        assert_eq!(saved_volume(&store), Some(40));
+
+        // The sliders end at the same height; the last one is the volume.
+        let sliders = window.drawn_like(|size| (size.x - 90.0).abs() < 0.1);
+        let slider = sliders.last().unwrap();
+        let from = pos2(slider.left() + 0.4 * slider.width(), slider.center().y);
+        let to = pos2(slider.right(), slider.center().y);
+        window.drag_from(from, to);
+        assert_eq!(saved_volume(&store), Some(40), "it is still dragged");
+        window.press(to, false);
+        window.draw(Vec::new());
+        assert_eq!(saved_volume(&store), Some(100));
+        let told = std::iter::from_fn(|| commands.try_recv().ok()).last();
+        assert!(matches!(told, Some(Command::Volume(100))));
+
+        hear(&mut window, 7, false);
+        assert_eq!(saved_volume(&store), Some(100), "that is the phone");
+        window.app.show_at_once(named("b"));
+        assert_eq!(window.app.playback.as_ref().unwrap().volume, 100);
+        hear(&mut window, 65, true);
+        assert_eq!(Window::open(&store).app.volume, Some(65));
+
+        for odd in ["300", "\"loud\"", "-1", ""] {
+            fs::write(store.root().join("lists/volume.json"), odd).unwrap();
+            assert_eq!(saved_volume(&store), None, "{odd:?}");
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn times_read_as_minutes_and_seconds() {
+        assert_eq!(time(Duration::ZERO), "0:00");
+        assert_eq!(time(Duration::from_millis(65_999)), "1:05");
+        assert_eq!(time(Duration::from_secs(3_600)), "60:00");
+    }
+}

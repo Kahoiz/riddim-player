@@ -1,0 +1,767 @@
+//! The user's albums, playlists and folders, and what can be done with them.
+//! The sidebar and the folder page show it and report clicks back.
+
+use std::{
+    f32::consts::TAU,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use eframe::egui::{
+    self, DragAndDrop, FontId, Id, LayerId, Order, PointerButton, Rect, Response, Shape, Stroke,
+    StrokeKind, Ui, Vec2, vec2,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    folders::{Folder, Folders},
+    icons::{self, Icon},
+    model::{Album, List, Playlist, Track},
+    selection::{Pick, Selection},
+    spotify::FOUND_OF_EACH,
+    store::Store,
+    unfolding::Unfolding,
+    widgets::{accent, pressed},
+    worker::{ALBUMS, PLAYLISTS},
+};
+
+const FOLDERS: &str = "folders";
+const TAB: &str = "sidebar-tab";
+/// Stands in for a list URI.
+pub const QUEUE: &str = "queue";
+const SHAKE: Duration = Duration::from_millis(450);
+const SHAKES: f32 = 4.0;
+const SHAKE_WIDTH: f32 = 7.0;
+
+#[derive(Debug, PartialEq)]
+pub enum Opened {
+    List(List),
+    Folder(String),
+    /// Not shown, but played from the top.
+    Played(List),
+}
+
+impl Opened {
+    /// What a click on `list` asks for. The keyboard always opens it.
+    pub fn by_click(response: &Response, list: List, plays: bool) -> Self {
+        if plays && response.clicked_by(PointerButton::Primary) {
+            Self::Played(list)
+        } else {
+            Self::List(list)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Tab {
+    #[default]
+    Playlists,
+    Albums,
+}
+
+pub enum Click {
+    Open(Opened),
+    Show(Tab),
+    Pick {
+        uri: String,
+        pick: Pick,
+        shown: Vec<String>,
+    },
+    /// Into a folder, or out of every folder for `None`.
+    Move {
+        items: Vec<String>,
+        folder: Option<String>,
+    },
+    CreateFolder {
+        holding: Vec<String>,
+    },
+    Rename(String),
+    Remove(String),
+    OpenOrClose(String),
+    /// Into a folder, in front of another item or last for `None`.
+    Place {
+        items: Vec<String>,
+        folder: String,
+        before: Option<String>,
+    },
+    /// In front of another folder, or last for `None`.
+    PlaceFolder {
+        folder: String,
+        before: Option<String>,
+    },
+    CreatePlaylist,
+}
+
+/// A folder whose name is being typed.
+pub struct Naming {
+    pub folder: String,
+    pub text: String,
+    pub focused: bool,
+}
+
+/// A playlist whose name is being typed.
+#[derive(Default)]
+pub struct NewPlaylist {
+    pub name: String,
+    pub focused: bool,
+    /// Songs to start it with.
+    pub songs: Vec<String>,
+}
+
+/// A song on its way to a playlist, the liked songs or the queue.
+pub struct DraggedSong {
+    pub song: Track,
+    /// Its id, when it is dragged out of the queue.
+    pub queued: Option<u64>,
+}
+
+/// A folder on its way to another place among the folders.
+pub struct DraggedFolder {
+    pub uri: String,
+    pub name: String,
+}
+
+/// Playlists on their way to a folder.
+pub struct Dragged {
+    items: Vec<String>,
+    label: String,
+}
+
+pub struct Collection {
+    store: Store,
+    playlists: Vec<Playlist>,
+    albums: Vec<Album>,
+    folders: Folders,
+    selection: Selection,
+    tab: Tab,
+    pub naming: Option<Naming>,
+    pub new_playlist: Option<NewPlaylist>,
+    /// The playlist that refused a song, and when.
+    refused: Option<(String, Instant)>,
+    pub unfolding: Unfolding,
+}
+
+impl Collection {
+    pub fn new(store: Store) -> Result<Self> {
+        Ok(Self {
+            playlists: store.read(PLAYLISTS).unwrap_or_default(),
+            albums: store.read(ALBUMS).unwrap_or_default(),
+            folders: store.read_own(FOLDERS)?.unwrap_or_default(),
+            selection: Selection::default(),
+            tab: store.read(TAB).unwrap_or_default(),
+            naming: None,
+            new_playlist: None,
+            refused: None,
+            unfolding: Unfolding::default(),
+            store,
+        })
+    }
+
+    pub fn set_playlists(&mut self, playlists: Vec<Playlist>) {
+        self.playlists = playlists;
+    }
+
+    pub fn set_albums(&mut self, albums: Vec<Album>) {
+        self.albums = albums;
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn folders(&self) -> impl Iterator<Item = &Folder> {
+        self.folders.iter()
+    }
+
+    pub fn folder(&self, uri: &str) -> Option<&Folder> {
+        self.folders.get(uri)
+    }
+
+    /// Without those the user no longer has in Spotify.
+    pub fn playlists_in(&self, folder: &Folder) -> Vec<&Playlist> {
+        let playlist = |uri: &String| self.playlists.iter().find(|it| it.uri == *uri);
+        folder.items.iter().filter_map(playlist).collect()
+    }
+
+    pub fn albums(&self) -> &[Album] {
+        &self.albums
+    }
+
+    /// One the user has saved.
+    pub fn album(&self, uri: &str) -> Option<&Album> {
+        self.albums.iter().find(|album| album.uri == uri)
+    }
+
+    /// The user has opened it, or holds a song over it.
+    pub fn is_open(&self, folder: &Folder) -> bool {
+        folder.open || self.unfolding.is_open(&folder.uri)
+    }
+
+    /// The playlists that are in no folder.
+    pub fn loose(&self) -> Vec<&Playlist> {
+        self.playlists
+            .iter()
+            .filter(|playlist| self.folders.holding(&playlist.uri).is_none())
+            .collect()
+    }
+
+    /// Several are picked, and this is one of them.
+    pub fn is_among_picked(&self, uri: &str) -> bool {
+        self.selection.len() > 1 && self.selection.contains(uri)
+    }
+
+    pub fn obey(&mut self, click: Click) -> Result<Option<Opened>> {
+        match click {
+            Click::Open(opened) => {
+                self.selection.clear();
+                if let Opened::List(list) | Opened::Played(list) = &opened {
+                    self.selection.pick(&list.uri, Pick::Only, &[]);
+                }
+                return Ok(Some(opened));
+            }
+            Click::Show(tab) => {
+                self.show_tab(tab)?;
+                return Ok(None);
+            }
+            Click::CreatePlaylist => {
+                self.start_playlist(Vec::new())?;
+                return Ok(None);
+            }
+            Click::Pick { uri, pick, shown } => {
+                self.selection.pick(&uri, pick, &shown);
+                return Ok(None);
+            }
+            Click::Rename(folder) => {
+                self.name(folder);
+                return Ok(None);
+            }
+            Click::Remove(folder) => self.folders.remove(&folder),
+            Click::OpenOrClose(folder) => self.folders.open_or_close(&folder),
+            Click::Place {
+                items,
+                folder,
+                before,
+            } => {
+                self.folders.place(&items, &folder, before.as_deref());
+                self.selection.clear();
+            }
+            Click::PlaceFolder { folder, before } => {
+                self.folders.place_folder(&folder, before.as_deref());
+            }
+            Click::CreateFolder { holding } => {
+                let folder = self.folders.create();
+                self.put(&holding, Some(&folder));
+                self.name(folder);
+            }
+            Click::Move { items, folder } => self.put(&items, folder.as_deref()),
+        }
+        self.save()?;
+        Ok(None)
+    }
+
+    fn show_tab(&mut self, tab: Tab) -> Result<()> {
+        self.selection.clear();
+        self.tab = tab;
+        self.store.write(TAB, &tab)
+    }
+
+    /// Lets the user type a name in the sidebar.
+    pub fn start_playlist(&mut self, songs: Vec<String>) -> Result<()> {
+        self.new_playlist = Some(NewPlaylist {
+            songs,
+            ..NewPlaylist::default()
+        });
+        self.show_tab(Tab::Playlists)
+    }
+
+    /// Shakes the playlist, or the folder that hides it.
+    pub fn refuse(&mut self, playlist: String) {
+        let folder = self.folders.holding(&playlist);
+        let hiding = folder.filter(|folder| !self.is_open(folder));
+        let shown = hiding.map(|folder| folder.uri.clone()).unwrap_or(playlist);
+        let now = Instant::now();
+        self.unfolding.linger(now);
+        self.refused = Some((shown, now));
+    }
+
+    /// How far to the side to draw `uri` now.
+    pub fn shake(&self, ui: &Ui, uri: &str) -> Vec2 {
+        let refused = self.refused.as_ref().filter(|(refused, _)| refused == uri);
+        let Some((_, since)) = refused else {
+            return Vec2::ZERO;
+        };
+        let elapsed = since.elapsed();
+        if elapsed < SHAKE {
+            ui.ctx().request_repaint();
+        }
+        vec2(shake_after(elapsed), 0.0)
+    }
+
+    /// Playlists the user may add songs to.
+    pub fn editable_playlists(&self) -> Vec<&Playlist> {
+        self.playlists
+            .iter()
+            .filter(|playlist| playlist.editable)
+            .collect()
+    }
+
+    /// The user's playlists with `text` in their name, before those of others.
+    /// Each gets at least half of the places it can fill.
+    pub fn with_own_playlists(&self, text: &str, mut others: Vec<Playlist>) -> Vec<Playlist> {
+        others.retain(|other| !self.playlists.iter().any(|own| own.uri == other.uri));
+        let left = FOUND_OF_EACH.saturating_sub(others.len());
+        let text = text.to_lowercase();
+        let own = self
+            .playlists
+            .iter()
+            .filter(|playlist| playlist.name.to_lowercase().contains(&text))
+            .take(left.max(FOUND_OF_EACH / 2))
+            .cloned();
+        own.chain(others).take(FOUND_OF_EACH).collect()
+    }
+
+    fn put(&mut self, items: &[String], folder: Option<&str>) {
+        for item in items {
+            self.folders.put(item, folder);
+        }
+        self.selection.clear();
+    }
+
+    fn name(&mut self, folder: String) {
+        let text = self.folders.get(&folder).map(|folder| folder.name.clone());
+        self.naming = text.map(|text| Naming {
+            folder,
+            text,
+            focused: false,
+        });
+    }
+
+    pub fn finish_naming(&mut self) -> Result<()> {
+        if let Some(naming) = self.naming.take() {
+            self.folders.rename(&naming.folder, &naming.text);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<()> {
+        self.store.write(FOLDERS, &self.folders)
+    }
+
+    /// Picking, opening, dragging and the menu, the same wherever a playlist is
+    /// shown. `shown` is everything around it, in order. `plays` is for the
+    /// pointer on its play button.
+    pub fn interact(
+        &self,
+        ui: &Ui,
+        (response, plays): (&Response, bool),
+        playlist: &Playlist,
+        shown: &[&Playlist],
+        click: &mut Option<Click>,
+    ) {
+        let uri = playlist.uri.as_str();
+        let modifiers = ui.input(|input| input.modifiers);
+        let pick = if modifiers.shift {
+            Some(Pick::Range)
+        } else if modifiers.command {
+            Some(Pick::Toggle)
+        } else if self.selection.contains(uri) {
+            // It may be the start of a drag of everything picked.
+            None
+        } else {
+            Some(Pick::Only)
+        };
+        if let Some(pick) = pick
+            && (pressed(ui, response) || (pick == Pick::Only && response.secondary_clicked()))
+        {
+            *click = Some(Click::Pick {
+                uri: uri.to_owned(),
+                pick,
+                shown: shown.iter().map(|it| it.uri.clone()).collect(),
+            });
+        }
+        // Opens on release: a drag must not turn the page.
+        if response.clicked() && !modifiers.shift && !modifiers.command {
+            let list = List {
+                uri: uri.to_owned(),
+                name: playlist.name.clone(),
+            };
+            *click = Some(Click::Open(Opened::by_click(response, list, plays)));
+        }
+        if response.drag_started() {
+            let items = self.selection.around(uri);
+            let label = match items.len() {
+                1 => playlist.name.clone(),
+                count => format!("{count} playlists"),
+            };
+            response.dnd_set_drag_payload(Dragged { items, label });
+        }
+        response.context_menu(|ui| self.menu(ui, &self.selection.around(uri), click));
+    }
+
+    fn menu(&self, ui: &mut Ui, items: &[String], click: &mut Option<Click>) {
+        let what = match items.len() {
+            1 => "Move".to_owned(),
+            count => format!("Move {count} playlists"),
+        };
+        for folder in self.folders.iter() {
+            let is_inside = items.iter().all(|item| folder.items.contains(item));
+            if !is_inside && ui.button(format!("{what} to {}", folder.name)).clicked() {
+                *click = Some(Click::Move {
+                    items: items.to_vec(),
+                    folder: Some(folder.uri.clone()),
+                });
+            }
+        }
+        if ui.button(format!("{what} to a new folder")).clicked() {
+            *click = Some(Click::CreateFolder {
+                holding: items.to_vec(),
+            });
+        }
+        if self.any_in_a_folder(items) && ui.button(format!("{what} out of the folder")).clicked() {
+            *click = Some(Click::Move {
+                items: items.to_vec(),
+                folder: None,
+            });
+        }
+    }
+
+    fn any_in_a_folder(&self, items: &[String]) -> bool {
+        items
+            .iter()
+            .any(|item| self.folders.holding(item).is_some())
+    }
+
+    /// Lets things be dropped on `response`: into `folder`, or out of theirs.
+    pub fn accept_drop(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        folder: Option<&str>,
+        click: &mut Option<Click>,
+    ) {
+        let Some(dragged) = response.dnd_hover_payload::<Dragged>() else {
+            return;
+        };
+        let changes_nothing =
+            |item: &String| self.folders.holding(item).map(|folder| folder.uri.as_str()) == folder;
+        if dragged.items.iter().all(changes_nothing) {
+            return;
+        }
+        paint_drop_target(ui, response.rect);
+        if response.dnd_release_payload::<Dragged>().is_some() {
+            *click = Some(Click::Move {
+                items: dragged.items.clone(),
+                folder: folder.map(str::to_owned),
+            });
+        }
+    }
+}
+
+/// Lets playlists be dropped above or below the one in `area`,
+/// which is number `index` of those `shown` in `folder`.
+pub fn accept_among(
+    ui: &Ui,
+    area: Rect,
+    folder: &Folder,
+    shown: &[&Playlist],
+    index: usize,
+    click: &mut Option<Click>,
+) {
+    let Some((dragged, side)) = held_beside::<Dragged>(ui, area) else {
+        return;
+    };
+    if !ui.input(|input| input.pointer.any_released()) {
+        return;
+    }
+    let next = match side {
+        Side::Above => shown.get(index),
+        Side::Below => shown.get(index + 1),
+    };
+    *click = Some(Click::Place {
+        items: dragged.items.clone(),
+        folder: folder.uri.clone(),
+        before: next.map(|playlist| playlist.uri.clone()),
+    });
+}
+
+/// Lets a folder be dropped above or below `folder`, which with everything
+/// shown in it fills `area`. `next` is the folder after it.
+pub fn accept_folder(
+    ui: &Ui,
+    area: Rect,
+    folder: &Folder,
+    next: Option<&Folder>,
+    click: &mut Option<Click>,
+) {
+    let Some((dragged, side)) = held_beside::<DraggedFolder>(ui, area) else {
+        return;
+    };
+    if !ui.input(|input| input.pointer.any_released()) {
+        return;
+    }
+    let before = match side {
+        Side::Above => Some(folder),
+        Side::Below => next,
+    };
+    *click = Some(Click::PlaceFolder {
+        folder: dragged.uri.clone(),
+        before: before.map(|folder| folder.uri.clone()),
+    });
+}
+
+pub enum Side {
+    Above,
+    Below,
+}
+
+/// What is dragged over `area`, and the side of it that is nearest. A line
+/// shows where it would go.
+pub fn held_beside<T: Send + Sync + 'static>(ui: &Ui, area: Rect) -> Option<(Arc<T>, Side)> {
+    let dragged = DragAndDrop::payload::<T>(ui.ctx())?;
+    let pointer = ui.ctx().pointer_latest_pos()?;
+    // Reaches halfway to the rows around it, so that there are no gaps.
+    let half_gap = ui.spacing().item_spacing.y / 2.0;
+    let reach = area.expand2(vec2(0.0, half_gap));
+    let visible = ui.clip_rect();
+    if !reach.contains(pointer) || !visible.contains(pointer) {
+        return None;
+    }
+    let (side, y) = if pointer.y < area.center().y {
+        (Side::Above, reach.top())
+    } else {
+        (Side::Below, reach.bottom())
+    };
+    // Above the first row it would be cut off.
+    let y = y.max(visible.top() + 1.0).min(visible.bottom() - 1.0);
+    let stroke = Stroke::new(2.0, accent(ui));
+    ui.painter().hline(area.x_range(), y, stroke);
+    Some((dragged, side))
+}
+
+/// The song being dropped on `response`.
+pub fn dropped_song(ui: &Ui, response: &Response) -> Option<Track> {
+    response.dnd_hover_payload::<DraggedSong>()?;
+    paint_drop_target(ui, response.rect);
+    let dragged = response.dnd_release_payload::<DraggedSong>()?;
+    Some(dragged.song.clone())
+}
+
+pub fn paint_drop_target(ui: &Ui, area: Rect) {
+    let stroke = Stroke::new(1.5, accent(ui));
+    ui.painter()
+        .rect_stroke(area, 4, stroke, StrokeKind::Inside);
+}
+
+/// Shows that something can be dropped where there is nothing yet.
+pub fn paint_empty_slot(ui: &Ui, area: Rect) {
+    let color = ui.visuals().weak_text_color();
+    let area = area.shrink(1.0);
+    let outline = [
+        area.left_top(),
+        area.right_top(),
+        area.right_bottom(),
+        area.left_bottom(),
+        area.left_top(),
+    ];
+    let dashes = Shape::dashed_line(&outline, Stroke::new(1.0, color), 5.0, 5.0);
+    ui.painter().extend(dashes);
+    icons::paint(ui.painter(), Icon::Plus, area, 12.0, color);
+}
+
+/// Back and forth, and less each time.
+fn shake_after(elapsed: Duration) -> f32 {
+    let progress = elapsed.as_secs_f32() / SHAKE.as_secs_f32();
+    if progress >= 1.0 {
+        return 0.0;
+    }
+    SHAKE_WIDTH * (1.0 - progress) * (progress * SHAKES * TAU).sin()
+}
+
+/// Shows at the pointer what is being dragged.
+pub fn paint_dragged(context: &egui::Context) {
+    let items = DragAndDrop::payload::<Dragged>(context).map(|items| items.label.clone());
+    let song = || DragAndDrop::payload::<DraggedSong>(context).map(|it| it.song.title.clone());
+    let folder = || DragAndDrop::payload::<DraggedFolder>(context).map(|it| it.name.clone());
+    let Some(label) = items.or_else(song).or_else(folder) else {
+        return;
+    };
+    let Some(pointer) = context.pointer_latest_pos() else {
+        return;
+    };
+    let layer = LayerId::new(Order::Tooltip, Id::unique("dragged"));
+    let painter = context.layer_painter(layer);
+    let visuals = context.global_style().visuals.clone();
+    let color = visuals.strong_text_color();
+    let text = painter.layout_no_wrap(label, FontId::proportional(13.0), color);
+    let corner = pointer + vec2(14.0, 8.0);
+    let area = Rect::from_min_size(corner, text.size()).expand2(vec2(8.0, 5.0));
+    painter.rect_filled(area, 4, visuals.extreme_bg_color);
+    painter.galley(corner, text, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn collection(name: &str) -> Collection {
+        let root = std::env::temp_dir().join(format!("riddim-{name}-{}", std::process::id()));
+        let mut collection = Collection::new(Store::open(root).unwrap()).unwrap();
+        collection.set_playlists(
+            ["one", "two", "three"]
+                .map(|uri| Playlist {
+                    uri: uri.into(),
+                    ..Playlist::default()
+                })
+                .to_vec(),
+        );
+        collection.set_albums(vec![Album {
+            uri: "album".into(),
+            ..Album::default()
+        }]);
+        collection
+    }
+
+    fn uris(playlists: &[&Playlist]) -> Vec<String> {
+        playlists.iter().map(|it| it.uri.clone()).collect()
+    }
+
+    fn in_folder(collection: &Collection, uri: &str) -> Vec<String> {
+        uris(&collection.playlists_in(collection.folder(uri).unwrap()))
+    }
+
+    fn pick(collection: &mut Collection, uri: &str, pick: Pick) {
+        let shown = uris(&collection.loose());
+        let uri = uri.to_owned();
+        collection.obey(Click::Pick { uri, pick, shown }).unwrap();
+    }
+
+    fn owned(uris: &[&str]) -> Vec<String> {
+        uris.iter().map(|uri| (*uri).to_owned()).collect()
+    }
+
+    #[test]
+    fn everything_picked_moves_together_and_leaves_the_list() {
+        let mut collection = collection("together");
+        pick(&mut collection, "one", Pick::Only);
+        pick(&mut collection, "three", Pick::Toggle);
+        assert!(collection.is_among_picked("one") && !collection.is_among_picked("two"));
+
+        let holding = collection.selection.around("three");
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        assert_eq!(in_folder(&collection, "folder-1"), ["one", "three"]);
+        assert_eq!(uris(&collection.loose()), ["two"]);
+        assert_eq!(collection.selection.len(), 0);
+
+        let items = owned(&["one", "three"]);
+        let out = Click::Move {
+            items,
+            folder: None,
+        };
+        collection.obey(out).unwrap();
+        assert_eq!(uris(&collection.loose()), ["one", "two", "three"]);
+        fs::remove_dir_all(collection.store.root()).unwrap();
+    }
+
+    #[test]
+    fn folders_and_the_tab_survive_a_restart() {
+        let mut before = collection("restart");
+        // Folders could hold albums once.
+        let holding = owned(&["two", "album"]);
+        before.obey(Click::CreateFolder { holding }).unwrap();
+        before.naming.as_mut().unwrap().text = "Rock".into();
+        before.finish_naming().unwrap();
+        before.obey(Click::Show(Tab::Albums)).unwrap();
+        before.obey(Click::OpenOrClose("folder-1".into())).unwrap();
+
+        let mut after = Collection::new(before.store.clone()).unwrap();
+        assert_eq!(after.tab(), Tab::Albums);
+        assert_eq!(after.folder("folder-1").unwrap().name, "Rock");
+        assert!(after.folder("folder-1").unwrap().open);
+        assert!(in_folder(&after, "folder-1").is_empty(), "nothing is known");
+        after.set_playlists(before.playlists.clone());
+        after.set_albums(before.albums.clone());
+        assert_eq!(in_folder(&after, "folder-1"), ["two"]);
+        assert_eq!(after.albums().len(), 1, "it is with the albums");
+        fs::remove_dir_all(before.store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_folder_shakes_for_a_playlist_it_hides() {
+        let mut collection = collection("refuse");
+        let shaken = |collection: &Collection| collection.refused.clone().unwrap().0;
+        collection.refuse("one".into());
+        assert_eq!(shaken(&collection), "one");
+
+        let holding = owned(&["one"]);
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        collection.refuse("one".into());
+        assert_eq!(shaken(&collection), "folder-1");
+
+        let start = Instant::now();
+        for now in [start, start + Duration::from_secs(1)] {
+            collection.unfolding.update(true, Some("folder-1"), now);
+        }
+        collection.refuse("one".into());
+        assert_eq!(shaken(&collection), "one", "the folder shows it");
+        fs::remove_dir_all(collection.store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_shake_goes_both_ways_and_ends_where_it_began() {
+        let offsets: Vec<f32> = (0..=SHAKE.as_millis() as u64)
+            .map(|after| shake_after(Duration::from_millis(after)))
+            .collect();
+        assert!(offsets.iter().any(|offset| *offset > 3.0));
+        assert!(offsets.iter().any(|offset| *offset < -3.0));
+        assert_eq!(offsets.first(), Some(&0.0));
+        assert_eq!(offsets.last(), Some(&0.0));
+        assert_eq!(shake_after(Duration::from_secs(9)), 0.0);
+    }
+
+    #[test]
+    fn a_search_finds_playlists_of_the_user_and_of_others() {
+        let mut collection = collection("named");
+        let named = |names: &[&str]| -> Vec<Playlist> {
+            let playlist = |name: &&str| Playlist {
+                uri: (*name).into(),
+                name: (*name).into(),
+                ..Playlist::default()
+            };
+            names.iter().map(playlist).collect()
+        };
+        collection.set_playlists(named(&["Rock", "Pop", "Hard rock", "rock on"]));
+        let found = |others: &[&str]| {
+            let found = collection.with_own_playlists("ROCK", named(others));
+            let names: Vec<String> = found.into_iter().map(|found| found.name).collect();
+            names.join(", ")
+        };
+        assert_eq!(found(&[]), "Rock, Hard rock, rock on");
+        assert_eq!(found(&["a"]), "Rock, Hard rock, rock on, a");
+        assert_eq!(found(&["a", "b", "c", "d"]), "Rock, Hard rock, a, b");
+        assert_eq!(
+            found(&["Pop", "a", "b"]),
+            "Rock, Hard rock, a, b",
+            "Pop is the user's"
+        );
+        fs::remove_dir_all(collection.store.root()).unwrap();
+    }
+
+    #[test]
+    fn opening_picks_only_what_was_opened() {
+        let mut collection = collection("opening");
+        pick(&mut collection, "one", Pick::Only);
+        pick(&mut collection, "two", Pick::Toggle);
+        let list = List {
+            uri: "two".into(),
+            name: "Two".into(),
+        };
+        let opened = Opened::List(list);
+        assert!(collection.obey(Click::Open(opened)).unwrap().is_some());
+        assert_eq!(collection.selection.around("two"), ["two"]);
+        fs::remove_dir_all(collection.store.root()).unwrap();
+    }
+}

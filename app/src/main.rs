@@ -1,0 +1,96 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod banner;
+mod collection;
+mod covers;
+#[cfg_attr(not(windows), path = "equalizer_elsewhere.rs")]
+mod equalizer;
+mod folder_page;
+mod folders;
+mod found;
+mod icons;
+mod installation;
+mod liking;
+mod links;
+mod lyrics;
+mod media_keys;
+mod model;
+mod motion;
+mod play_button;
+mod player;
+#[cfg_attr(unix, path = "process_group_unix.rs")]
+mod process_group;
+mod queue;
+mod ratings;
+mod search;
+mod selection;
+mod settings;
+mod sidebar;
+mod slider;
+#[cfg(feature = "smoothness-test")]
+mod smoothness;
+mod soloist;
+mod sound;
+mod spotify;
+mod stars;
+mod store;
+mod switch;
+mod themes;
+mod tone;
+mod tone_graph;
+mod ui;
+mod unfolding;
+mod vinyl;
+mod widgets;
+mod worker;
+
+use std::{env, fs::File, path::PathBuf, time::Instant};
+
+use anyhow::{Context, Result};
+use eframe::{egui::ViewportBuilder, icon_data::from_png_bytes};
+
+use crate::{
+    store::Store,
+    ui::{App, SMALLEST_WINDOW},
+};
+
+fn main() -> Result<()> {
+    let started = Instant::now();
+    let store = Store::open(data_directory()?)?;
+    let log = File::create(store.root().join("riddim.log")).context("creating the log")?;
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,riddim=info"))
+        .target(env_logger::Target::Pipe(Box::new(log)))
+        .init();
+
+    #[cfg(feature = "smoothness-test")]
+    if let Some(drawing) = env::args().nth(1) {
+        return smoothness::run(&drawing, store);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("Riddim")
+            .with_icon(from_png_bytes(include_bytes!("../assets/riddim.png"))?)
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size(SMALLEST_WINDOW),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "riddim",
+        options,
+        Box::new(move |creation| Ok(Box::new(App::new(creation, store, started)?))),
+    )
+    .map_err(|error| anyhow::anyhow!("opening the window: {error}"))
+}
+
+fn data_directory() -> Result<PathBuf> {
+    let (variable, inside) = if cfg!(windows) {
+        ("LOCALAPPDATA", "riddim")
+    } else if cfg!(target_os = "macos") {
+        ("HOME", "Library/Application Support/riddim")
+    } else {
+        ("HOME", ".local/share/riddim")
+    };
+    let base = env::var_os(variable).with_context(|| format!("{variable} is not set"))?;
+    Ok(PathBuf::from(base).join(inside))
+}

@@ -1,0 +1,17 @@
+services:
+  rust:
+    build: .
+    user: "1000:1000"
+    working_dir: /app/prototype
+    environment:
+      # The compiler crashes on Docker Desktop for Mac when what it makes along
+      # the way is in a shared folder. The result still goes to target.
+      CARGO_BUILD_BUILD_DIR: /build
+    volumes:
+      - .:/app
+      - build:/build
+      - cargo-registry:/usr/local/cargo/registry
+
+volumes:
+  build:
+  cargo-registry:

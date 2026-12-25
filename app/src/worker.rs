@@ -1,0 +1,829 @@
+//! Everything slow, away from the window's thread: network, disk and player.
+
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    fmt, fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Sender, channel},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use eframe::egui::{self, ColorImage};
+use image::{DynamicImage, imageops::FilterType};
+use tokio::{
+    runtime,
+    sync::{
+        Mutex, Semaphore,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        watch,
+    },
+    time::timeout,
+};
+
+use crate::{
+    covers::glow_of,
+    installation::Installation,
+    lyrics::Lyrics,
+    media_keys::MediaKeys,
+    model::{Account, Album, Found, LIKED_SONGS, Playlist, Track},
+    player::{self, LastTime, Playback, UpNext},
+    queue::Options,
+    soloist::{self, Wanted},
+    sound::{self, Device, Sound},
+    spotify::{Place, Spotify, is_album, is_artist},
+    store::{Store, write_whole},
+    tone::Tone,
+};
+
+pub const PLAYLISTS: &str = "playlists";
+pub const ALBUMS: &str = "albums";
+/// The folder Soloist is in.
+const SOLOIST: &str = "soloist";
+const COVER_DOWNLOADS: usize = 8;
+/// The width of Spotify's large covers.
+const LARGEST_COVER: u32 = 300;
+/// Sharp enough, and 3 MB at most.
+const WIDEST_BANNER: u32 = 1280;
+/// It is stretched over the page, which only smooths it.
+const GLOW_SIZE: u32 = 64;
+const GLOW_BLUR: f32 = 3.0;
+const LONGEST_CHANGE: Duration = Duration::from_secs(20);
+
+pub enum Request {
+    Playlists,
+    Albums,
+    List(String),
+    Search {
+        list: String,
+        query: String,
+    },
+    Cover(String),
+    /// A picture for an artist's page.
+    Banner(String),
+    /// The words of a song.
+    Lyrics(String),
+    /// The account, and the version of Soloist.
+    About,
+    SoundDevices,
+    CreatePlaylist {
+        name: String,
+        songs: Vec<String>,
+    },
+    AddSong {
+        playlist: String,
+        song: String,
+    },
+    RemoveSong {
+        playlist: String,
+        song: String,
+    },
+    /// After it was removed.
+    PutBack {
+        playlist: String,
+        song: Track,
+    },
+    /// Puts the song among the liked songs, or takes it away.
+    Like {
+        song: Track,
+        liked: bool,
+    },
+}
+
+pub enum Event {
+    Playlists(Vec<Playlist>),
+    Albums(Vec<Album>),
+    /// One that was opened without being saved.
+    Album(Album),
+    Tracks {
+        list: String,
+        tracks: Vec<Track>,
+    },
+    /// A playlist that already has the song it was to get.
+    Refused(String),
+    /// What goes with the songs in `list`.
+    Found {
+        list: String,
+        found: Found,
+    },
+    Cover {
+        id: String,
+        image: ColorImage,
+    },
+    Lyrics {
+        song: String,
+        lyrics: Result<Option<Lyrics>>,
+    },
+    Account(Account),
+    /// The picture for an artist's page.
+    Banner {
+        artist: String,
+        picture: String,
+    },
+    SoloistVersion(String),
+    /// Whether Soloist has one.
+    ApiKey(bool),
+    SoundDevices(Vec<Device>),
+    Playback(Playback),
+    UpNext(UpNext),
+    /// The song asked for, before it plays.
+    Chosen(Track),
+    PlayerProblem(Option<String>),
+    LibraryProblem(Option<String>),
+}
+
+#[derive(Clone)]
+pub struct Events {
+    sender: Sender<Event>,
+    window: egui::Context,
+}
+
+impl Events {
+    #[cfg(all(test, unix))]
+    pub fn to(sender: Sender<Event>) -> Self {
+        Self {
+            sender,
+            window: egui::Context::default(),
+        }
+    }
+
+    pub fn send(&self, event: Event) {
+        // The window only stops listening when the app closes.
+        let _ = self.sender.send(event);
+        self.window.request_repaint();
+    }
+}
+
+/// The window's side of the worker. Dropping it stops the worker and Soloist.
+pub struct Worker {
+    pub requests: UnboundedSender<Request>,
+    pub player: UnboundedSender<player::Command>,
+    /// Changing it restarts Soloist.
+    pub soloist: watch::Sender<Wanted>,
+    /// Changing it is heard at once.
+    pub tone: watch::Sender<Tone>,
+    pub events: std::sync::mpsc::Receiver<Event>,
+}
+
+impl Worker {
+    /// `window_handle` is what Windows ties the media keys to.
+    pub fn start(
+        store: Store,
+        window: egui::Context,
+        window_handle: Option<*mut c_void>,
+        options: Options,
+        volume: Option<u8>,
+        sound: Sound,
+        tone: Tone,
+    ) -> Result<(Self, JoinHandle<()>)> {
+        let (sender, events) = channel();
+        let sender = Events { sender, window };
+        let (requests, request_receiver) = unbounded_channel();
+        let (player, player_receiver) = unbounded_channel();
+        let (soloist, wanted) = watch::channel(Wanted {
+            sound,
+            new_key: None,
+        });
+        let (tone, tones) = watch::channel(tone);
+        let media_keys = match MediaKeys::attach(window_handle, &player) {
+            Ok(media_keys) => Some(media_keys),
+            Err(error) => {
+                log::warn!("{error:#}");
+                None
+            }
+        };
+        let spotify = Spotify::new(store.root())?;
+        let last_time = LastTime {
+            store: store.clone(),
+            options,
+            volume,
+        };
+        let runtime = runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()?;
+
+        let thread = thread::Builder::new()
+            .name("worker".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    let playing = player::run(
+                        Installation::new(store.root().join(SOLOIST)),
+                        player_receiver,
+                        sender.clone(),
+                        last_time,
+                        media_keys,
+                        wanted,
+                        tones,
+                    );
+                    let library = Library {
+                        store: store.clone(),
+                        spotify,
+                        events: sender.clone(),
+                        cover_downloads: Semaphore::new(COVER_DOWNLOADS),
+                        playlist_changes: Mutex::new(()),
+                        last_removal: Mutex::new(None),
+                        playlist_reads: Mutex::new(()),
+                        liked_songs: Mutex::new(()),
+                        likes_under_way: AtomicUsize::new(0),
+                    };
+                    tokio::join!(playing, serve(Arc::new(library), request_receiver));
+                });
+                // Soloist has stopped by now; nothing else is worth waiting for.
+                runtime.shutdown_background();
+            })?;
+        Ok((
+            Self {
+                requests,
+                player,
+                soloist,
+                tone,
+                events,
+            },
+            thread,
+        ))
+    }
+}
+
+async fn serve(library: Arc<Library>, mut requests: UnboundedReceiver<Request>) {
+    while let Some(request) = requests.recv().await {
+        let library = library.clone();
+        tokio::spawn(async move { library.answer(request).await });
+    }
+}
+
+/// All the user is told of an error. The rest is for the log.
+#[derive(Debug)]
+struct Failed(&'static str);
+
+impl fmt::Display for Failed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} Please try again in a moment.", self.0)
+    }
+}
+
+/// What it takes to undo it.
+struct Removal {
+    playlist: String,
+    song: String,
+    places: Vec<Place>,
+    /// In the saved list.
+    index: usize,
+}
+
+struct Library {
+    store: Store,
+    spotify: Spotify,
+    events: Events,
+    cover_downloads: Semaphore,
+    /// One at a time, as each builds on the playlist as it is.
+    playlist_changes: Mutex<()>,
+    last_removal: Mutex<Option<Removal>>,
+    /// One at a time, so that the newest answer is shown last.
+    playlist_reads: Mutex<()>,
+    /// Held to read or change them, so that neither misses the other.
+    liked_songs: Mutex<()>,
+    likes_under_way: AtomicUsize,
+}
+
+impl Library {
+    async fn answer(&self, request: Request) {
+        let result = match &request {
+            Request::Cover(id) => {
+                // A missing cover only leaves its placeholder.
+                match self.cover(id, decode).await {
+                    Ok(image) => self.show_cover(id, image),
+                    Err(error) => log::warn!("cover {id}: {error:#}"),
+                }
+                return;
+            }
+            Request::Banner(id) => {
+                match self.cover(id, decode_banner).await {
+                    Ok(Banner { picture, glow }) => {
+                        self.show_cover(&glow_of(id), glow);
+                        self.show_cover(id, picture);
+                    }
+                    Err(error) => log::warn!("banner {id}: {error:#}"),
+                }
+                return;
+            }
+            Request::Lyrics(song) => {
+                self.events.send(Event::Lyrics {
+                    song: song.clone(),
+                    lyrics: self.spotify.lyrics(song).await,
+                });
+                return;
+            }
+            Request::SoundDevices => {
+                // Without them there is still the device of the system.
+                match self.sound_devices().await {
+                    Ok(devices) => self.events.send(Event::SoundDevices(devices)),
+                    Err(error) => log::warn!("{error:#}"),
+                }
+                return;
+            }
+            Request::Playlists => self.playlists().await,
+            Request::About => self.about().await,
+            Request::Albums => self.albums().await,
+            Request::List(uri) if is_artist(uri) => self.artist(uri).await,
+            Request::List(uri) if is_album(uri) => self.album(uri).await,
+            Request::List(uri) if uri == LIKED_SONGS => {
+                let _turn = self.liked_songs.lock().await;
+                self.list(uri).await
+            }
+            Request::List(uri) => self.list(uri).await,
+            Request::Search { list, query } => self.search(list, query).await,
+            Request::CreatePlaylist { name, songs } => self.create_playlist(name, songs).await,
+            Request::AddSong { playlist, song } => self.add_song(playlist, song).await,
+            Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
+            Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
+            Request::Like { song, liked } => self.like(song, *liked).await,
+        };
+        let problem = result.err().map(|error| {
+            log::error!("library: {error:#}");
+            match error.downcast_ref::<Failed>() {
+                Some(failed) => failed.to_string(),
+                None => format!("{error:#}"),
+            }
+        });
+        self.events.send(Event::LibraryProblem(problem));
+    }
+
+    async fn playlists(&self) -> Result<()> {
+        if self.spotify.needs_sign_in() {
+            self.events.send(Event::LibraryProblem(Some(
+                "Finish signing in to Spotify in your browser.".into(),
+            )));
+        }
+        let _turn = self.playlist_reads.lock().await;
+        let mut playlists = self.spotify.playlists().await?;
+        let saved: Vec<Playlist> = self.store.read(PLAYLISTS).unwrap_or_default();
+        let changed = reuse_covers(&mut playlists, &saved);
+        self.events.send(Event::Playlists(playlists.clone()));
+        if !changed.is_empty() {
+            let mut collages = self.spotify.collages(&changed).await?;
+            for playlist in &mut playlists {
+                if let Some(covers) = collages.remove(&playlist.uri) {
+                    playlist.covers = covers;
+                }
+            }
+            self.events.send(Event::Playlists(playlists.clone()));
+        }
+        self.store.write(PLAYLISTS, &playlists)
+    }
+
+    async fn albums(&self) -> Result<()> {
+        let uris = self.spotify.saved_albums().await?;
+        let mut details = self.spotify.albums(&uris).await?;
+        let albums: Vec<Album> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
+        self.store.write(ALBUMS, &albums)?;
+        self.events.send(Event::Albums(albums));
+        Ok(())
+    }
+
+    async fn search(&self, list: &str, query: &str) -> Result<()> {
+        let (tracks, found) = self.spotify.search(query).await?;
+        self.show_found(list, found);
+        self.show(list, tracks);
+        Ok(())
+    }
+
+    async fn about(&self) -> Result<()> {
+        match soloist::version(&self.store.root().join(SOLOIST)).await {
+            Ok(version) => self.events.send(Event::SoloistVersion(version)),
+            Err(error) => log::warn!("{error:#}"),
+        }
+        let account = self.spotify.account().await?;
+        self.events.send(Event::Account(account));
+        Ok(())
+    }
+
+    async fn sound_devices(&self) -> Result<Vec<Device>> {
+        tokio::task::spawn_blocking(sound::devices).await?
+    }
+
+    /// The window knows the large cover of saved albums already.
+    async fn album(&self, uri: &str) -> Result<()> {
+        self.list(uri).await?;
+        let saved: Vec<Album> = self.store.read(ALBUMS).unwrap_or_default();
+        if saved.iter().any(|album| album.uri == uri) {
+            return Ok(());
+        }
+        let mut details = self.spotify.albums(&[uri.to_owned()]).await?;
+        if let Some(album) = details.remove(uri) {
+            self.events.send(Event::Album(album));
+        }
+        Ok(())
+    }
+
+    async fn artist(&self, uri: &str) -> Result<()> {
+        let music = async {
+            self.list(uri).await?;
+            let found = Found {
+                albums: self.spotify.albums_by(uri).await?,
+                ..Found::default()
+            };
+            self.show_found(uri, found);
+            Ok(())
+        };
+        let (music, banner) = tokio::join!(music, self.spotify.banner(uri));
+        match banner {
+            Ok(Some(picture)) => self.events.send(Event::Banner {
+                artist: uri.to_owned(),
+                picture,
+            }),
+            Ok(None) => {}
+            // The page does without it.
+            Err(error) => log::warn!("the banner of {uri}: {error:#}"),
+        }
+        music
+    }
+
+    /// Waits for earlier changes, but not for ever.
+    async fn change<T>(&self, change: impl Future<Output = Result<T>>) -> Result<T> {
+        in_turn(&self.playlist_changes, change).await
+    }
+
+    /// The window shows it as done already. Once no more changes are under way,
+    /// it is told how they went.
+    async fn like(&self, song: &Track, liked: bool) -> Result<()> {
+        self.likes_under_way.fetch_add(1, Ordering::Relaxed);
+        let change = async {
+            self.spotify.set_liked(&song.uri, liked).await?;
+            let saved = self.store.read(LIKED_SONGS).unwrap_or_default();
+            let songs = with_like(saved, song, liked);
+            self.store.write(LIKED_SONGS, &songs)
+        };
+        let result = in_turn(&self.liked_songs, change).await;
+        if self.likes_under_way.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let songs = self.store.read(LIKED_SONGS).unwrap_or_default();
+            self.show(LIKED_SONGS, songs);
+        }
+        result.context(Failed(if liked {
+            "The song was not added to your liked songs."
+        } else {
+            "The song is still in your liked songs."
+        }))
+    }
+
+    async fn create_playlist(&self, name: &str, songs: &[String]) -> Result<()> {
+        self.change(self.spotify.create_playlist(name, songs))
+            .await
+            .context(Failed("The playlist was not created."))?;
+        self.playlists().await
+    }
+
+    /// Refuses a song the playlist already has.
+    async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
+        let is_added = self
+            .change(self.add_missing(playlist, song))
+            .await
+            .context(Failed("The song was not added to the playlist."))?;
+        if !is_added {
+            self.events.send(Event::Refused(playlist.to_owned()));
+            return Ok(());
+        }
+        self.playlists().await
+    }
+
+    /// False when the playlist already has it. Asks Spotify, as the saved copy
+    /// may be old.
+    async fn add_missing(&self, playlist: &str, song: &str) -> Result<bool> {
+        let songs = self.spotify.songs(playlist).await?;
+        if songs.iter().any(|known| known == song) {
+            return Ok(false);
+        }
+        self.spotify.add_song(playlist, song).await?;
+        Ok(true)
+    }
+
+    /// The window has taken the song away already. It comes back if this fails.
+    async fn remove_song(&self, playlist: &str, song: &str) -> Result<()> {
+        let remove = async {
+            let places = self.spotify.remove_song(playlist, song).await?;
+            let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+            let index = saved.iter().position(|track| track.uri == song);
+            *self.last_removal.lock().await = Some(Removal {
+                playlist: playlist.to_owned(),
+                song: song.to_owned(),
+                places,
+                index: index.unwrap_or(saved.len()),
+            });
+            saved.retain(|track| track.uri != song);
+            self.store.write(playlist, &saved)
+        };
+        if let Err(error) = self.change(remove).await {
+            self.show_saved(playlist);
+            return Err(error.context(Failed("The song is still in the playlist.")));
+        }
+        self.playlists().await
+    }
+
+    /// The window shows it already. It goes away again if this fails.
+    async fn put_back(&self, playlist: &str, song: &Track) -> Result<()> {
+        let put_back = async {
+            let mut last = self.last_removal.lock().await;
+            let is_it =
+                |removal: &mut Removal| removal.playlist == playlist && removal.song == song.uri;
+            // It was not removed after all.
+            let Some(removal) = last.take_if(is_it) else {
+                return Ok(());
+            };
+            self.spotify
+                .put_back(playlist, &song.uri, &removal.places)
+                .await?;
+            let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+            saved.insert(removal.index.min(saved.len()), song.clone());
+            self.store.write(playlist, &saved)
+        };
+        let result = self.change(put_back).await;
+        self.show_saved(playlist);
+        result.context(Failed("The song was not put back in the playlist."))?;
+        self.playlists().await
+    }
+
+    fn show_saved(&self, list: &str) {
+        self.show(list, self.store.read(list).unwrap_or_default());
+    }
+
+    /// Shows the saved list at once, then what Spotify has now.
+    async fn list(&self, uri: &str) -> Result<()> {
+        let saved: Vec<Track> = self.store.read(uri).unwrap_or_default();
+        if !saved.is_empty() {
+            self.show(uri, saved.clone());
+        }
+
+        let songs = self.spotify.songs(uri).await?;
+        let is_same = songs.iter().eq(saved.iter().map(|track| &track.uri));
+        if is_same && saved.iter().all(|track| track.links.is_some()) {
+            if saved.is_empty() {
+                // The window waits for an answer.
+                self.show(uri, saved);
+            }
+            return Ok(());
+        }
+        let mut known: HashMap<String, Track> = saved
+            .into_iter()
+            .map(|track| (track.uri.clone(), track))
+            .collect();
+        let unknown: Vec<String> = songs
+            .iter()
+            .filter(|uri| known.get(*uri).is_none_or(|track| track.links.is_none()))
+            .cloned()
+            .collect();
+        known.extend(self.spotify.tracks(&unknown).await?);
+
+        let tracks: Vec<Track> = songs
+            .iter()
+            .filter_map(|uri| known.get(uri).cloned())
+            .collect();
+        self.store.write(uri, &tracks)?;
+        self.show(uri, tracks);
+        Ok(())
+    }
+
+    fn show(&self, list: &str, tracks: Vec<Track>) {
+        self.events.send(Event::Tracks {
+            list: list.to_owned(),
+            tracks,
+        });
+    }
+
+    fn show_found(&self, list: &str, found: Found) {
+        self.events.send(Event::Found {
+            list: list.to_owned(),
+            found,
+        });
+    }
+
+    async fn cover<Image: Send + 'static>(
+        &self,
+        id: &str,
+        decode: fn(&[u8]) -> Result<Image>,
+    ) -> Result<Image> {
+        let _download = self.cover_downloads.acquire().await?;
+        if id.starts_with("https://") {
+            // Only search results have these, so they are not kept on disk.
+            let bytes = self.spotify.picture(id).await?;
+            return tokio::task::spawn_blocking(move || decode(&bytes)).await?;
+        }
+        let path = self.store.cover_path(id);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let bytes = self.spotify.cover(id).await?;
+                write_whole(&path, &bytes)?;
+                bytes
+            }
+        };
+        let decoded = tokio::task::spawn_blocking(move || decode(&bytes)).await?;
+        decoded.inspect_err(|_| {
+            // Damaged on disk: the next request downloads it again.
+            let _ = fs::remove_file(&path);
+        })
+    }
+
+    fn show_cover(&self, id: &str, image: ColorImage) {
+        self.events.send(Event::Cover {
+            id: id.to_owned(),
+            image,
+        });
+    }
+}
+
+/// Waits for others to be done, but not for ever.
+async fn in_turn<T>(turns: &Mutex<()>, change: impl Future<Output = Result<T>>) -> Result<T> {
+    let in_turn = async {
+        let _turn = turns.lock().await;
+        change.await
+    };
+    timeout(LONGEST_CHANGE, in_turn)
+        .await
+        .context("Spotify did not answer in time")?
+}
+
+/// The newest come first.
+pub fn with_like(mut songs: Vec<Track>, song: &Track, liked: bool) -> Vec<Track> {
+    songs.retain(|known| known.uri != song.uri);
+    if liked {
+        songs.insert(0, song.clone());
+    }
+    songs
+}
+
+/// Gives playlists without a picture the covers they had. Returns those whose
+/// songs have changed since.
+fn reuse_covers(playlists: &mut [Playlist], saved: &[Playlist]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for playlist in playlists
+        .iter_mut()
+        .filter(|playlist| playlist.covers.is_empty())
+    {
+        let before = saved.iter().find(|saved| saved.uri == playlist.uri);
+        if let Some(before) = before {
+            playlist.covers.clone_from(&before.covers);
+        }
+        if before.is_none_or(|before| before.revision != playlist.revision) {
+            changed.push(playlist.uri.clone());
+        }
+    }
+    changed
+}
+
+struct Banner {
+    picture: ColorImage,
+    /// Small and blurred, for around the picture.
+    glow: ColorImage,
+}
+
+fn decode_banner(bytes: &[u8]) -> Result<Banner> {
+    let mut image = image::load_from_memory(bytes).context("decoding a banner")?;
+    if image.width() > WIDEST_BANNER {
+        image = image.resize(WIDEST_BANNER, WIDEST_BANNER, FilterType::Triangle);
+    }
+    let glow = image.resize(GLOW_SIZE, GLOW_SIZE, FilterType::Triangle);
+    Ok(Banner {
+        glow: texture(glow.blur(GLOW_BLUR)),
+        picture: texture(image),
+    })
+}
+
+/// Music videos have a wide picture instead of a cover, many times as large.
+pub fn decode(bytes: &[u8]) -> Result<ColorImage> {
+    let mut image = image::load_from_memory(bytes).context("decoding a cover")?;
+    if image.width() > LARGEST_COVER {
+        image = image.resize_to_fill(LARGEST_COVER, LARGEST_COVER, FilterType::Triangle);
+    }
+    Ok(texture(image))
+}
+
+fn texture(image: DynamicImage) -> ColorImage {
+    let image = image.into_rgb8();
+    let size = [image.width() as usize, image.height() as usize];
+    ColorImage::from_rgb(size, image.as_raw())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn only_changed_playlists_without_a_picture_need_a_new_collage() {
+        let playlist = |uri: &str, cover: &str, revision: &str| Playlist {
+            uri: uri.into(),
+            covers: Vec::from_iter((!cover.is_empty()).then(|| cover.to_owned())),
+            revision: revision.into(),
+            ..Playlist::default()
+        };
+        let saved = [
+            playlist("same", "old", "1"),
+            playlist("edited", "old", "1"),
+            playlist("picture", "old", "1"),
+        ];
+        let mut playlists = [
+            playlist("same", "", "1"),
+            playlist("edited", "", "2"),
+            playlist("picture", "own", "2"),
+            playlist("new", "", "1"),
+        ];
+        assert_eq!(reuse_covers(&mut playlists, &saved), ["edited", "new"]);
+        let covers = playlists.map(|playlist| playlist.covers.concat());
+        assert_eq!(covers, ["old", "old", "own", ""]);
+    }
+
+    #[test]
+    fn a_liked_song_is_there_once_and_first() {
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            ..Track::default()
+        };
+        let after = |songs: &[&str], changed: &str, liked| -> String {
+            let songs = songs.iter().map(|uri| song(uri)).collect();
+            let songs = with_like(songs, &song(changed), liked);
+            songs.into_iter().map(|song| song.uri).collect()
+        };
+        assert_eq!(after(&["a", "b"], "c", true), "cab");
+        assert_eq!(after(&["a", "b"], "b", true), "ba");
+        assert_eq!(after(&["a", "b"], "a", false), "b");
+        assert_eq!(after(&["a"], "x", false), "a");
+        assert_eq!(after(&[], "x", true), "x");
+    }
+
+    #[test]
+    fn the_picture_of_a_music_video_becomes_a_square_cover() {
+        let png = |width, height| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(width, height)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let size = |bytes: &[u8]| {
+            let image = decode(bytes).unwrap();
+            (image.width(), image.height())
+        };
+        assert_eq!(size(&png(1280, 720)), (300, 300));
+        assert_eq!(size(&png(64, 64)), (64, 64));
+    }
+
+    #[test]
+    fn a_banner_keeps_its_shape() {
+        let size = |width: u32, height: u32| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(width, height)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            let banner = decode_banner(bytes.get_ref()).unwrap();
+            assert!(banner.glow.resolution().iter().all(|side| *side <= 64));
+            banner.picture.resolution()
+        };
+        assert_eq!(size(2560, 1000), [1280, 500]);
+        assert_eq!(size(640, 640), [640, 640]);
+        assert!(decode_banner(b"no picture").is_err());
+    }
+
+    #[test]
+    fn the_user_is_spared_the_details_of_a_failed_change() {
+        let error = anyhow::anyhow!("400 Bad Request").context(Failed("It was not added."));
+        let told = error.downcast_ref::<Failed>().unwrap().to_string();
+        assert_eq!(told, "It was not added. Please try again in a moment.");
+        assert!(format!("{error:#}").ends_with("400 Bad Request"));
+    }
+
+    #[test]
+    fn closing_ends_the_worker_even_if_soloist_cannot_start() {
+        let root = std::env::temp_dir().join(format!("riddim-shutdown-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        // A folder cannot be started. If it were missing, it would be downloaded.
+        fs::create_dir_all(root.join(SOLOIST).join(soloist::EXECUTABLE)).unwrap();
+        let (worker, thread) = Worker::start(
+            store,
+            egui::Context::default(),
+            None,
+            Options::default(),
+            None,
+            Sound::default(),
+            Tone::default(),
+        )
+        .unwrap();
+        let problem = worker.events.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(problem, Ok(Event::PlayerProblem(Some(_)))));
+
+        drop(worker);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() {
+            assert!(Instant::now() < deadline, "the worker is still running");
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

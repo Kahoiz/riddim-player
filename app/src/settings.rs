@@ -1,0 +1,125 @@
+//! What the user chooses on the options page.
+
+use eframe::egui::Context;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{
+    motion,
+    sound::Sound,
+    store::Store,
+    themes::{Accent, Theme},
+    tone::Tone,
+    vinyl::{Look, Place},
+};
+
+pub const NAME: &str = "settings";
+/// Where versions without other settings kept the theme.
+const THEME: &str = "theme";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: Theme,
+    pub accent: Accent,
+    /// Of everything in the window. 1 is as designed.
+    pub size: f32,
+    pub animations: bool,
+    /// Songs on one line each, without covers.
+    pub compact: bool,
+    #[serde(alias = "record_in_sidebar", deserialize_with = "place_or_switch")]
+    pub record: Place,
+    pub vinyl: Look,
+    /// Another look for each album, instead of the one above.
+    pub random_vinyl: bool,
+    /// Playlists, albums and artists, which then open only after a wait for the
+    /// second click.
+    pub double_click_plays_lists: bool,
+    /// Beside the timeline, instead of the length of the song.
+    pub shows_time_left: bool,
+    pub sound: Sound,
+    pub tone: Tone,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            accent: Accent::default(),
+            size: 1.0,
+            animations: true,
+            compact: false,
+            record: Place::default(),
+            vinyl: Look::default(),
+            random_vinyl: false,
+            double_click_plays_lists: false,
+            shows_time_left: false,
+            sound: Sound::default(),
+            tone: Tone::default(),
+        }
+    }
+}
+
+/// It could only be in the sidebar or not before it could be off.
+fn place_or_switch<'de, D: Deserializer<'de>>(saved: D) -> Result<Place, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Place(Place),
+        IsInSidebar(bool),
+    }
+    Ok(match Saved::deserialize(saved)? {
+        Saved::Place(place) => place,
+        Saved::IsInSidebar(true) => Place::Sidebar,
+        Saved::IsInSidebar(false) => Place::Player,
+    })
+}
+
+impl Settings {
+    pub fn saved_in(store: &Store) -> Self {
+        store.read(NAME).unwrap_or_else(|| Self {
+            theme: store.read(THEME).unwrap_or_default(),
+            ..Self::default()
+        })
+    }
+
+    pub fn apply(&self, context: &Context) {
+        self.theme.apply(self.accent, context);
+        motion::set_pace(context, self.animations);
+        context.set_zoom_factor(self.size);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_theme_chosen_before_there_were_other_settings_is_kept() {
+        let root = std::env::temp_dir().join(format!("riddim-settings-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        assert_eq!(Settings::saved_in(&store), Settings::default());
+        store.write(THEME, &Theme::Catppuccin).unwrap();
+        assert_eq!(Settings::saved_in(&store).theme, Theme::Catppuccin);
+
+        let mut settings = Settings::saved_in(&store);
+        settings.theme = Theme::Light;
+        store.write(NAME, &settings).unwrap();
+        assert_eq!(Settings::saved_in(&store), settings);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_record_stays_where_it_was_before_it_could_be_off() {
+        for (saved, place) in [
+            (r#"{"record_in_sidebar": true}"#, Place::Sidebar),
+            (r#"{"record_in_sidebar": false}"#, Place::Player),
+            (r#"{"record": "Off"}"#, Place::Off),
+            ("{}", Place::Player),
+        ] {
+            let settings: Settings = serde_json::from_str(saved).unwrap();
+            assert_eq!(settings.record, place, "{saved}");
+        }
+    }
+}

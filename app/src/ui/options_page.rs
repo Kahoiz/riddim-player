@@ -1,0 +1,461 @@
+//! The page with what the user can choose, and what there is to know about the
+//! app and the account.
+
+use eframe::egui::{
+    Align, Align2, Color32, ComboBox, Context, FontId, Key, Label, Layout, RichText, Role,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, ViewportCommand, WidgetInfo, vec2,
+};
+
+use super::{App, Page, SMALLEST_WINDOW, header};
+use crate::{
+    icons::{self, Icon},
+    settings::{self, Settings},
+    soloist::{ApiKey, LONGEST_KEY},
+    sound::{Device, Normalization, Sound},
+    switch,
+    themes::{Accent, Theme},
+    tone::{self, Tone},
+    tone_graph,
+    vinyl::{Finish, Place, VinylColor},
+    widgets::{accent, paint_focus, pressed},
+    worker::Request,
+};
+
+const NAME_WIDTH: f32 = 160.0;
+const OPTION_HEIGHT: f32 = 34.0;
+const SECTION_HEIGHT: f32 = 26.0;
+const SECTION_GAP: f32 = 18.0;
+const FACT_HEIGHT: f32 = 24.0;
+const DEVICE_WIDTH: f32 = 320.0;
+const PRESET_WIDTH: f32 = 160.0;
+/// Between the equalizer and the next option.
+const GRAPH_GAP: f32 = 12.0;
+const KEY_WIDTH: f32 = 300.0;
+/// Stands for the key, which Riddim does not know.
+const SAVED_KEY: &str = "••••••••••••••••";
+const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
+const SYSTEM_DEVICE: &str = "System default";
+const SWATCH_SIZE: f32 = 26.0;
+const SWATCH_RADIUS: f32 = 8.0;
+const SIZES: [(f32, &str); 6] = [
+    (0.8, "80%"),
+    (0.9, "90%"),
+    (1.0, "100%"),
+    (1.1, "110%"),
+    (1.25, "125%"),
+    (1.5, "150%"),
+];
+
+/// The API key of Soloist, until it is saved.
+#[derive(Default)]
+pub(super) struct TypedKey {
+    text: String,
+    state: KeyState,
+    /// Soloist has one already.
+    is_saved: bool,
+}
+
+#[derive(Default)]
+enum KeyState {
+    #[default]
+    Typed,
+    /// Soloist would not take it.
+    Odd,
+    Saving,
+}
+
+impl App {
+    /// Opens the page and closes it again.
+    pub(super) fn options_button(&mut self, ui: &mut Ui) {
+        let is_open = matches!(self.page, Page::Options);
+        if !icons::toggle(ui, Icon::Gear, 16.0, "Options", is_open) {
+            return;
+        }
+        if is_open {
+            self.go_back();
+            return;
+        }
+        if self.account.is_none() || self.soloist_version.is_none() {
+            self.request(Request::About);
+        }
+        self.request(Request::SoundDevices);
+        self.open_from_here(Page::Options);
+    }
+
+    pub(super) fn options_page(&mut self, ui: &mut Ui) {
+        header::name_row(ui, self.name_ends_at, |ui| header::name(ui, "Options"));
+        self.problems(ui);
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            self.options(ui);
+            section(ui, "About");
+            self.about(ui);
+        });
+    }
+
+    fn options(&mut self, ui: &mut Ui) {
+        let mut chosen = self.settings.clone();
+        section(ui, "Visuals");
+        visuals(ui, &mut chosen);
+        section(ui, "Vinyl");
+        vinyl(ui, &mut chosen);
+        section(ui, "Usability");
+        usability(ui, &mut chosen);
+        section(ui, "Sound");
+        if cfg!(windows) {
+            equalizer(ui, &mut chosen.tone, self.sound_in_use.exclusive);
+        }
+        self.sound_options(ui, &mut chosen.sound);
+        section(ui, "Soloist");
+        self.api_key(ui);
+        if chosen.tone != self.settings.tone
+            && let Some(worker) = &self.worker
+        {
+            worker.tone.send_replace(chosen.tone);
+        }
+        if chosen != self.settings {
+            self.settings = chosen;
+            self.settings.apply(ui.ctx());
+            self.save_settings();
+        }
+    }
+
+    fn sound_options(&mut self, ui: &mut Ui, chosen: &mut Sound) {
+        let levels = [
+            (Some(Normalization::Off), "Off"),
+            (Some(Normalization::Quiet), "Quiet"),
+            (Some(Normalization::Normal), "Normal"),
+            (Some(Normalization::Loud), "Loud"),
+        ];
+        choice(ui, "Even out volume", &mut chosen.normalization, &levels);
+        device_choice(ui, &mut chosen.device, &self.sound_devices);
+        on_or_off(ui, "Exclusive sound", &mut chosen.exclusive);
+        if chosen.exclusive {
+            hint(ui, "Other apps may be silent while Riddim plays.");
+        }
+        if *chosen == self.sound_in_use {
+            return;
+        }
+        row(ui, OPTION_HEIGHT, "", |ui| {
+            ui.add_space(ui.spacing().button_padding.x);
+            let apply = ui.button("Apply");
+            if pressed(ui, &apply) {
+                self.sound_in_use = chosen.clone();
+                if let Some(worker) = &self.worker {
+                    let sound = chosen.clone();
+                    worker.soloist.send_modify(|wanted| wanted.sound = sound);
+                }
+            }
+            ui.weak("The music stops for a moment.");
+        });
+    }
+
+    fn api_key(&mut self, ui: &mut Ui) {
+        let hint_text = if self.typed_key.is_saved {
+            SAVED_KEY
+        } else {
+            "Paste your key"
+        };
+        let is_entered = row(ui, OPTION_HEIGHT, "API key", |ui| {
+            let field = ui.add(
+                TextEdit::singleline(&mut self.typed_key.text)
+                    .password(true)
+                    .hint_text(hint_text)
+                    // One more, so that a key that is too long is not cut short.
+                    .char_limit(LONGEST_KEY + 1)
+                    .margin(vec2(10.0, 5.0))
+                    .desired_width(KEY_WIDTH),
+            );
+            if field.changed() {
+                self.typed_key.state = KeyState::Typed;
+            }
+            let enter = ui.input(|input| input.key_pressed(Key::Enter));
+            let save = ui.button("Save");
+            pressed(ui, &save) || (field.lost_focus() && enter)
+        });
+        if is_entered && !self.typed_key.text.is_empty() {
+            self.save_key();
+        }
+        let state = match self.typed_key.state {
+            KeyState::Typed if self.typed_key.is_saved => RichText::new("Saved").color(accent(ui)),
+            KeyState::Typed => {
+                row(ui, FACT_HEIGHT, "", |ui| {
+                    ui.add_space(ui.spacing().button_padding.x);
+                    ui.hyperlink_to("Get one from Spotify", KEY_PAGE);
+                    ui.weak("Do not share it.");
+                });
+                return;
+            }
+            KeyState::Odd => "That is not a key. A key has no spaces or special letters.".into(),
+            KeyState::Saving => "Saving…".into(),
+        };
+        hint(ui, state);
+    }
+
+    fn save_key(&mut self) {
+        let Some(key) = ApiKey::read(&self.typed_key.text) else {
+            self.typed_key.state = KeyState::Odd;
+            return;
+        };
+        self.typed_key.text.clear();
+        self.typed_key.state = KeyState::Saving;
+        if let Some(worker) = &self.worker {
+            worker
+                .soloist
+                .send_modify(|wanted| wanted.new_key = Some(key));
+        }
+    }
+
+    pub(super) fn key_is_saved(&mut self, is_saved: bool) {
+        self.typed_key.is_saved = is_saved;
+        if is_saved && matches!(self.typed_key.state, KeyState::Saving) {
+            self.typed_key.state = KeyState::Typed;
+        }
+    }
+
+    /// Every frame, as egui also changes the size, with the keyboard.
+    pub(super) fn follow_size(&mut self, context: &Context) {
+        let size = context.zoom_factor();
+        if size != self.size_of_window {
+            self.size_of_window = size;
+            // It is measured in what has just changed size.
+            context.send_viewport_cmd(ViewportCommand::MinInnerSize(SMALLEST_WINDOW));
+        }
+        if size != self.settings.size {
+            self.settings.size = size;
+            self.save_settings();
+        }
+    }
+
+    pub(super) fn save_settings(&mut self) {
+        if let Err(error) = self.store.write(settings::NAME, &self.settings) {
+            log::error!("settings: {error:#}");
+            self.library_problem =
+                Some("The options were not saved. Check that the disk is not full.".into());
+        }
+    }
+
+    fn about(&self, ui: &mut Ui) {
+        fact(ui, "Riddim", env!("CARGO_PKG_VERSION"));
+        fact(ui, "Files", &self.store.root().display().to_string());
+        // The rest comes later, and must not move what is there.
+        if let Some(version) = &self.soloist_version {
+            fact(ui, "Soloist", version);
+        }
+        if let Some(account) = &self.account {
+            ui.add_space(12.0);
+            fact(ui, "Signed in as", &account.name);
+            if account.username != account.name {
+                fact(ui, "Username", &account.username);
+            }
+            if let Some(plan) = &account.plan {
+                fact(ui, "Plan", plan);
+            }
+            if let Some(country) = &account.country {
+                fact(ui, "Country", country);
+            }
+        }
+    }
+}
+
+/// Its name, with a line under it.
+fn section(ui: &mut Ui, name: &str) {
+    ui.add_space(SECTION_GAP);
+    let size = vec2(ui.available_width(), SECTION_HEIGHT);
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let color = ui.visuals().strong_text_color();
+    let font = FontId::proportional(15.0);
+    ui.painter()
+        .text(area.left_top(), Align2::LEFT_TOP, name, font, color);
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().hline(area.x_range(), area.bottom(), line);
+    ui.add_space(4.0);
+}
+
+fn visuals(ui: &mut Ui, chosen: &mut Settings) {
+    let themes = Theme::ALL.map(|theme| (theme, theme.name()));
+    choice(ui, "Theme", &mut chosen.theme, &themes);
+    row(ui, OPTION_HEIGHT, "Accent", |ui| {
+        accents(ui, &mut chosen.accent);
+    });
+    let songs = [(false, "Normal"), (true, "Compact")];
+    choice(ui, "Song list", &mut chosen.compact, &songs);
+    on_or_off(ui, "Animations", &mut chosen.animations);
+}
+
+fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
+    let places = [
+        (Place::Player, "Player"),
+        (Place::Sidebar, "Sidebar"),
+        (Place::Off, "Off"),
+    ];
+    choice(ui, "Place", &mut chosen.record, &places);
+    if chosen.record == Place::Off {
+        return;
+    }
+    on_or_off(ui, "Random per album", &mut chosen.random_vinyl);
+    if chosen.random_vinyl {
+        return;
+    }
+    row(ui, OPTION_HEIGHT, "Color", |ui| {
+        ui.add_space(ui.spacing().button_padding.x);
+        for color in VinylColor::ALL {
+            let is_chosen = chosen.vinyl.color == color;
+            if swatch(ui, color.name(), color.color(), is_chosen) {
+                chosen.vinyl.color = color;
+            }
+        }
+    });
+    let finishes = Finish::ALL.map(|finish| (finish, finish.name()));
+    choice(ui, "Finish", &mut chosen.vinyl.finish, &finishes);
+}
+
+fn usability(ui: &mut Ui, chosen: &mut Settings) {
+    // The keyboard has more sizes than there are here.
+    let size = format!("{:.0}%", chosen.size * 100.0);
+    let mut sizes = SIZES.to_vec();
+    if !sizes.iter().any(|(listed, _)| *listed == chosen.size) {
+        sizes.push((chosen.size, &size));
+        sizes.sort_by(|one, other| one.0.total_cmp(&other.0));
+    }
+    choice(ui, "Size", &mut chosen.size, &sizes);
+    let played = [(false, "Songs"), (true, "Songs and lists")];
+    let plays_lists = &mut chosen.double_click_plays_lists;
+    choice(ui, "Double click plays", plays_lists, &played);
+    if chosen.double_click_plays_lists {
+        hint(
+            ui,
+            "Lists open a moment later, as a second click may follow.",
+        );
+    }
+}
+
+/// Heard at once, unlike the other choices about the sound.
+fn equalizer(ui: &mut Ui, chosen: &mut Tone, is_exclusive: bool) {
+    ui.add_enabled_ui(!is_exclusive, |ui| {
+        preset_choice(ui, chosen);
+        row(ui, tone_graph::HEIGHT, "", |ui| {
+            ui.add_space(ui.spacing().button_padding.x);
+            tone_graph::show(ui, chosen);
+        });
+    });
+    if is_exclusive {
+        hint(ui, "Not with exclusive sound.");
+    }
+    ui.add_space(GRAPH_GAP);
+}
+
+fn preset_choice(ui: &mut Ui, chosen: &mut Tone) {
+    row(ui, OPTION_HEIGHT, "Equalizer", |ui| {
+        let preset = tone::PRESETS.iter().find(|(tone, _)| tone == chosen);
+        ComboBox::from_id_salt("equalizer")
+            .selected_text(preset.map_or("Custom", |(_, name)| *name))
+            .width(PRESET_WIDTH)
+            .show_ui(ui, |ui| {
+                for (tone, name) in tone::PRESETS {
+                    ui.selectable_value(chosen, tone, name);
+                }
+            });
+    });
+}
+
+fn choice<T: Copy + PartialEq>(ui: &mut Ui, name: &str, chosen: &mut T, all: &[(T, &str)]) {
+    row(ui, OPTION_HEIGHT, name, |ui| {
+        for (value, name) in all {
+            let response = ui.selectable_label(*chosen == *value, *name);
+            if pressed(ui, &response) {
+                *chosen = *value;
+            }
+        }
+    });
+}
+
+fn on_or_off(ui: &mut Ui, name: &str, chosen: &mut bool) {
+    row(ui, OPTION_HEIGHT, name, |ui| switch::show(ui, name, chosen));
+}
+
+fn device_choice(ui: &mut Ui, chosen: &mut Option<Device>, devices: &[Device]) {
+    row(ui, OPTION_HEIGHT, "Sound device", |ui| {
+        let name = chosen.as_ref().map(|device| device.name.clone());
+        ComboBox::from_id_salt("sound device")
+            .selected_text(name.unwrap_or_else(|| SYSTEM_DEVICE.to_owned()))
+            .width(DEVICE_WIDTH)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(chosen, None, SYSTEM_DEVICE);
+                for device in devices {
+                    ui.selectable_value(chosen, Some(device.clone()), &device.name);
+                }
+            });
+    });
+}
+
+fn hint(ui: &mut Ui, text: impl Into<RichText>) {
+    row(ui, FACT_HEIGHT, "", |ui| {
+        ui.add_space(ui.spacing().button_padding.x);
+        ui.weak(text);
+    });
+}
+
+fn accents(ui: &mut Ui, chosen: &mut Accent) {
+    let own = ui.selectable_label(*chosen == Accent::OfTheme, "From theme");
+    if pressed(ui, &own) {
+        *chosen = Accent::OfTheme;
+    }
+    for accent in Accent::ALL {
+        let Some(color) = accent.color(ui.visuals().dark_mode) else {
+            continue;
+        };
+        if swatch(ui, accent.name(), color, *chosen == accent) {
+            *chosen = accent;
+        }
+    }
+}
+
+/// Whether it was chosen just now.
+fn swatch(ui: &mut Ui, name: &str, color: Color32, is_chosen: bool) -> bool {
+    let (area, response) = ui.allocate_exact_size(Vec2::splat(SWATCH_SIZE), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, name));
+    let painter = ui.painter();
+    // Some are close to the color behind them.
+    let outline = ui.visuals().widgets.noninteractive.bg_stroke;
+    painter.circle(area.center(), SWATCH_RADIUS, color, outline);
+    paint_focus(ui, &response);
+    if is_chosen || response.hovered() {
+        let ring = if is_chosen {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let stroke = Stroke::new(1.5, ring);
+        painter.circle_stroke(area.center(), SWATCH_RADIUS + 3.0, stroke);
+    }
+    let is_pressed = pressed(ui, &response);
+    response.on_hover_text(name);
+    is_pressed
+}
+
+fn fact(ui: &mut Ui, name: &str, value: &str) {
+    row(ui, FACT_HEIGHT, name, |ui| {
+        // In line with the names of the choices above.
+        ui.add_space(ui.spacing().button_padding.x);
+        ui.add(Label::new(RichText::new(value).strong()).truncate());
+    });
+}
+
+fn row<Answer>(
+    ui: &mut Ui,
+    height: f32,
+    name: &str,
+    content: impl FnOnce(&mut Ui) -> Answer,
+) -> Answer {
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        let name_size = vec2(NAME_WIDTH, height);
+        ui.allocate_ui_with_layout(name_size, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(NAME_WIDTH);
+            ui.label(name);
+        });
+        content(ui)
+    })
+    .inner
+}
