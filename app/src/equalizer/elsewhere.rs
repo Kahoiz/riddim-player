@@ -1,10 +1,14 @@
-//! Only Windows has an equalizer so far.
+//! There is none on Linux.
 
 use std::sync::Arc;
 
 use anyhow::Result;
 
 use crate::{process_group::ProcessGroup, sound::Sound, tone::Tone};
+
+pub fn is_offered() -> bool {
+    false
+}
 
 pub struct Equalizer;
 
@@ -14,4 +18,8 @@ impl Equalizer {
     }
 
     pub fn set(&self, _: Tone) {}
+
+    pub fn hears_nothing(&self) -> bool {
+        false
+    }
 }

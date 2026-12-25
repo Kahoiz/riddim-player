@@ -28,7 +28,7 @@ Ratings and folders stay on your computer.
 ### Playback
 
 - **Sound**: up to lossless, volume levelling, exclusive mode
-- **Equalizer**: ten bands, eight presets (Windows 11 only)
+- **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
 - **Queue**
 - **Shuffle**: truly random
 - **Lyrics**
@@ -133,7 +133,8 @@ without a window. Riddim runs it hidden to make the sound.
   and albums they are from, and your own playlists.
 - [Soloist](#soloist) makes the sound. Riddim talks to it over a local socket.
   It has no equalizer, so while that is not flat, Riddim turns Soloist down,
-  listens to it through Windows, and plays the changed sound itself. Nothing is saved.
+  listens to it through Windows or macOS, and plays the changed sound itself. Nothing
+  is saved. macOS asks whether Riddim may record system audio for that.
 - [egui](https://github.com/emilk/egui) draws the window.
 
 Settings, folders, ratings and saved lists live in `%LOCALAPPDATA%\riddim` on

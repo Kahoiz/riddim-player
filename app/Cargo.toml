@@ -45,6 +45,13 @@ cpal = "0.18"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 
+# For the equalizer.
+libc = "0.2"
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSValue"] }
+
 # Only for the smoothness test.
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }

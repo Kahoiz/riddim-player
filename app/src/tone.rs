@@ -52,7 +52,6 @@ impl Tone {
         Self { bands }
     }
 
-    #[cfg(any(windows, test))]
     pub fn is_flat(self) -> bool {
         self == Self::default()
     }
@@ -91,7 +90,7 @@ pub struct Curve {
 }
 
 impl Curve {
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn new(tone: Tone, rate: f64) -> Self {
         Self::through(tone.bands.map(f64::from), rate)
     }
@@ -179,10 +178,10 @@ fn power([first, second, third]: [f64; 3], frequency: f64) -> f64 {
     real * real + imaginary * imaginary
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub use shaping::Shaper;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod shaping {
     use super::{BANDS, Curve, Peak, Tone};
 

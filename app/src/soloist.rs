@@ -161,6 +161,13 @@ impl Soloist {
         }
     }
 
+    /// Though the equalizer listens. That is normal while nothing plays.
+    pub fn is_unheard(&self) -> bool {
+        self.equalizer
+            .as_ref()
+            .is_some_and(Equalizer::hears_nothing)
+    }
+
     /// Waits until it is gone: another one cannot use its files before that.
     pub async fn stop(mut self) -> Result<()> {
         self.equalizer = None;

@@ -3,7 +3,10 @@
 mod banner;
 mod collection;
 mod covers;
-#[cfg_attr(not(windows), path = "equalizer_elsewhere.rs")]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    path = "equalizer/elsewhere.rs"
+)]
 mod equalizer;
 mod folder_page;
 mod folders;

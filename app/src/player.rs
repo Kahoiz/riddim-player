@@ -376,6 +376,8 @@ struct Player<'a> {
     up_next_told: Option<UpNext>,
     /// The song that played when the queue was last saved.
     saved_at: Option<String>,
+    /// Whether the window was last told that the equalizer hears nothing.
+    deafness_told: Option<bool>,
 }
 
 impl<'a> Player<'a> {
@@ -402,6 +404,7 @@ impl<'a> Player<'a> {
             repeat_told_for: None,
             up_next_told: None,
             saved_at: None,
+            deafness_told: None,
         }
     }
 
@@ -432,6 +435,7 @@ impl<'a> Player<'a> {
                 event = self.soloist.next_event() => self.hear(&event?).await?,
                 _ = check.tick() => {
                     self.start_clock_over();
+                    self.tell_deafness();
                     if self.is_near_end() {
                         let action = self.queue.hand_over();
                         self.act(action).await?;
@@ -831,6 +835,15 @@ impl<'a> Player<'a> {
     fn show(&mut self, playback: Playback) {
         tell(&playback, self.events, self.media_keys);
         self.shown = Some(playback);
+    }
+
+    fn tell_deafness(&mut self) {
+        let is_playing = self.shown.as_ref().is_some_and(|it| it.clock.playing);
+        let is_deaf = self.soloist.is_unheard();
+        if is_playing && self.deafness_told != Some(is_deaf) {
+            self.events.send(Event::EqualizerIsDeaf(is_deaf));
+            self.deafness_told = Some(is_deaf);
+        }
     }
 
     fn is_near_end(&self) -> bool {
