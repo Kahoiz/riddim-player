@@ -16,32 +16,28 @@ Rust.
 
 ### Library
 
-- **Star ratings**: rate songs in half stars, and sort playlists by rating.
-- **Playlists**: create and delete them, and drag songs in. Every change shows in
-  Spotify's own apps too.
-- **Folders**: group playlists by dragging.
-- **Favourites**: the heart saves songs, albums and podcasts.
-- **Podcasts**: every episode of the shows you follow.
-- **Search**: songs, artists, albums, playlists and podcasts at once.
+- **Star ratings**: half stars, sortable
+- **Playlists**: create, delete, drag songs in
+- **Folders** for playlists
+- **Favourites**: songs, albums and podcasts
+- **Podcasts**
+- **Search**: songs, artists, albums, playlists and podcasts
 
-Ratings and folders stay on your computer. Spotify does not see them.
+Ratings and folders stay on your computer.
 
 ### Playback
 
-- **Sound**: up to lossless, with volume levelling, a choice of device and exclusive
-  mode.
-- **Equalizer**: ten bands and eight presets (Windows 11 only).
-- **Queue**: add, reorder and remove songs. Shuffle does not touch it.
-- **Shuffle**: truly random. Every order is equally likely, and each song plays once.
-- **Lyrics**: they follow the song. Click a line to jump to it.
-- **Resume**: Riddim opens with the last song, and with those before and after it.
-- **Media keys**: these and the media controls of the system work as usual.
+- **Sound**: up to lossless, volume levelling, exclusive mode
+- **Equalizer**: ten bands, eight presets (Windows 11 only)
+- **Queue**
+- **Shuffle**: truly random
+- **Lyrics**
 
 ### Look
 
-- **Themes**: dark, light, Catppuccin or that of the system, with five accent colours.
-- **Layout**: a compact song list, a side panel that folds, and six sizes.
-- **Vinyl**: a record spins while the song plays, in eight colours and four finishes.
+- **Themes**: dark, light, Catppuccin, five accent colours
+- **Layout**: compact list, folding side panel
+- **Vinyl**: spins with the song, eight colours, four finishes
 
 ## Numbers
 
