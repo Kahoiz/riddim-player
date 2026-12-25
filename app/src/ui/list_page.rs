@@ -1,4 +1,4 @@
-//! The top of the page of a playlist or an album: its picture, and next to it
+//! The top of the page of a playlist, an album or a podcast: its picture, and next to it
 //! what there is to know about it.
 
 use eframe::egui::{
@@ -11,9 +11,9 @@ use crate::{
     covers::large_version,
     icons::{self, Icon},
     links::{self, Pointed},
-    model::{Album, LIKED_SONGS, List, Playlist, Track},
+    model::{Album, LIKED_SONGS, List, Playlist, Show, Track},
     play_button,
-    spotify::is_album,
+    spotify::{is_album, is_show},
     widgets::{accent, is_fully_shown, one_line, paint_cover, quarters},
 };
 
@@ -54,7 +54,10 @@ impl App {
         }
         let owner = self.known_playlist(&list.uri);
         let owner = owner.and_then(|playlist| playlist.owner.clone());
-        facts.extend(owner.filter(|owner| !owner.is_empty()));
+        let publisher = self.known_show(&list.uri);
+        let publisher = publisher.map(|show| show.publisher.clone());
+        let maker = owner.or(publisher);
+        facts.extend(maker.filter(|maker| !maker.is_empty()));
         if !matches!(self.arrival, Arrival::Awaited) {
             facts.push(self.summary());
         }
@@ -66,6 +69,11 @@ impl App {
     fn known_album(&self, uri: &str) -> Option<&Album> {
         let saved = self.collection.album(uri);
         saved.or_else(|| self.opened_albums.get(uri))
+    }
+
+    fn known_show(&self, uri: &str) -> Option<&Show> {
+        let followed = self.collection.show(uri);
+        followed.or_else(|| self.opened_shows.get(uri))
     }
 
     pub(super) fn known_playlist(&self, uri: &str) -> Option<&Playlist> {
@@ -85,9 +93,10 @@ impl App {
                 HEART_SIZE,
                 accent(ui),
             );
-        } else if is_album(&list.uri) {
-            let large = self.known_album(&list.uri);
-            let large = large.and_then(|album| album.large_cover.clone());
+        } else if is_album(&list.uri) || is_show(&list.uri) {
+            let album = self.known_album(&list.uri).map(|album| &album.large_cover);
+            let show = self.known_show(&list.uri).map(|show| &show.large_cover);
+            let large = album.or(show).cloned().flatten();
             let small = self.tracks.first().and_then(|track| track.cover.clone());
             self.large_cover(ui, small.as_deref(), large.as_deref(), area);
         } else {

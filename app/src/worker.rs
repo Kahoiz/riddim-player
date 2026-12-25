@@ -31,18 +31,19 @@ use crate::{
     installation::Installation,
     lyrics::Lyrics,
     media_keys::MediaKeys,
-    model::{Account, Album, Found, LIKED_SONGS, Playlist, Track},
+    model::{Account, Album, Found, LIKED_SONGS, Playlist, Show, Track},
     player::{self, LastTime, Playback, UpNext},
     queue::Options,
     soloist::{self, Wanted},
     sound::{self, Device},
-    spotify::{Place, Spotify, is_album, is_artist},
+    spotify::{Place, Spotify, is_album, is_artist, is_show},
     store::{Store, write_whole},
     tone::Tone,
 };
 
 pub const PLAYLISTS: &str = "playlists";
 pub const ALBUMS: &str = "albums";
+pub const SHOWS: &str = "shows";
 /// The folder Soloist is in.
 const SOLOIST: &str = "soloist";
 const COVER_DOWNLOADS: usize = 8;
@@ -58,6 +59,8 @@ const LONGEST_CHANGE: Duration = Duration::from_secs(20);
 pub enum Request {
     Playlists,
     Albums,
+    /// The podcasts the user follows.
+    Shows,
     List(String),
     Search {
         list: String,
@@ -100,6 +103,9 @@ pub enum Event {
     Albums(Vec<Album>),
     /// One that was opened without being saved.
     Album(Album),
+    Shows(Vec<Show>),
+    /// One that was opened without being followed.
+    Show(Show),
     Tracks {
         list: String,
         tracks: Vec<Track>,
@@ -331,8 +337,10 @@ impl Library {
             Request::Playlists => self.playlists().await,
             Request::About => self.about().await,
             Request::Albums => self.albums().await,
+            Request::Shows => self.shows().await,
             Request::List(uri) if is_artist(uri) => self.artist(uri).await,
             Request::List(uri) if is_album(uri) => self.album(uri).await,
+            Request::List(uri) if is_show(uri) => self.podcast(uri).await,
             Request::List(uri) if uri == LIKED_SONGS => {
                 let _turn = self.liked_songs.lock().await;
                 self.list(uri).await
@@ -384,6 +392,29 @@ impl Library {
         let albums: Vec<Album> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
         self.store.write(ALBUMS, &albums)?;
         self.events.send(Event::Albums(albums));
+        Ok(())
+    }
+
+    async fn shows(&self) -> Result<()> {
+        let uris = self.spotify.followed_shows().await?;
+        let mut details = self.spotify.shows(&uris).await?;
+        let shows: Vec<Show> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
+        self.store.write(SHOWS, &shows)?;
+        self.events.send(Event::Shows(shows));
+        Ok(())
+    }
+
+    /// The window knows those the user follows already.
+    async fn podcast(&self, uri: &str) -> Result<()> {
+        self.list(uri).await?;
+        let followed: Vec<Show> = self.store.read(SHOWS).unwrap_or_default();
+        if followed.iter().any(|show| show.uri == uri) {
+            return Ok(());
+        }
+        let mut details = self.spotify.shows(&[uri.to_owned()]).await?;
+        if let Some(show) = details.remove(uri) {
+            self.events.send(Event::Show(show));
+        }
         Ok(())
     }
 

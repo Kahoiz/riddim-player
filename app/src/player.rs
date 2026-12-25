@@ -20,6 +20,7 @@ use crate::{
     model::{Links, List, Track},
     queue::{Action, Options, Queue, Queued, Repeat, SavedQueue},
     soloist::{self, DEVICE_NAME, Expired, KeyMissing, Soloist, Wanted},
+    spotify::is_episode,
     store::Store,
     tone::Tone,
     worker::{Event, Events},
@@ -727,7 +728,7 @@ impl<'a> Player<'a> {
             self.left = None;
         }
         let Some(mut track) = track(&state["item"]) else {
-            return Ok(());
+            return self.go_on_after_end().await;
         };
         let action = self.queue.reported(&track.uri);
         self.act(action).await?;
@@ -741,7 +742,7 @@ impl<'a> Player<'a> {
             uri.clone_into(&mut track.uri);
         }
         if let Some(known) = song(&self.queue, &self.songs, &track.uri) {
-            track = known.or_links_of(track);
+            track = known.as_played(track);
         }
         let repeats = state["options"]["repeat"] == "track";
         let is_told = self.repeat_told_for.as_ref() == Some(&track.uri);
@@ -768,6 +769,19 @@ impl<'a> Player<'a> {
             quality: quality(&state["audio_quality"]),
         });
         Ok(())
+    }
+
+    /// Soloist plays nothing. It says so when a song has ended with none to follow.
+    async fn go_on_after_end(&mut self) -> Result<()> {
+        let is_at_end = self.shown.as_ref().is_some_and(|shown| {
+            !self.queue.is_awaiting() && is_near_end(&shown.clock, shown.duration())
+        });
+        if !self.active || !is_at_end {
+            return Ok(());
+        }
+        let action = self.queue.ended();
+        self.show_chosen(&action);
+        self.act(action).await
     }
 
     fn hear_position(&mut self, position: &Value) -> Result<()> {
@@ -894,18 +908,20 @@ fn volume(state: &Value) -> u8 {
     state["volume"].as_u64().unwrap_or(100).min(100) as u8
 }
 
+/// `None` when nothing plays.
 fn track(item: &Value) -> Option<Track> {
+    let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
     let details = &item["decorations"];
-    let artists: Vec<List> = details["creators"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(list)
-        .collect();
+    let parent = list(&details["parent"]);
+    let (artists, album) = if is_episode(uri) {
+        (vec![parent], List::default())
+    } else {
+        let creators = details["creators"].as_array();
+        (creators.into_iter().flatten().map(list).collect(), parent)
+    };
     let names: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
-    let album = list(&details["parent"]);
     Some(Track {
-        uri: item["uri"].as_str()?.to_owned(),
+        uri: uri.to_owned(),
         title: name(item).unwrap_or_default().to_owned(),
         artists: names.join(", "),
         album: album.name.clone(),
@@ -951,6 +967,7 @@ mod tests {
     #[test]
     fn a_song_needs_only_its_uri() {
         assert!(track(&Value::Null).is_none());
+        assert!(track(&json!({"uri": "", "decorations": {}})).is_none());
         assert_eq!(track(&json!({"uri": "x"})).unwrap().title, "");
     }
 
@@ -979,6 +996,19 @@ mod tests {
             assert_eq!(links.artists[1].uri, "b");
             assert_eq!(links.album.uri, "c");
         }
+    }
+
+    #[test]
+    fn an_episode_from_soloist_names_its_show() {
+        let show = json!({"uri": "s", "decorations": {"identity": {"name": "The Show"}}});
+        let decorations = json!({"parent": {"entity": show}, "playback": {"duration_ms": 9}});
+        let episode = json!({"uri": "spotify:episode:e", "decorations": decorations});
+        let episode = track(&episode).unwrap();
+        assert_eq!(
+            (episode.artists.as_str(), episode.duration_ms),
+            ("The Show", 9)
+        );
+        assert_eq!(episode.links.unwrap().artists[0].uri, "s");
     }
 
     #[test]
@@ -1209,6 +1239,63 @@ mod restart_tests {
             sound,
             ..Wanted::default()
         }
+    }
+
+    #[tokio::test]
+    async fn the_next_episode_starts_when_one_has_ended() {
+        let stand_in = StandIn::new("episodes").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        let episodes = ["spotify:episode:1", "spotify:episode:2"];
+        let play = Command::Play {
+            list: "spotify:show:s".into(),
+            songs: episodes
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    duration_ms: 100_000,
+                    ..Track::default()
+                })
+                .to_vec(),
+            index: 0,
+        };
+        assert!(commands.send(play).is_ok());
+        soloist.expect_play(episodes[0]).await;
+        let idle = json!({
+            "type": "playback_state",
+            "status": "idle",
+            "is_active": true,
+            "volume": 65,
+            "item": {"uri": "", "decorations": {}},
+        });
+        // It is longer than the library says, so this is not its end yet.
+        let state = |position: u64| {
+            json!({
+                "type": "playback_state",
+                "status": "playing",
+                "is_active": true,
+                "volume": 65,
+                "item": {
+                    "uri": episodes[0],
+                    "decorations": {"playback": {"duration_ms": 200_000}},
+                },
+                "position": {"position_ms": position},
+            })
+        };
+        soloist.say(state(99_000)).await;
+        soloist.say(idle.clone()).await;
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+
+        soloist.say(state(199_000)).await;
+        soloist.say(idle).await;
+        assert_eq!(soloist.command().await["uri"], episodes[1]);
+        let chosen = events.try_iter().find_map(|event| match event {
+            Event::Chosen { track, .. } => Some(track.uri),
+            _ => None,
+        });
+        assert_eq!(chosen.as_deref(), Some(episodes[1]));
+        fs::remove_dir_all(&stand_in.directory).unwrap();
     }
 
     #[tokio::test]

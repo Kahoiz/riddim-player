@@ -51,7 +51,7 @@ use crate::{
     icons::{self, Icon},
     liking,
     links::{self, Pointed},
-    model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Track},
+    model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Show, Track},
     motion::{Entrance, Way},
     play_button,
     player::{Clock, Command, Playback, UpNext},
@@ -61,7 +61,7 @@ use crate::{
     sidebar, slider,
     soloist::Wanted,
     sound::{Device, Sound},
-    spotify::is_artist,
+    spotify::{is_artist, is_episode, is_show},
     stars,
     store::Store,
     vinyl::{Label, LabelPicture, Place, Vinyl},
@@ -120,6 +120,8 @@ pub struct App {
     artist_pages: ArtistPages,
     /// By album, for those opened without being saved.
     opened_albums: HashMap<String, Album>,
+    /// By podcast, for those opened without being followed.
+    opened_shows: HashMap<String, Show>,
     /// Playlists of others that a search has led to.
     found_playlists: HashMap<String, Playlist>,
     search: Search,
@@ -227,6 +229,7 @@ impl App {
             found_entrance: None,
             artist_pages: ArtistPages::default(),
             opened_albums: HashMap::new(),
+            opened_shows: HashMap::new(),
             found_playlists: HashMap::new(),
             search: Search::default(),
             name_ends_at: 0.0,
@@ -263,6 +266,7 @@ impl App {
         };
         app.request(Request::Playlists);
         app.request(Request::Albums);
+        app.request(Request::Shows);
         app.open(Page::Songs(List::liked_songs()));
         Ok(app)
     }
@@ -298,6 +302,7 @@ impl App {
             found_entrance: None,
             artist_pages: ArtistPages::default(),
             opened_albums: HashMap::new(),
+            opened_shows: HashMap::new(),
             found_playlists: HashMap::new(),
             search: Search::default(),
             name_ends_at: 0.0,
@@ -499,6 +504,10 @@ impl App {
             match event {
                 Event::Playlists(playlists) => self.collection.set_playlists(playlists),
                 Event::Albums(albums) => self.collection.set_albums(albums),
+                Event::Shows(shows) => self.collection.set_shows(shows),
+                Event::Show(show) => {
+                    self.opened_shows.insert(show.uri.clone(), show);
+                }
                 Event::Account(account) => self.account = Some(account),
                 Event::SoloistVersion(version) => self.soloist_version = Some(version),
                 Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
@@ -590,7 +599,7 @@ impl App {
                 .map(|shown| &shown.track)
                 .filter(|track| track.uri == playback.track.uri))
         {
-            playback.track = known.or_links_of(playback.track);
+            playback.track = known.as_played(playback.track);
         }
         self.playback = Some(playback);
     }
@@ -830,8 +839,10 @@ impl App {
             "Searching…".into()
         } else if self.search.before.is_some() && self.tracks.is_empty() {
             "No songs found".into()
+        } else if matches!(&self.page, Page::Songs(list) if is_show(&list.uri)) {
+            count(self.tracks.len(), "episode")
         } else {
-            count(self.tracks.len())
+            count(self.tracks.len(), "song")
         }
     }
 
@@ -979,7 +990,7 @@ impl App {
             }
             response.context_menu(|ui| {
                 let playlists = self.collection.editable_playlists();
-                click = song_menu(ui, &playlists, &list.uri, look.is_liked).or(click.take());
+                click = song_menu(ui, track, &playlists, &list.uri, look.is_liked).or(click.take());
             });
             clicked = click.map(|click| (index, click)).or(clicked);
         }
@@ -1331,6 +1342,7 @@ enum SongClick {
 /// `playlists` are those the user may change, `shown` the list the song is in.
 fn song_menu(
     ui: &mut Ui,
+    song: &Track,
     playlists: &[&Playlist],
     shown: &str,
     is_liked: bool,
@@ -1341,6 +1353,9 @@ fn song_menu(
     }
     if ui.button("Add to queue").clicked() {
         click = Some(SongClick::AddToQueue);
+    }
+    if is_episode(&song.uri) {
+        return click;
     }
     ui.menu_button("Add to playlist", |ui| {
         if ui.button("New playlist").clicked() {
@@ -1459,8 +1474,6 @@ fn song_row(
     };
     let artist = links::title_and_artists(ui, response.id, names, size, track, shown, look.playing);
     let album = links::album(ui, response.id, columns.album, track, shown);
-    let stars_id = response.id.with("stars");
-    let stars = stars::show(ui, stars_id, columns.stars, look.rating, is_pointed_at);
     ui.painter().text(
         columns.duration.right_center(),
         Align2::RIGHT_CENTER,
@@ -1468,14 +1481,11 @@ fn song_row(
         FontId::proportional(13.0),
         ui.visuals().weak_text_color(),
     );
-    let mut click = stars.map(|click| match click {
-        stars::Click::Rate(rating) => SongClick::Rate(Some(rating)),
-        stars::Click::Remove => SongClick::Rate(None),
-    });
-    let heart_id = response.id.with("heart");
-    if heart::show(ui, heart_id, columns.heart, look.is_liked, is_pointed_at) {
-        click = Some(SongClick::Like(!look.is_liked));
-    }
+    let mut click = if is_episode(&track.uri) {
+        None
+    } else {
+        stars_and_heart(ui, response.id, &columns, look, is_pointed_at)
+    };
     let link = artist.or(album);
     let is_on_link = link.is_some();
     if let Some(link) = link {
@@ -1500,6 +1510,26 @@ fn song_row(
     }
 }
 
+/// Only for songs.
+fn stars_and_heart(
+    ui: &mut Ui,
+    song: Id,
+    columns: &Columns,
+    look: RowLook,
+    is_pointed_at: bool,
+) -> Option<SongClick> {
+    let stars_id = song.with("stars");
+    let stars = stars::show(ui, stars_id, columns.stars, look.rating, is_pointed_at);
+    let heart_id = song.with("heart");
+    if heart::show(ui, heart_id, columns.heart, look.is_liked, is_pointed_at) {
+        return Some(SongClick::Like(!look.is_liked));
+    }
+    stars.map(|click| match click {
+        stars::Click::Rate(rating) => SongClick::Rate(Some(rating)),
+        stars::Click::Remove => SongClick::Rate(None),
+    })
+}
+
 fn saved_volume(store: &Store) -> Option<u8> {
     store.read(VOLUME).filter(|volume| *volume <= 100)
 }
@@ -1512,16 +1542,20 @@ fn uris_of(songs: &[Track]) -> HashSet<String> {
     songs.iter().map(|song| song.uri.clone()).collect()
 }
 
-fn count(songs: usize) -> String {
-    match songs {
-        1 => "1 song".to_owned(),
-        _ => format!("{songs} songs"),
+fn count(number: usize, what: &str) -> String {
+    match number {
+        1 => format!("1 {what}"),
+        _ => format!("{number} {what}s"),
     }
 }
 
 fn time(duration: Duration) -> String {
     let seconds = duration.as_secs();
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    let (minutes, seconds) = (seconds / 60, seconds % 60);
+    if minutes < 60 {
+        return format!("{minutes}:{seconds:02}");
+    }
+    format!("{}:{:02}:{seconds:02}", minutes / 60, minutes % 60)
 }
 
 /// Sets buttons that belong together apart from others.
@@ -2101,6 +2135,53 @@ mod tests {
         window.settle();
         assert!(window.find("Blue").is_some());
         assert_eq!(window.find("Hit"), Some(place), "it stays where it was");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_podcast_has_a_page_of_episodes_without_what_is_for_songs() {
+        let root = std::env::temp_dir().join(format!("riddim-podcast-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let show = Show {
+            uri: "spotify:show:s".into(),
+            name: "The Show".into(),
+            publisher: "Ella".into(),
+            ..Show::default()
+        };
+        let episode = Track {
+            uri: "spotify:episode:e".into(),
+            title: "Pilot".into(),
+            artists: show.name.clone(),
+            album: "3 May 2024".into(),
+            ..Track::default()
+        };
+        store.write(&show.uri, &[episode]).unwrap();
+        let mut window = Window::open(&store);
+        window.app.collection.set_shows(vec![show]);
+        window.settle();
+        let tab = window.find("Podcasts").unwrap();
+        window.click(tab);
+        window.settle();
+        let row = window.find("The Show").unwrap();
+        window.click(row);
+        window.settle();
+
+        for text in [
+            "Pilot",
+            "3 May 2024",
+            "Ella · 1 episode",
+            "Episodes",
+            "Released",
+        ] {
+            assert!(window.find(text).is_some(), "{text}: {:?}", window.texts);
+        }
+        assert_eq!(window.find("Rating"), None);
+        let pilot = window.find("Pilot").unwrap();
+        window.click_with(PointerButton::Secondary, pilot);
+        window.settle();
+        assert!(window.find("Add to queue").is_some());
+        assert_eq!(window.find("Add to playlist"), None);
+        assert_eq!(window.find(heart::name(false)), None);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2833,7 +2914,7 @@ mod tests {
         assert_eq!(time_left(seconds(200), seconds(55)), "-2:25");
         assert_eq!(time_left(seconds(200), seconds(200)), "-0:00");
         assert_eq!(time_left(seconds(200), seconds(201)), "-0:00");
-        assert_eq!(time_left(seconds(6000), seconds(0)), "-100:00");
+        assert_eq!(time_left(seconds(6000), seconds(0)), "-1:40:00");
     }
 
     #[test]
@@ -4065,9 +4146,10 @@ mod tests {
     }
 
     #[test]
-    fn times_read_as_minutes_and_seconds() {
+    fn times_read_as_hours_minutes_and_seconds() {
         assert_eq!(time(Duration::ZERO), "0:00");
         assert_eq!(time(Duration::from_millis(65_999)), "1:05");
-        assert_eq!(time(Duration::from_secs(3_600)), "60:00");
+        assert_eq!(time(Duration::from_secs(3_599)), "59:59");
+        assert_eq!(time(Duration::from_secs(3_665)), "1:01:05");
     }
 }

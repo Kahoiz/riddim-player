@@ -1,5 +1,5 @@
 //! The left side of the window: a tab for playlists, with the liked songs and
-//! the folders, and one for albums.
+//! the folders, one for albums and one for podcasts.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use crate::{
     folders::Folder,
     icons::{self, Icon},
     liking::{self, Joy},
-    model::{Album, LIKED_SONGS, List, Playlist},
+    model::{LIKED_SONGS, List, Playlist},
     motion, play_button,
     widgets::{
         self, accent, one_line, paint_cover, paint_covers, paint_focus, paint_picked, paint_row,
@@ -30,8 +30,11 @@ const ROW_HEIGHT: f32 = 38.0;
 const COVER_SIZE: f32 = 30.0;
 const COUNT_SIZE: f32 = 12.0;
 const HEART_SIZE: f32 = 14.0;
-/// From the left side of a tab.
-const TAB_HEART: f32 = 10.0;
+/// From the top of a tab.
+const TAB_HEART: f32 = 3.0;
+/// The tabs are about as wide as their names: of all, and of the rest.
+const PLAYLISTS_TAB: f32 = 0.38;
+const ALBUMS_TAB: f32 = 0.45;
 const ARROW_WIDTH: f32 = 22.0;
 /// Puts what is in a folder under the folder's icon.
 const FOLDER_INDENT: f32 = 22.0;
@@ -77,7 +80,22 @@ pub fn show(
             }
             new_playlist_or_folder(ui, collection, &mut around);
         }
-        Tab::Albums => albums(ui, collection, &mut around),
+        Tab::Albums => rows(ui, "albums", collection.albums(), &mut around, |album| {
+            Row {
+                uri: &album.uri,
+                name: &album.name,
+                below: &album.artists,
+                cover: album.cover.as_deref(),
+            }
+        }),
+        Tab::Podcasts => rows(ui, "podcasts", collection.shows(), &mut around, |show| {
+            Row {
+                uri: &show.uri,
+                name: &show.name,
+                below: &show.publisher,
+                cover: show.cover.as_deref(),
+            }
+        }),
     }
     match around.click {
         Some(click) => collection.obey(click),
@@ -473,29 +491,36 @@ pub fn select_all(ui: &Ui, field: &Response, text: &str) {
 fn tabs(ui: &mut Ui, collection: &Collection, click: &mut Option<Click>) {
     let size = vec2(ui.available_width(), 32.0);
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
-    let (left, right) = area.split_left_right_at_fraction(0.5);
-    let is_right = collection.tab() == Tab::Albums;
+    let (playlists, others) = area.split_left_right_at_fraction(PLAYLISTS_TAB);
+    let (albums, podcasts) = others.split_left_right_at_fraction(ALBUMS_TAB);
+    let shown = collection.tab();
     // The liked songs are out of sight, so this stands in for them.
-    let beside_name = left.left_center() + vec2(TAB_HEART, 0.0);
-    let joy = if is_right {
-        liking::show(ui, left, beside_name)
-    } else {
+    let above_name = playlists.center_top() + vec2(0.0, TAB_HEART);
+    let joy = if shown == Tab::Playlists {
         Joy::default()
+    } else {
+        liking::show(ui, playlists, above_name)
     };
-    joy.paint_heart(ui, beside_name);
-    let along = ui
-        .ctx()
-        .animate_bool_responsive(Id::unique("tab line"), is_right);
-    let line = left.translate(vec2(along * left.width(), 0.0));
-    let line = line.with_min_y(line.bottom() - 2.0);
+    joy.paint_heart(ui, above_name);
+    let place = match shown {
+        Tab::Playlists => playlists,
+        Tab::Albums => albums,
+        Tab::Podcasts => podcasts,
+    };
+    let edge = |side: &str, x: f32| x + motion::glide(ui.ctx(), Id::unique(("tab line", side)), x);
+    let line = Rect::from_x_y_ranges(
+        edge("left", place.left())..=edge("right", place.right()),
+        place.bottom() - 2.0..=place.bottom(),
+    );
     ui.painter().rect_filled(line, 1, accent(ui));
     for (tab, name, place) in [
-        (Tab::Playlists, "Playlists", left.translate(joy.offset)),
-        (Tab::Albums, "Albums", right),
+        (Tab::Playlists, "Playlists", playlists.translate(joy.offset)),
+        (Tab::Albums, "Albums", albums),
+        (Tab::Podcasts, "Podcasts", podcasts),
     ] {
-        let is_shown = collection.tab() == tab;
+        let is_shown = shown == tab;
         let response = widgets::tab(ui, Id::unique(("tab", name)), place, name, is_shown);
-        // Neither can be dropped on an album.
+        // Neither can be dropped on an album or a podcast.
         let is_drop_coming = response.dnd_hover_payload::<DraggedSong>().is_some()
             || response.dnd_hover_payload::<Dragged>().is_some();
         let is_wanted = tab == Tab::Playlists && !is_shown && is_drop_coming;
@@ -505,31 +530,44 @@ fn tabs(ui: &mut Ui, collection: &Collection, click: &mut Option<Click>) {
     }
 }
 
-fn albums(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
-    let shown = collection.albums();
+/// An album or a podcast.
+struct Row<'a> {
+    uri: &'a str,
+    name: &'a str,
+    below: &'a str,
+    cover: Option<&'a str>,
+}
+
+fn rows<Item>(
+    ui: &mut Ui,
+    kind: &str,
+    shown: &[Item],
+    around: &mut Around<'_>,
+    row: impl Fn(&Item) -> Row<'_>,
+) {
     ScrollArea::vertical()
-        .id_salt("albums")
+        .id_salt(kind)
         .auto_shrink(false)
         .show_rows(ui, ROW_HEIGHT, shown.len(), |ui, rows| {
             for index in rows {
-                let album = &shown[index];
-                let offset = glide_to(ui, "albums", &album.uri, index);
-                album_row(ui, album, offset, around);
+                let row = row(&shown[index]);
+                let offset = glide_to(ui, kind, row.uri, index);
+                cover_row(ui, &row, offset, around);
             }
         });
 }
 
-fn album_row(ui: &mut Ui, album: &Album, offset: f32, around: &mut Around<'_>) {
-    let (area, response) = row(ui, &album.uri, around.current == album.uri, offset);
+fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>) {
+    let (area, response) = row(ui, shown.uri, around.current == shown.uri, offset);
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
-    let cover = album.cover.as_deref().and_then(&mut *around.cover);
+    let cover = shown.cover.and_then(&mut *around.cover);
     paint_cover(ui, cover, picture);
-    two_lines(ui, text, &album.name, &album.artists);
+    two_lines(ui, text, shown.name, shown.below);
     let plays = play_button::over_cover(ui, &response, picture);
     if response.clicked() {
         let list = List {
-            uri: album.uri.clone(),
-            name: album.name.clone(),
+            uri: shown.uri.to_owned(),
+            name: shown.name.to_owned(),
         };
         around.click = Some(Click::Open(Opened::by_click(&response, list, plays)));
     }

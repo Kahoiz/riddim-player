@@ -226,7 +226,7 @@ impl App {
         }
         response.context_menu(|ui| {
             let playlists = self.collection.editable_playlists();
-            click = song_menu(ui, &playlists, QUEUE, look.is_liked).or(click.take());
+            click = song_menu(ui, track, &playlists, QUEUE, look.is_liked).or(click.take());
         });
         if matches!(row, Row::Queued(_)) {
             let button = Rect::from_center_size(remove_area.center(), Vec2::splat(REMOVE_SIZE));

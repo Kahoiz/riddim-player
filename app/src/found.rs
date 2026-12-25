@@ -1,4 +1,4 @@
-//! Artists, albums and playlists next to the songs of a search.
+//! Artists, albums, playlists and podcasts next to the songs of a search.
 
 use eframe::egui::{Id, Rect, RichText, Sense, TextureId, Ui, Vec2, pos2, vec2};
 
@@ -15,6 +15,7 @@ const COVER_SIZE: f32 = 34.0;
 const PADDING: f32 = 6.0;
 /// For a kind that has the whole width to itself.
 const COLUMNS: usize = 3;
+const NARROWEST_COLUMN: f32 = 170.0;
 
 struct Entry<'a> {
     uri: &'a str,
@@ -23,13 +24,26 @@ struct Entry<'a> {
     cover: Option<&'a str>,
 }
 
-/// Several kinds stand side by side. Returns the one clicked.
+/// Several kinds stand side by side, as far as there is room. Returns the one
+/// clicked.
 pub fn show(
     ui: &mut Ui,
     found: &Found,
     cover: &mut dyn FnMut(&str) -> Option<TextureId>,
 ) -> Option<Opened> {
-    let groups = groups(found);
+    let fitting = (ui.available_width() / NARROWEST_COLUMN) as usize;
+    let mut clicked = None;
+    for groups in groups(found).chunks(fitting.max(1)) {
+        clicked = side_by_side(ui, groups, cover).or(clicked);
+    }
+    clicked
+}
+
+fn side_by_side(
+    ui: &mut Ui,
+    groups: &[(&str, Vec<Entry<'_>>)],
+    cover: &mut dyn FnMut(&str) -> Option<TextureId>,
+) -> Option<Opened> {
     let columns = if groups.len() == 1 {
         COLUMNS
     } else {
@@ -39,13 +53,13 @@ pub fn show(
     let width = (ui.available_width() - gaps) / columns.max(1) as f32;
 
     ui.horizontal(|ui| {
-        for (name, _) in &groups {
+        for (name, _) in groups {
             let (_, area) = ui.allocate_space(vec2(width, HEADING_HEIGHT));
             heading(ui, area, name);
         }
     });
     let mut clicked = None;
-    for row in rows(&groups) {
+    for row in rows(groups) {
         ui.horizontal(|ui| {
             for entry in row {
                 let (_, area) = ui.allocate_space(vec2(width, ROW_HEIGHT));
@@ -85,10 +99,17 @@ fn groups(found: &Found) -> Vec<(&'static str, Vec<Entry<'_>>)> {
         below: playlist.owner.as_deref().unwrap_or("Your playlist"),
         cover: playlist.covers.first().map(String::as_str),
     });
+    let shows = found.shows.iter().map(|show| Entry {
+        uri: &show.uri,
+        name: &show.name,
+        below: &show.publisher,
+        cover: show.cover.as_deref(),
+    });
     let mut groups = vec![
         ("Artists", artists.collect::<Vec<_>>()),
         ("Albums", albums.collect()),
         ("Playlists", playlists.collect()),
+        ("Podcasts", shows.collect()),
     ];
     groups.retain(|(_, entries)| !entries.is_empty());
     groups

@@ -40,6 +40,17 @@ pub struct Album {
     pub is_one_song: bool,
 }
 
+/// A podcast.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Show {
+    pub uri: String,
+    pub name: String,
+    pub publisher: String,
+    /// Spotify's ids of the 64-pixel and the 300-pixel cover.
+    pub cover: Option<String>,
+    pub large_cover: Option<String>,
+}
+
 /// As exact as Spotify knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ReleaseDate {
@@ -138,15 +149,20 @@ pub struct Found {
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
     pub playlists: Vec<Playlist>,
+    pub shows: Vec<Show>,
 }
 
 impl Found {
     pub fn is_empty(&self) -> bool {
-        self.artists.is_empty() && self.albums.is_empty() && self.playlists.is_empty()
+        self.artists.is_empty()
+            && self.albums.is_empty()
+            && self.playlists.is_empty()
+            && self.shows.is_empty()
     }
 }
 
-/// Songs that can be opened: a playlist, an album, or those of an artist.
+/// Songs that can be opened: a playlist, an album, those of an artist, or the
+/// episodes of a podcast.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct List {
     pub uri: String,
@@ -162,6 +178,8 @@ impl List {
     }
 }
 
+/// A song, or an episode of a podcast. That has its show for an artist, and the
+/// day it came out for an album.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub uri: String,
@@ -179,15 +197,23 @@ pub struct Track {
 impl Track {
     pub fn is_on_album_of(&self, other: &Self) -> bool {
         match (&self.links, &other.links) {
+            (Some(links), Some(others)) if links.album.uri.is_empty() => {
+                links.artists == others.artists
+            }
             (Some(links), Some(others)) => links.album.uri == others.album.uri,
             _ => self.album == other.album,
         }
     }
 
-    /// A copy, with the links of `other` when it has none itself.
-    pub fn or_links_of(&self, other: Self) -> Self {
+    /// A copy, with what only the player knows. The length of an episode depends
+    /// on the adverts in it.
+    pub fn as_played(&self, played: Self) -> Self {
         Self {
-            links: self.links.clone().or(other.links),
+            links: self.links.clone().or(played.links),
+            duration_ms: match played.duration_ms {
+                0 => self.duration_ms,
+                known => known,
+            },
             ..self.clone()
         }
     }

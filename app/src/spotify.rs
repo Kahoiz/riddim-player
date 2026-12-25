@@ -35,7 +35,7 @@ use crate::{
     lyrics::Lyrics,
     model::{
         Account, Album, Artist, Found, LIKED_SONGS, Links, List, Playlist, Release, ReleaseDate,
-        Track,
+        Show, Track,
     },
     search,
 };
@@ -52,6 +52,7 @@ const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const COLLECTION_CONTENT_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 /// Holds both the liked songs and the saved albums.
 const SAVED_SET: &str = "collection";
+const FOLLOWED_SHOWS_SET: &str = "show";
 const SAVED_PAGE_SIZE: i32 = 300;
 const LIST_PAGE_SIZE: usize = 500;
 /// Enough to find four albums among, unless one fills the start.
@@ -190,10 +191,13 @@ impl Spotify {
 
     pub async fn songs(&self, list: &str) -> Result<Vec<String>> {
         if list == LIKED_SONGS {
-            return self.saved(is_track).await;
+            return self.saved(SAVED_SET, is_track).await;
         }
         if is_artist(list) {
             return popular_songs(&self.artist(list).await?);
+        }
+        if is_show(list) {
+            return episodes_of(&self.show(list).await?);
         }
         if !is_album(list) {
             return self.playlist_songs(list).await;
@@ -227,7 +231,27 @@ impl Spotify {
     }
 
     pub async fn saved_albums(&self) -> Result<Vec<String>> {
-        self.saved(is_album).await
+        self.saved(SAVED_SET, is_album).await
+    }
+
+    pub async fn followed_shows(&self) -> Result<Vec<String>> {
+        self.saved(FOLLOWED_SHOWS_SET, is_show).await
+    }
+
+    async fn show(&self, uri: &str) -> Result<metadata::Show> {
+        let uris = [uri.to_owned()];
+        let mut details = self.details(&uris, ExtensionKind::SHOW_V4).await?;
+        details
+            .remove(uri)
+            .with_context(|| format!("Spotify has no details for {uri}"))
+    }
+
+    pub async fn shows(&self, uris: &[String]) -> Result<HashMap<String, Show>> {
+        let details = self.details(uris, ExtensionKind::SHOW_V4).await?;
+        Ok(details
+            .into_iter()
+            .map(|(uri, details)| (uri.clone(), show(uri, &details)))
+            .collect())
     }
 
     async fn artist(&self, uri: &str) -> Result<metadata::Artist> {
@@ -260,7 +284,7 @@ impl Spotify {
                 Found {
                     artists: self.artists_of(&songs).await?,
                     albums: albums_of(&songs)?,
-                    playlists: Vec::new(),
+                    ..Found::default()
                 }
             }
         };
@@ -348,14 +372,14 @@ impl Spotify {
     }
 
     /// Newest first.
-    async fn saved(&self, wanted: fn(&str) -> bool) -> Result<Vec<String>> {
+    async fn saved(&self, set: &str, wanted: fn(&str) -> bool) -> Result<Vec<String>> {
         let session = self.session().await?;
         let mut items = Vec::new();
         let mut pagination_token = String::new();
         loop {
             let request = PageRequest {
                 username: session.username(),
-                set: SAVED_SET.into(),
+                set: set.into(),
                 pagination_token,
                 limit: SAVED_PAGE_SIZE,
             };
@@ -535,12 +559,19 @@ impl Spotify {
         Ok(())
     }
 
+    /// Songs, or episodes.
     pub async fn tracks(&self, uris: &[String]) -> Result<HashMap<String, Track>> {
-        let details = self.details(uris, ExtensionKind::TRACK_V4).await?;
-        Ok(details
+        let (episodes, songs): (Vec<_>, Vec<_>) =
+            uris.iter().cloned().partition(|uri| is_episode(uri));
+        let songs = self.details(&songs, ExtensionKind::TRACK_V4).await?;
+        let episodes = self.details(&episodes, ExtensionKind::EPISODE_V4).await?;
+        let songs = songs
             .into_iter()
-            .map(|(uri, details)| (uri.clone(), track(uri, &details)))
-            .collect())
+            .map(|(uri, details)| (uri.clone(), track(uri, &details)));
+        let episodes = episodes
+            .into_iter()
+            .map(|(uri, details)| (uri.clone(), episode(uri, &details)));
+        Ok(songs.chain(episodes).collect())
     }
 
     pub async fn albums(&self, uris: &[String]) -> Result<HashMap<String, Album>> {
@@ -760,6 +791,51 @@ fn track(uri: String, details: &metadata::Track) -> Track {
     }
 }
 
+fn episode(uri: String, details: &metadata::Episode) -> Track {
+    let show = List {
+        uri: uri_of("show", details.show.gid()).unwrap_or_default(),
+        name: details.show.name().to_owned(),
+    };
+    let published = &details.publish_time;
+    let published = ReleaseDate::new(published.year(), published.month(), published.day());
+    let published = List {
+        // It leads nowhere.
+        uri: String::new(),
+        name: published.map_or_else(String::new, |date| date.to_string()),
+    };
+    Track {
+        uri,
+        title: details.name().to_owned(),
+        artists: show.name.clone(),
+        album: published.name.clone(),
+        duration_ms: details.duration().try_into().unwrap_or_default(),
+        cover: image(&details.cover_image.image, Size::SMALL),
+        links: Some(Links {
+            artists: vec![show],
+            album: published,
+        }),
+    }
+}
+
+fn show(uri: String, details: &metadata::Show) -> Show {
+    let images = &details.cover_image.image;
+    Show {
+        uri,
+        name: details.name().to_owned(),
+        publisher: details.publisher().to_owned(),
+        cover: image(images, Size::SMALL),
+        large_cover: image(images, Size::DEFAULT),
+    }
+}
+
+/// The newest first, as Spotify has them.
+fn episodes_of(show: &metadata::Show) -> Result<Vec<String>> {
+    let episodes = show.episode.iter();
+    episodes
+        .map(|episode| uri_of("episode", episode.gid()))
+        .collect()
+}
+
 fn links(song: &metadata::Track) -> Links {
     let list = |kind, id, name: &str| List {
         uri: uri_of(kind, id).unwrap_or_default(),
@@ -896,9 +972,16 @@ fn search_uri(query: &str) -> String {
     format!("spotify:search:{encoded}")
 }
 
-/// The cover in `size`, or in any other when there is none.
 fn cover(album: &metadata::Album, size: Size) -> Option<String> {
-    let images = album.cover_group.image.iter().chain(&album.cover);
+    image(album.cover_group.image.iter().chain(&album.cover), size)
+}
+
+/// The one in `size`, or in any other when there is none.
+fn image<'a, Images>(images: Images, size: Size) -> Option<String>
+where
+    Images: IntoIterator<Item = &'a metadata::Image, IntoIter: Clone>,
+{
+    let images = images.into_iter();
     let image = images
         .clone()
         .find(|image| image.size() == size)
@@ -913,12 +996,7 @@ fn large_portrait(artist: &metadata::Artist) -> Option<String> {
 }
 
 fn portrait(artist: &metadata::Artist) -> Option<String> {
-    let images = &artist.portrait_group.image;
-    let image = images
-        .iter()
-        .find(|image| image.size() == Size::SMALL)
-        .or_else(|| images.first())?;
-    Some(hex(image.file_id()))
+    image(&artist.portrait_group.image, Size::SMALL)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -943,6 +1021,14 @@ fn is_track(uri: &str) -> bool {
 
 pub fn is_album(uri: &str) -> bool {
     uri.starts_with("spotify:album:")
+}
+
+pub fn is_show(uri: &str) -> bool {
+    uri.starts_with("spotify:show:")
+}
+
+pub fn is_episode(uri: &str) -> bool {
+    uri.starts_with("spotify:episode:")
 }
 
 pub fn is_artist(uri: &str) -> bool {

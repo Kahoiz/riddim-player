@@ -1,4 +1,4 @@
-//! The user's albums, playlists and folders, and what can be done with them.
+//! The user's albums, podcasts, playlists and folders, and what can be done with them.
 //! The sidebar and the folder page show it and report clicks back.
 
 use std::{
@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     folders::{Folder, Folders},
     icons::{self, Icon},
-    model::{Album, List, Playlist, Track},
+    model::{Album, List, Playlist, Show, Track},
     selection::{Pick, Selection},
-    spotify::FOUND_OF_EACH,
+    spotify::{FOUND_OF_EACH, is_episode},
     store::Store,
     unfolding::Unfolding,
     widgets::{accent, pressed},
-    worker::{ALBUMS, PLAYLISTS},
+    worker::{ALBUMS, PLAYLISTS, SHOWS},
 };
 
 const FOLDERS: &str = "folders";
@@ -58,6 +58,7 @@ pub enum Tab {
     #[default]
     Playlists,
     Albums,
+    Podcasts,
 }
 
 pub enum Click {
@@ -132,6 +133,7 @@ pub struct Collection {
     store: Store,
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
+    shows: Vec<Show>,
     folders: Folders,
     selection: Selection,
     tab: Tab,
@@ -147,6 +149,7 @@ impl Collection {
         Ok(Self {
             playlists: store.read(PLAYLISTS).unwrap_or_default(),
             albums: store.read(ALBUMS).unwrap_or_default(),
+            shows: store.read(SHOWS).unwrap_or_default(),
             folders: store.read_own(FOLDERS)?.unwrap_or_default(),
             selection: Selection::default(),
             tab: store.read(TAB).unwrap_or_default(),
@@ -164,6 +167,10 @@ impl Collection {
 
     pub fn set_albums(&mut self, albums: Vec<Album>) {
         self.albums = albums;
+    }
+
+    pub fn set_shows(&mut self, shows: Vec<Show>) {
+        self.shows = shows;
     }
 
     pub fn tab(&self) -> Tab {
@@ -196,6 +203,15 @@ impl Collection {
     /// One the user has saved.
     pub fn album(&self, uri: &str) -> Option<&Album> {
         self.albums.iter().find(|album| album.uri == uri)
+    }
+
+    pub fn shows(&self) -> &[Show] {
+        &self.shows
+    }
+
+    /// One the user follows.
+    pub fn show(&self, uri: &str) -> Option<&Show> {
+        self.shows.iter().find(|show| show.uri == uri)
     }
 
     /// The user has opened it, or holds a song over it.
@@ -545,9 +561,12 @@ pub fn held_beside<T: Send + Sync + 'static>(ui: &Ui, area: Rect) -> Option<(Arc
     Some((dragged, side))
 }
 
-/// The song being dropped on `response`.
+/// The song being dropped on `response`. Playlists take no episodes.
 pub fn dropped_song(ui: &Ui, response: &Response) -> Option<Track> {
-    response.dnd_hover_payload::<DraggedSong>()?;
+    let held = response.dnd_hover_payload::<DraggedSong>()?;
+    if is_episode(&held.song.uri) {
+        return None;
+    }
     paint_drop_target(ui, response.rect);
     let dragged = response.dnd_release_payload::<DraggedSong>()?;
     Some(dragged.song.clone())

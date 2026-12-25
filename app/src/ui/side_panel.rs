@@ -18,7 +18,6 @@ impl App {
             // It slides out of the window as it is, instead of being squeezed.
             let shown = ui.max_rect();
             let whole = shown.with_min_x(shown.left() - (SIDEBAR_WIDTH - width));
-            ui.set_clip_rect(ui.clip_rect().intersect(shown));
             self.sidebar(&mut ui.new_child(UiBuilder::new().max_rect(whole)));
         });
     }

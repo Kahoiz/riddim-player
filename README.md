@@ -20,7 +20,9 @@ Rust.
 - **Goes on where you left off**: it opens with the last song, and with what comes
   before and after it
 - **Lyrics** that move along with the song; a click on a line goes there
-- **Search** for songs, artists, albums and playlists
+- **Search** for songs, artists, albums, playlists and podcasts
+- **Podcasts** you follow in a tab of their own, with all their episodes
+- **A side panel** that folds away
 - **Liked songs**: add and remove them with the heart on a song, or drag them there
 - **Playlists**: create them, and add songs by dragging. They are real Spotify
   playlists, so they show up in Spotify's own apps too
@@ -130,8 +132,8 @@ The options page shows which version you have, and whether your key is saved.
 
 - [librespot](https://github.com/librespot-org/librespot) reads the library,
   searches, and creates and changes playlists. The Web API is not used. Artists,
-  albums and other people's playlists are found the way Spotify's desktop app
-  does it; if that ever stops working, a search still finds songs, the artists
+  albums, podcasts and other people's playlists are found the way Spotify's desktop
+  app does it; if that ever stops working, a search still finds songs, the artists
   and albums they are from, and your own playlists.
 - [Soloist](#soloist) makes the sound. Riddim talks to it over a local socket.
   It has no equalizer, so while that is not flat, Riddim turns Soloist down,
