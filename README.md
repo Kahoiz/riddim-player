@@ -116,6 +116,8 @@ starts Soloist hidden, tells it what to play, and stops it when you close Riddim
 - **Device list**: you choose "Riddim" in the Spotify app once, on a phone or a
   computer, which signs Soloist in to your account. Riddim does not need the app
   after that.
+- **Song cache**: Soloist keeps songs you play, so that they need not be downloaded
+  again. That takes up to 2 GB, or what you choose under Options.
 - **It expires**: a Soloist stops working 90 days after Spotify built it. After 60
   days Riddim downloads a newer one while you listen, and switches to it at the next
   start. If yours has expired already, it is replaced when Riddim starts. Your key

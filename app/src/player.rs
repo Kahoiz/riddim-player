@@ -249,7 +249,7 @@ async fn start_with_key(
         soloist::save_key(installation.directory(), key).await?;
         events.send(Event::ApiKey(true));
     }
-    Soloist::start(installation.directory(), &wanted.sound, volume).await
+    Soloist::start(installation.directory(), wanted, volume).await
 }
 
 async fn get_soloist(installation: &Installation, events: &Events) -> Result<()> {
@@ -1173,7 +1173,7 @@ mod restart_tests {
     fn sounding(sound: Sound) -> Wanted {
         Wanted {
             sound,
-            new_key: None,
+            ..Wanted::default()
         }
     }
 
@@ -1185,6 +1185,7 @@ mod restart_tests {
         let told = stand_in.told();
         assert!(!told.contains("--volume-normalization"), "{told}");
         assert!(told.contains("--initial-volume 20"), "{told}");
+        assert!(told.contains("--cache-size 2000"), "{told}");
         first.sign_in().await;
         play(&commands);
         first.expect_play("b").await;

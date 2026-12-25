@@ -362,10 +362,7 @@ pub mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::{
-        soloist::{ApiKey, KeyMissing, Soloist},
-        sound::Sound,
-    };
+    use crate::soloist::{ApiKey, KeyMissing, Soloist, Wanted};
 
     #[tokio::test]
     #[ignore = "downloads Soloist from Spotify"]
@@ -381,7 +378,7 @@ mod live_tests {
         }
         installation.renew().await.unwrap();
 
-        let started = Soloist::start(&directory, &Sound::default(), None).await;
+        let started = Soloist::start(&directory, &Wanted::default(), None).await;
         assert!(started.err().unwrap().is::<KeyMissing>());
         let key = ApiKey::read("made-up").unwrap();
         soloist::save_key(&directory, &key).await.unwrap();
