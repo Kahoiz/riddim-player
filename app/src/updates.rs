@@ -35,8 +35,16 @@ pub struct Updates {
     latest: String,
     archive: &'static str,
     program: &'static str,
+    running: PathBuf,
     /// The program itself, or on a Mac the app it is in.
     installed: PathBuf,
+}
+
+/// What runs from the next start on.
+#[derive(Debug, PartialEq)]
+pub struct Installed {
+    pub version: String,
+    pub program: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -65,12 +73,13 @@ impl Updates {
                 .find(|path| path.extension().is_some_and(|extension| extension == "app"));
             app.context("Riddim is not in an app")?.to_owned()
         } else {
-            running
+            running.clone()
         };
         Ok(Some(Self {
             latest: LATEST.to_owned(),
             archive,
             program,
+            running,
             installed,
         }))
     }
@@ -80,8 +89,7 @@ impl Updates {
         remove_folder(&self.folder())
     }
 
-    /// Gives the version that will run from the next start on.
-    pub async fn install_newer(&self, than: &str) -> Result<Option<String>> {
+    pub async fn install_newer(&self, than: &str) -> Result<Option<Installed>> {
         let Some(release) = self.latest().await? else {
             return Ok(None);
         };
@@ -106,7 +114,10 @@ impl Updates {
             .with_context(|| format!("writing {}", archive.display()))?;
         unpack(&archive, &files).await?;
         self.switch_to(&files.join(self.program))?;
-        Ok(Some(tag.trim_start_matches('v').to_owned()))
+        Ok(Some(Installed {
+            version: tag.trim_start_matches('v').to_owned(),
+            program: self.running.clone(),
+        }))
     }
 
     /// `None` when nothing has been released.
@@ -219,6 +230,7 @@ mod tests {
             latest: format!("{address}/latest"),
             archive: "Riddim.tar.gz",
             program: "riddim",
+            running: directory.join("riddim"),
             installed: directory.join("riddim"),
         }
     }
@@ -234,8 +246,9 @@ mod tests {
     #[tokio::test]
     async fn a_newer_release_replaces_the_program_and_the_old_one_goes_later() {
         let updates = github("newer", "v0.10.0", "riddim").await;
-        let ready = updates.install_newer("0.9.1").await.unwrap();
-        assert_eq!(ready.as_deref(), Some("0.10.0"));
+        let ready = updates.install_newer("0.9.1").await.unwrap().unwrap();
+        assert_eq!(ready.version, "0.10.0");
+        assert_eq!(ready.program, updates.installed);
         assert_eq!(installed(&updates), "new");
         let old = updates.folder().join("old");
         assert_eq!(fs::read_to_string(old).unwrap(), "old", "it still runs");

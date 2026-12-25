@@ -22,8 +22,8 @@ use crate::{
     model::{LIKED_SONGS, List, Playlist},
     motion, play_button,
     widgets::{
-        self, accent, one_line, paint_cover, paint_covers, paint_focus, paint_picked, paint_row,
-        pressed, two_lines,
+        accent, one_line, paint_cover, paint_covers, paint_focus, paint_picked, paint_row, pressed,
+        two_lines,
     },
     worker::Request,
 };
@@ -42,9 +42,10 @@ const TAB_LINE: f32 = 2.0;
 const BUTTON_WIDTH: f32 = 36.0;
 /// From the bottom of a tab, clear of its name.
 const TAB_HEART: f32 = 2.0;
-/// The tabs are about as wide as their names: of all, and of the rest.
-const PLAYLISTS_TAB: f32 = 0.38;
-const ALBUMS_TAB: f32 = 0.45;
+/// Between its icon and its name.
+const TAB_GAP: f32 = 8.0;
+/// How many times as wide as the others the tab with the name is.
+const NAMED_TAB: f32 = 2.3;
 const ARROW_WIDTH: f32 = 22.0;
 /// Puts what is in a folder under the folder's icon.
 const FOLDER_INDENT: f32 = 22.0;
@@ -543,47 +544,31 @@ pub fn select_all(ui: &Ui, field: &Response, text: &str) {
     state.store(ui.ctx(), field.id);
 }
 
-/// Beside each other, or their icons below each other when folded.
+/// Icons beside each other, or below each other when folded. The shown one has
+/// its name with it.
 fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
     let openness = around.openness;
     let height = TAB_HEIGHT * lerp(4.0..=1.0, openness);
     let size = vec2(ui.available_width(), height);
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
-    let line = |index: f32| {
-        let corner = area.min + vec2(0.0, index * TAB_HEIGHT);
-        Rect::from_min_size(corner, vec2(area.width(), TAB_HEIGHT))
-    };
-    let beside_button = line(0.0).with_min_x(area.left() + BUTTON_WIDTH);
-    let (playlists, others) = beside_button.split_left_right_at_fraction(PLAYLISTS_TAB);
-    let (albums, podcasts) = others.split_left_right_at_fraction(ALBUMS_TAB);
-    let playlists = line(1.0).lerp_towards(&playlists, openness);
-    let albums = line(2.0).lerp_towards(&albums, openness);
-    let podcasts = line(3.0).lerp_towards(&podcasts, openness);
-
     let shown = collection.tab();
-    let place = match shown {
-        Tab::Playlists => playlists,
-        Tab::Albums => albums,
-        Tab::Podcasts => podcasts,
-    };
-    paint_tab_line(ui, place, openness);
-    for (tab, icon, name, place, goal) in [
+    let tabs = [
         (
             Tab::Playlists,
             Icon::Playlists,
             "Playlists",
-            playlists,
             Goal::LikedSongs,
         ),
-        (Tab::Albums, Icon::Albums, "Albums", albums, Goal::Albums),
-        (
-            Tab::Podcasts,
-            Icon::Podcasts,
-            "Podcasts",
-            podcasts,
-            Goal::Podcasts,
-        ),
-    ] {
+        (Tab::Albums, Icon::Albums, "Albums", Goal::Albums),
+        (Tab::Podcasts, Icon::Podcasts, "Podcasts", Goal::Podcasts),
+    ];
+    let named = tabs.map(|(tab, _, name, _)| {
+        let id = Id::unique(("tab is shown", name));
+        ui.ctx().animate_bool_responsive(id, tab == shown)
+    });
+    let places = tab_places(area, named, openness);
+    paint_tab_line(ui, places, named, openness);
+    for (((tab, icon, name, goal), place), named) in tabs.into_iter().zip(places).zip(named) {
         let is_shown = shown == tab;
         let below_name = place.center_bottom() + vec2(0.0, TAB_HEART);
         // The liked songs have a row of their own, when that is in sight.
@@ -594,7 +579,7 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
         };
         joy.paint_heart(ui, below_name);
         let place = place.translate(joy.offset);
-        let response = tab_at(ui, place, icon, name, is_shown, openness);
+        let response = tab_at(ui, place, icon, name, is_shown, named * openness);
         // Neither can be dropped on an album or a podcast.
         let is_drop_coming = response.dnd_hover_payload::<DraggedSong>().is_some()
             || response.dnd_hover_payload::<Dragged>().is_some();
@@ -605,52 +590,71 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
     }
 }
 
-/// Its name gives way to its icon while the panel folds.
-fn tab_at(
-    ui: &mut Ui,
-    area: Rect,
-    icon: Icon,
-    name: &str,
-    is_shown: bool,
-    openness: f32,
-) -> Response {
-    let id = Id::unique(("tab", name));
-    let is_named = openness > 0.5;
-    let opacity = (2.0 * openness - 1.0).abs();
-    let mut ui = ui.new_child(UiBuilder::new());
-    ui.multiply_opacity(opacity);
-    if is_named {
-        return widgets::tab(&ui, id, area, name, is_shown);
-    }
-    let response = ui.interact(area, id, Sense::click());
+/// `named` is how much of its name each has, from 0 to 1.
+fn tab_places(area: Rect, named: [f32; 3], openness: f32) -> [Rect; 3] {
+    let shares = named.map(|named| lerp(1.0..=NAMED_TAB, named));
+    let beside_button = area.width() - BUTTON_WIDTH;
+    let share = beside_button / shares.iter().sum::<f32>();
+    let mut left = area.left() + BUTTON_WIDTH;
+    let mut top = area.top();
+    shares.map(|tab| {
+        let open = vec2(tab * share, TAB_HEIGHT);
+        let open = Rect::from_min_size(pos2(left, area.top()), open);
+        left = open.right();
+        top += TAB_HEIGHT;
+        let folded = vec2(area.width(), TAB_HEIGHT);
+        let folded = Rect::from_min_size(pos2(area.left(), top), folded);
+        folded.lerp_towards(&open, openness)
+    })
+}
+
+/// `named` is how much of the name is beside the icon, from 0 to 1.
+fn tab_at(ui: &Ui, area: Rect, icon: Icon, name: &str, is_shown: bool, named: f32) -> Response {
+    let response = ui.interact(area, Id::unique(("tab", name)), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, is_shown, name));
+    let strong = ui.visuals().strong_text_color();
     let color = if is_shown {
-        accent(&ui)
+        accent(ui)
     } else if response.hovered() {
-        ui.visuals().strong_text_color()
+        strong
     } else {
         ui.visuals().weak_text_color()
     };
-    icons::paint(ui.painter(), icon, area, TAB_ICON, color);
-    response.on_hover_text(name)
+    let font = FontId::proportional(14.0);
+    let text = ui.painter().layout_no_wrap(name.to_owned(), font, strong);
+    let width = TAB_ICON + named * (TAB_GAP + text.size().x);
+    let place = Align2::CENTER_CENTER.align_size_within_rect(vec2(width, TAB_ICON), area);
+    let picture = Rect::from_min_size(place.min, Vec2::splat(TAB_ICON));
+    icons::paint(ui.painter(), icon, picture, TAB_ICON, color);
+    if named > 0.0 {
+        let corner = pos2(
+            picture.right() + TAB_GAP,
+            area.center().y - text.size().y / 2.0,
+        );
+        let painter = ui.painter_at(area);
+        painter.galley(corner, text, strong.gamma_multiply(named));
+    }
+    if named < 1.0 {
+        return response.on_hover_text(name);
+    }
+    response
 }
 
-/// Below the name of the tab, or at the left of its icon.
-fn paint_tab_line(ui: &Ui, tab: Rect, openness: f32) {
+/// Below the tab that is shown, or at the left of its icon.
+fn paint_tab_line(ui: &Ui, tabs: [Rect; 3], named: [f32; 3], openness: f32) {
+    let all: f32 = named.iter().sum();
+    let middle = |edge: fn(&Rect) -> f32| -> f32 {
+        let parts = tabs.iter().zip(named).map(|(tab, named)| edge(tab) * named);
+        parts.sum::<f32>() / all
+    };
+    let tab = Rect::from_min_max(
+        pos2(middle(Rect::left), middle(Rect::top)),
+        pos2(middle(Rect::right), middle(Rect::bottom)),
+    );
     let below = tab.with_min_y(tab.bottom() - TAB_LINE);
     let beside = tab.shrink2(vec2(0.0, 6.0));
     let beside = beside.with_max_x(tab.left() + TAB_LINE);
     let line = beside.lerp_towards(&below, openness);
-    // While the panel moves, it stays with its tab.
-    let is_still = openness == 0.0 || openness == 1.0;
-    let glide = |side: &str, place: f32| {
-        let offset = motion::glide(ui.ctx(), Id::unique(("tab line", side)), place);
-        if is_still { place + offset } else { place }
-    };
-    let line = Rect::from_min_max(
-        pos2(glide("left", line.left()), glide("top", line.top())),
-        pos2(glide("right", line.right()), glide("bottom", line.bottom())),
-    );
     ui.painter().rect_filled(line, 1, accent(ui));
 }
 

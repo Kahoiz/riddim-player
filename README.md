@@ -109,7 +109,7 @@ version.
 ## Updates
 
 Riddim looks for a newer release on GitHub when it starts and every hour, and puts it
-in its own place. It runs from the next start on.
+in its own place. A banner then offers to restart.
 
 ## Soloist
 

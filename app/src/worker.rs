@@ -39,7 +39,7 @@ use crate::{
     spotify::{Place, Spotify, is_album, is_artist, is_show},
     store::{Store, write_whole},
     tone::Tone,
-    updates::{CHECKED_EVERY, Updates},
+    updates::{CHECKED_EVERY, Installed, Updates},
 };
 
 pub const PLAYLISTS: &str = "playlists";
@@ -151,7 +151,7 @@ pub enum Event {
     PlayerProblem(Option<String>),
     LibraryProblem(Option<String>),
     /// This newer Riddim runs from the next start on.
-    Updated(String),
+    Updated(Installed),
 }
 
 #[derive(Clone)]
@@ -279,9 +279,9 @@ async fn keep_updated(events: Events) {
     }
     loop {
         match updates.install_newer(env!("CARGO_PKG_VERSION")).await {
-            Ok(Some(version)) => {
-                log::info!("Riddim {version} is ready for the next start");
-                events.send(Event::Updated(version));
+            Ok(Some(installed)) => {
+                log::info!("Riddim {} is ready", installed.version);
+                events.send(Event::Updated(installed));
                 return;
             }
             Ok(None) => {}

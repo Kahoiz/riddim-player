@@ -278,8 +278,11 @@ impl App {
 
     fn about(&self, ui: &mut Ui) {
         let version = env!("CARGO_PKG_VERSION");
-        match &self.next_version {
-            Some(next) => fact(ui, "Riddim", &format!("{version}, {next} after a restart")),
+        match &self.update.installed {
+            Some(next) => {
+                let next = &next.version;
+                fact(ui, "Riddim", &format!("{version}, {next} after a restart"));
+            }
             None => fact(ui, "Riddim", version),
         }
         fact(ui, "Files", &self.store.root().display().to_string());

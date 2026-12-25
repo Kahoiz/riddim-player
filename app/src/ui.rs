@@ -15,6 +15,7 @@ mod options_page;
 mod queue_page;
 mod side_panel;
 mod undo;
+mod update_banner;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -43,6 +44,7 @@ use lyrics_page::LyricsPage;
 use options_page::TypedKey;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use undo::Removed;
+use update_banner::Update;
 
 use crate::{
     collection::{Collection, DraggedSong, Opened, QUEUE, paint_dragged},
@@ -158,8 +160,7 @@ pub struct App {
     size_of_window: f32,
     account: Option<Account>,
     soloist_version: Option<String>,
-    /// The newer Riddim that runs from the next start on.
-    next_version: Option<String>,
+    update: Update,
     vinyl: Vinyl,
     covers: Covers,
     player_problem: Option<String>,
@@ -260,7 +261,7 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
-            next_version: None,
+            update: Update::default(),
             vinyl: Vinyl::default(),
             covers: Covers::default(),
             player_problem: None,
@@ -334,7 +335,7 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
-            next_version: None,
+            update: Update::default(),
             vinyl: Vinyl::default(),
             covers,
             player_problem: None,
@@ -514,7 +515,7 @@ impl App {
                 }
                 Event::Account(account) => self.account = Some(account),
                 Event::SoloistVersion(version) => self.soloist_version = Some(version),
-                Event::Updated(version) => self.next_version = Some(version),
+                Event::Updated(installed) => self.update.installed = Some(installed),
                 Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Album(album) => {
@@ -1311,6 +1312,7 @@ impl eframe::App for App {
         self.keys(&context);
         self.follow_size(&context);
 
+        self.update_banner(ui);
         egui::Panel::bottom("player")
             .exact_size(PLAYER_HEIGHT)
             .show(ui, |ui| self.player(ui));
@@ -1330,6 +1332,7 @@ impl eframe::App for App {
         {
             log::error!("the worker crashed");
         }
+        self.start_newer();
     }
 }
 
@@ -1612,6 +1615,7 @@ mod tests {
         switch,
         themes::{Accent, Theme},
         tone::Tone,
+        updates::Installed,
         vinyl::Finish,
     };
 
@@ -1663,6 +1667,7 @@ mod tests {
                 if hears_keys {
                     app.keys(&ui.ctx().clone());
                 }
+                app.update_banner(ui);
                 egui::Panel::bottom("player")
                     .exact_size(PLAYER_HEIGHT)
                     .show(ui, |ui| app.player(ui));
@@ -1709,6 +1714,12 @@ mod tests {
             self.settle();
         }
 
+        /// Only the tab that is shown has its name on screen.
+        fn tab(&self, name: &str) -> Pos2 {
+            let tab = self.context.read_response(Id::unique(("tab", name)));
+            tab.unwrap().rect.center()
+        }
+
         /// The middle of the first such text, if it is on screen.
         fn find(&self, text: &str) -> Option<Pos2> {
             let found = self.texts.iter().find(|(shown, _)| shown == text);
@@ -1731,7 +1742,8 @@ mod tests {
 
         /// The same, but `below` the middle of it.
         fn drag_beside(&mut self, title: &str, target: &str, below: f32) -> Pos2 {
-            let to = self.find(target).unwrap() + vec2(0.0, below);
+            let to = self.find(target).unwrap_or_else(|| self.tab(target));
+            let to = to + vec2(0.0, below);
             self.drag_to(title, to)
         }
 
@@ -1877,7 +1889,7 @@ mod tests {
         let mut again = Window::open(&store);
         again.app.settings.record = Place::Sidebar;
         assert!(again.app.settings.is_sidebar_folded);
-        assert_eq!(again.find("Albums"), None);
+        assert_eq!(again.find("Playlists"), None);
 
         let context = window.context.clone();
         window
@@ -2245,8 +2257,7 @@ mod tests {
         let mut window = Window::open(&store);
         window.app.collection.set_shows(vec![show]);
         window.settle();
-        let tab = window.find("Podcasts").unwrap();
-        window.click(tab);
+        window.click(window.tab("Podcasts"));
         window.settle();
         let row = window.find("The Show").unwrap();
         window.click(row);
@@ -3701,6 +3712,48 @@ mod tests {
     }
 
     #[test]
+    fn a_banner_offers_to_restart_into_an_update() {
+        let root = std::env::temp_dir().join(format!("riddim-banner-{}", std::process::id()));
+        let mut window = Window::open(&Store::open(root.clone()).unwrap());
+        let (_asked, events) = listen(&mut window.app);
+        assert_eq!(window.find("Restart"), None);
+        let started = root.join("started");
+        let installed = || Installed {
+            version: "0.2.0".into(),
+            program: root.join("newer"),
+        };
+        events.send(Event::Updated(installed())).unwrap();
+        window.settle();
+        assert!(window.find("Riddim 0.2.0 is ready").is_some());
+        let later = window.drawn(Vec2::splat(28.0))[0].center();
+        window.click(later);
+        window.settle();
+        assert_eq!(window.find("Restart"), None);
+        #[cfg(unix)]
+        {
+            use crate::installation::tests::write_program;
+            let script = format!("#!/bin/sh\ntouch '{}'\n", started.display());
+            write_program(&root.join("newer"), &script);
+            window.app.start_newer();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!started.exists(), "not when it was put off");
+
+            window.app.update = Update::default();
+            window.app.update.installed = Some(installed());
+            window.settle();
+            let restart = window.find("Restart").unwrap();
+            window.click(restart);
+            window.app.start_newer();
+            let is_started = (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                started.exists()
+            });
+            assert!(is_started);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_saved_podcast_makes_only_its_own_tab_hop() {
         let root = std::env::temp_dir().join(format!("riddim-hop-{}", std::process::id()));
         let mut window = Window::open(&Store::open(root.clone()).unwrap());
@@ -3716,14 +3769,14 @@ mod tests {
         window.settle();
         let size = vec2(heart::SIZE, list_page::FACT_HEIGHT);
         let heart = window.drawn(size)[0].center();
-        let still = ["Podcasts", "Albums", "Playlists"].map(|tab| (tab, window.find(tab)));
+        let still = ["Podcasts", "Albums", "Playlists"].map(|tab| (tab, window.tab(tab)));
         for is_saving in [true, false] {
             window.click(heart);
             let mut hopped = [false; 3];
             for _ in 0..90 {
                 window.draw(Vec::new());
                 for (hopped, (tab, place)) in hopped.iter_mut().zip(&still) {
-                    *hopped |= window.find(tab) != *place;
+                    *hopped |= window.tab(tab) != *place;
                 }
             }
             assert_eq!(hopped, [is_saving, false, false]);
@@ -3786,7 +3839,7 @@ mod tests {
         }]);
         window.settle();
         assert_eq!(window.find("Hejira"), None);
-        let albums = window.find("Albums").unwrap();
+        let albums = window.tab("Albums");
         window.click(albums);
         window.settle();
         assert!(window.find("Joni").is_some());
