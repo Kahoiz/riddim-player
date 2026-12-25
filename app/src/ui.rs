@@ -13,9 +13,9 @@ mod list_page;
 mod lyrics_page;
 mod options_page;
 mod queue_page;
+mod restart_banner;
 mod side_panel;
 mod undo;
-mod update_banner;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -43,8 +43,8 @@ use leaving::Leaving;
 use lyrics_page::LyricsPage;
 use options_page::TypedKey;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use restart_banner::Restart;
 use undo::Removed;
-use update_banner::Update;
 
 use crate::{
     collection::{Collection, DraggedSong, Opened, QUEUE, paint_dragged},
@@ -160,7 +160,7 @@ pub struct App {
     size_of_window: f32,
     account: Option<Account>,
     soloist_version: Option<String>,
-    update: Update,
+    restart: Restart,
     vinyl: Vinyl,
     covers: Covers,
     player_problem: Option<String>,
@@ -254,6 +254,7 @@ impl App {
             seeking: None,
             options,
             sound_in_use: settings.sound.clone(),
+            restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
@@ -261,7 +262,6 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
-            update: Update::default(),
             vinyl: Vinyl::default(),
             covers: Covers::default(),
             player_problem: None,
@@ -328,6 +328,7 @@ impl App {
             seeking: None,
             options: store.read(OPTIONS).unwrap_or_default(),
             sound_in_use: settings.sound.clone(),
+            restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
@@ -335,7 +336,6 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
-            update: Update::default(),
             vinyl: Vinyl::default(),
             covers,
             player_problem: None,
@@ -515,7 +515,10 @@ impl App {
                 }
                 Event::Account(account) => self.account = Some(account),
                 Event::SoloistVersion(version) => self.soloist_version = Some(version),
-                Event::Updated(installed) => self.update.installed = Some(installed),
+                Event::Updated(installed) => {
+                    self.restart.installed = Some(installed);
+                    self.restart.is_put_off = false;
+                }
                 Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Album(album) => {
@@ -1312,7 +1315,7 @@ impl eframe::App for App {
         self.keys(&context);
         self.follow_size(&context);
 
-        self.update_banner(ui);
+        self.restart_banner(ui);
         egui::Panel::bottom("player")
             .exact_size(PLAYER_HEIGHT)
             .show(ui, |ui| self.player(ui));
@@ -1332,7 +1335,7 @@ impl eframe::App for App {
         {
             log::error!("the worker crashed");
         }
-        self.start_newer();
+        self.start_again();
     }
 }
 
@@ -1667,7 +1670,7 @@ mod tests {
                 if hears_keys {
                     app.keys(&ui.ctx().clone());
                 }
-                app.update_banner(ui);
+                app.restart_banner(ui);
                 egui::Panel::bottom("player")
                     .exact_size(PLAYER_HEIGHT)
                     .show(ui, |ui| app.player(ui));
@@ -2865,6 +2868,42 @@ mod tests {
     }
 
     #[test]
+    fn a_banner_tells_when_an_option_needs_a_restart() {
+        let root = std::env::temp_dir().join(format!("riddim-needs-{}", std::process::id()));
+        let mut window = Window::open(&Store::open(root.clone()).unwrap());
+        let _others = listen(&mut window.app);
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-600.0);
+        let told = "Settings require a restart";
+        assert_eq!(window.find(told), None);
+
+        window.flip("No limit");
+        window.settle();
+        assert!(window.find(told).is_some());
+        assert!(window.find("Restart").is_some());
+        window.flip("No limit");
+        window.settle();
+        assert_eq!(window.find(told), None, "it is as it was");
+
+        window.flip("No limit");
+        window.settle();
+        let banner = window.find(told).unwrap();
+        let crosses = window.drawn(Vec2::splat(28.0));
+        let later = crosses.iter().find(|it| it.y_range().contains(banner.y));
+        window.click(later.unwrap().center());
+        window.settle();
+        assert_eq!(window.find(told), None, "it was put off");
+        assert!(window.app.settings.song_cache.is_unlimited);
+
+        window.app.settings.song_cache.is_unlimited = false;
+        window.flip("No limit");
+        window.settle();
+        assert!(window.find(told).is_some(), "another change");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_key_of_soloist_is_pasted_and_saved_but_not_kept() {
         let root = std::env::temp_dir().join(format!("riddim-paste-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
@@ -3769,16 +3808,15 @@ mod tests {
             use crate::installation::tests::write_program;
             let script = format!("#!/bin/sh\ntouch '{}'\n", started.display());
             write_program(&root.join("newer"), &script);
-            window.app.start_newer();
+            window.app.start_again();
             std::thread::sleep(Duration::from_millis(100));
             assert!(!started.exists(), "not when it was put off");
 
-            window.app.update = Update::default();
-            window.app.update.installed = Some(installed());
+            events.send(Event::Updated(installed())).unwrap();
             window.settle();
             let restart = window.find("Restart").unwrap();
             window.click(restart);
-            window.app.start_newer();
+            window.app.start_again();
             let is_started = (0..100).any(|_| {
                 std::thread::sleep(Duration::from_millis(20));
                 started.exists()
