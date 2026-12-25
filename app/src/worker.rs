@@ -131,8 +131,11 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Playback(Playback),
     UpNext(UpNext),
-    /// The song asked for, before it plays.
-    Chosen(Track),
+    /// The song asked for, before it plays, and the list it is from.
+    Chosen {
+        track: Track,
+        list: Option<String>,
+    },
     PlayerProblem(Option<String>),
     LibraryProblem(Option<String>),
 }

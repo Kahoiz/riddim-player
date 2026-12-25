@@ -38,6 +38,8 @@ const CLOSED_CHECK: Duration = Duration::from_millis(100);
 
 pub enum Command {
     Play {
+        /// Its URI, or what else stands for it.
+        list: String,
         songs: Vec<Track>,
         index: usize,
     },
@@ -105,6 +107,9 @@ impl Clock {
 #[derive(Clone, Debug)]
 pub struct Playback {
     pub track: Track,
+    /// What it was started from. `None` for a song the user queued, and for what
+    /// another device chose.
+    pub list: Option<String>,
     pub clock: Clock,
     pub volume: u8,
     /// Riddim makes the sound, and not another device.
@@ -128,6 +133,9 @@ pub struct LastTime {
 
 #[derive(Serialize, Deserialize)]
 struct LastPlayed<'a> {
+    /// `None` from before Riddim kept it.
+    #[serde(default)]
+    list: Option<Cow<'a, str>>,
     songs: Cow<'a, [Track]>,
     queue: SavedQueue,
     position: Duration,
@@ -283,6 +291,7 @@ enum End {
 #[derive(Default)]
 struct Kept {
     queue: Queue,
+    list: Option<String>,
     songs: Vec<Track>,
     shown: Option<Playback>,
     left: Option<Left>,
@@ -299,6 +308,7 @@ impl Kept {
             return nothing;
         };
         let songs = played.songs.into_owned();
+        let list = played.list.map(Cow::into_owned);
         let uris = songs.iter().map(|song| song.uri.clone()).collect();
         let Some(queue) = Queue::from_saved(last_time.options, uris, played.queue) else {
             log::warn!("ignoring what played last, as it is damaged");
@@ -315,15 +325,17 @@ impl Kept {
             played.position
         };
         Self {
-            queue,
-            songs,
             shown: Some(Playback {
                 track,
+                list: list.clone().filter(|_| queue.plays_from_list()),
                 clock: stopped_at(position),
                 volume: last_time.volume.unwrap_or(100),
                 is_here: true,
                 quality: None,
             }),
+            queue,
+            list,
+            songs,
             left: Some(Left {
                 position,
                 playing: false,
@@ -345,6 +357,8 @@ struct Player<'a> {
     store: &'a Store,
     media_keys: &'a mut Option<MediaKeys>,
     queue: Queue,
+    /// What the queue was started from.
+    list: Option<String>,
     /// Details of the songs in the queue.
     songs: Vec<Track>,
     active: bool,
@@ -377,6 +391,7 @@ impl<'a> Player<'a> {
             store,
             media_keys,
             queue: kept.queue,
+            list: kept.list,
             songs: kept.songs,
             active: false,
             volume: None,
@@ -436,6 +451,7 @@ impl<'a> Player<'a> {
         self.queue.player_restarted();
         let kept = Kept {
             queue: self.queue,
+            list: self.list,
             songs: self.songs,
             shown: self.shown,
             left: self.left,
@@ -470,6 +486,7 @@ impl<'a> Player<'a> {
             &[]
         };
         let played = LastPlayed {
+            list: self.list.as_deref().map(Cow::from),
             songs: songs.into(),
             queue: self.queue.to_saved(),
             position: self
@@ -495,8 +512,9 @@ impl<'a> Player<'a> {
 
     async fn obey(&mut self, command: Command) -> Result<()> {
         match command {
-            Command::Play { songs, index } => {
+            Command::Play { list, songs, index } => {
                 let uris = songs.iter().map(|song| song.uri.clone()).collect();
+                self.list = Some(list);
                 self.songs = songs;
                 let action = self.queue.start(uris, index);
                 self.act(action).await
@@ -658,8 +676,16 @@ impl<'a> Player<'a> {
             && let Some(uri) = self.queue.current()
             && let Some(song) = song(&self.queue, &self.songs, uri)
         {
-            self.events.send(Event::Chosen(song.clone()));
+            self.events.send(Event::Chosen {
+                track: song.clone(),
+                list: self.playing_list(),
+            });
         }
+    }
+
+    /// The one the current song is from.
+    fn playing_list(&self) -> Option<String> {
+        self.list.clone().filter(|_| self.queue.plays_from_list())
     }
 
     async fn hear(&mut self, event: &Value) -> Result<()> {
@@ -735,6 +761,7 @@ impl<'a> Player<'a> {
         self.notice_start_over(&clock);
         self.show(Playback {
             track,
+            list: self.playing_list(),
             clock,
             volume: volume(state),
             is_here: self.active,
@@ -1136,7 +1163,12 @@ mod restart_tests {
             ..Track::default()
         };
         let songs = vec![song("a"), song("b"), song("c")];
-        assert!(commands.send(Command::Play { songs, index: 1 }).is_ok());
+        let play = Command::Play {
+            list: "abc".into(),
+            songs,
+            index: 1,
+        };
+        assert!(commands.send(play).is_ok());
     }
 
     /// Waits for the song to be shown at `seconds`.
@@ -1153,6 +1185,8 @@ mod restart_tests {
                             && playback.clock.playing == playing =>
                     {
                         assert_eq!(playback.track.uri, uri);
+                        let list = playback.list.unwrap_or_default();
+                        assert_eq!(list == "abc", "abc".contains(uri), "{uri}");
                         return;
                     }
                     Ok(_) => {}

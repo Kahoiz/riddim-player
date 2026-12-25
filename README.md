@@ -29,7 +29,8 @@ Rust.
 - **Media keys**, and the song in the media controls of the system
 - **Looks**: dark, light and Catppuccin, accent colours, sizes and a compact list
 - **A record** that turns with the song, small or large, in the colour and finish you
-  like, or another one for each album; or only the cover
+  like, or another one for each album; or only the cover. Its label shows the cover
+  of the album or the picture of the playlist
 
 Ratings and folders are kept on your computer, not in Spotify.
 

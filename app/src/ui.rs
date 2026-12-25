@@ -64,7 +64,7 @@ use crate::{
     spotify::is_artist,
     stars,
     store::Store,
-    vinyl::{Place, Vinyl},
+    vinyl::{Label, LabelPicture, Place, Vinyl},
     widgets::{paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     worker::{Event, Request, Worker, with_like},
 };
@@ -272,6 +272,7 @@ impl App {
     pub fn offline(store: Store, tracks: Vec<Track>, covers: Covers) -> anyhow::Result<Self> {
         let playback = tracks.first().map(|track| Playback {
             track: track.clone(),
+            list: None,
             clock: Clock {
                 playing: true,
                 position: Duration::ZERO,
@@ -422,23 +423,27 @@ impl App {
     }
 
     fn play(&mut self, index: usize) {
-        self.play_songs(self.tracks.clone(), index);
+        if let Page::Songs(list) = &self.page {
+            self.play_songs(&list.uri.clone(), self.tracks.clone(), index);
+        }
     }
 
-    fn play_songs(&mut self, songs: Vec<Track>, index: usize) {
+    fn play_songs(&mut self, list: &str, songs: Vec<Track>, index: usize) {
         let Some(track) = songs.get(index).cloned() else {
             return;
         };
         self.awaited = None;
-        self.show_at_once(track);
-        self.command(Command::Play { songs, index });
+        let list = list.to_owned();
+        self.show_at_once(track, Some(list.clone()));
+        self.command(Command::Play { list, songs, index });
     }
 
-    fn show_at_once(&mut self, track: Track) {
+    fn show_at_once(&mut self, track: Track, list: Option<String>) {
         let now = Instant::now();
         self.clicked = Some((track.uri.clone(), now));
         self.playback = Some(Playback {
             track,
+            list,
             clock: Clock {
                 playing: true,
                 position: Duration::ZERO,
@@ -539,7 +544,7 @@ impl App {
                 Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
                 Event::Playback(playback) => self.hear(playback),
                 Event::UpNext(up_next) => self.up_next = up_next,
-                Event::Chosen(track) => self.show_at_once(track),
+                Event::Chosen { track, list } => self.show_at_once(track, list),
                 Event::PlayerProblem(problem) => self.player_problem = problem,
                 Event::LibraryProblem(problem) => {
                     self.search.running &= problem.is_none();
@@ -640,22 +645,58 @@ impl App {
 
     /// With the cover of the song that plays.
     fn record(&mut self, ui: &Ui, area: Rect) {
-        let shown = self.playing_cover(area.width() > VINYL_SIZE);
+        let is_large = area.width() > VINYL_SIZE;
+        let list = self.playlist_on_record();
+        let label = match list.as_deref() {
+            Some(LIKED_SONGS) => Label::Picture(Some(self.vinyl.heart(ui))),
+            Some(list) => self.label_of_playlist(list, is_large),
+            None => Label::Picture(self.playing_cover(is_large)),
+        };
         let playback = self.playback.as_ref();
         let is_playing = playback.is_some_and(|playback| playback.clock.playing);
-        let look = match &self.playback {
-            Some(playback) if self.settings.random_vinyl => self.vinyl.random_look(&playback.track),
+        let look = match playback {
+            Some(playback) if self.settings.random_vinyl => {
+                self.vinyl.random_look(&playback.track, list.as_deref())
+            }
             _ => self.settings.vinyl,
         };
-        self.vinyl.show(ui, area, look, shown, is_playing);
+        self.vinyl.show(ui, area, look, &label, is_playing);
+    }
+
+    /// The one the song is from, if its picture is wanted and there is one.
+    fn playlist_on_record(&self) -> Option<String> {
+        let list = self.playback.as_ref()?.list.as_ref()?;
+        let playlist = self.known_playlist(list);
+        let has_picture =
+            list == LIKED_SONGS || playlist.is_some_and(|playlist| !playlist.covers.is_empty());
+        let is_wanted = self.settings.label == LabelPicture::Playlist;
+        (is_wanted && has_picture).then(|| list.clone())
+    }
+
+    fn label_of_playlist(&mut self, list: &str, is_large: bool) -> Label {
+        let covers = self.known_playlist(list);
+        let covers = covers.map_or_else(Vec::new, |playlist| playlist.covers.clone());
+        match covers.as_slice() {
+            [first, second, third, fourth] => Label::Collage(
+                [first, second, third, fourth].map(|id| self.cover_in_size(id, is_large)),
+            ),
+            covers => {
+                let id = covers.first();
+                Label::Picture(id.and_then(|id| self.cover_in_size(id, is_large)))
+            }
+        }
     }
 
     fn playing_cover(&mut self, is_large: bool) -> Option<TextureId> {
-        let small = self.playback.as_ref()?.track.cover.as_deref();
-        let large = small.filter(|_| is_large).and_then(covers::large_version);
+        let id = self.playback.as_ref()?.track.cover.clone()?;
+        self.cover_in_size(&id, is_large)
+    }
+
+    fn cover_in_size(&mut self, id: &str, is_large: bool) -> Option<TextureId> {
+        let large = covers::large_version(id).filter(|_| is_large);
         let shown = cover(&mut self.covers, &self.worker, large.as_deref());
         // The small one fills in until the large one is here.
-        shown.or_else(|| cover(&mut self.covers, &self.worker, small))
+        shown.or_else(|| cover(&mut self.covers, &self.worker, Some(id)))
     }
 
     fn lists(&mut self, ui: &mut Ui) {
@@ -1977,7 +2018,7 @@ mod tests {
         assert_eq!(song.song.uri, "1");
         window.press(old, false);
 
-        window.app.show_at_once(popular[0].clone());
+        window.app.show_at_once(popular[0].clone(), None);
         window.app.open(Page::Songs(list("Blue")));
         window.settle();
         let playing = window.find("Coltrane").unwrap();
@@ -2358,6 +2399,59 @@ mod tests {
     }
 
     #[test]
+    fn the_record_can_keep_the_picture_of_the_playlist() {
+        let (store, mut window) = with_playlists("playlist-record");
+        let playlist = |uri: &str, covers: Vec<String>| Playlist {
+            uri: uri.into(),
+            covers,
+            ..Playlist::default()
+        };
+        window.app.collection.set_playlists(vec![
+            playlist("one", vec!["picture".into()]),
+            playlist("bare", Vec::new()),
+        ]);
+        let on_record = |window: &mut Window, list: Option<&str>| {
+            let list = list.map(str::to_owned);
+            window.app.show_at_once(named("a"), list);
+            window.draw(Vec::new());
+            window.app.playlist_on_record()
+        };
+        assert_eq!(on_record(&mut window, Some("one")), None, "not by itself");
+
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        let row = window.find("Picture").unwrap().y;
+        let choice = window
+            .texts
+            .iter()
+            .find(|(text, place)| text == "Playlist" && (place.y - row).abs() < 5.0);
+        window.click(choice.unwrap().1);
+        window.settle();
+        assert!(window.find("Random per playlist").is_some());
+        let label = Window::open(&store).app.settings.label;
+        assert_eq!(label, LabelPicture::Playlist);
+
+        assert_eq!(on_record(&mut window, Some("one")).as_deref(), Some("one"));
+        let liked = on_record(&mut window, Some(LIKED_SONGS));
+        assert_eq!(liked.as_deref(), Some(LIKED_SONGS));
+        for list in [
+            None,
+            Some("bare"),
+            Some("spotify:album:x"),
+            Some("search:x"),
+        ] {
+            assert_eq!(on_record(&mut window, list), None, "{list:?}");
+        }
+        window.app.open(Page::Songs(List {
+            uri: "one".into(),
+            name: "One".into(),
+        }));
+        window.app.play(3);
+        assert_eq!(window.app.playlist_on_record().as_deref(), Some("one"));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn the_gear_opens_a_page_with_themes_and_the_account() {
         let root = std::env::temp_dir().join(format!("riddim-options-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
@@ -2657,7 +2751,7 @@ mod tests {
         let store = Store::open(root.clone()).unwrap();
         let mut window = Window::open(&store);
         let (_requests, mut commands, _events) = listen_to_all(&mut window.app);
-        window.app.show_at_once(Track::default());
+        window.app.show_at_once(Track::default(), None);
         let key = |key, pressed| Input::Key {
             key,
             physical_key: None,
@@ -2700,10 +2794,13 @@ mod tests {
         let store = Store::open(root.clone()).unwrap();
         let mut window = Window::open(&store);
         let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
-        window.app.show_at_once(Track {
-            duration_ms: 200_900,
-            ..Track::default()
-        });
+        window.app.show_at_once(
+            Track {
+                duration_ms: 200_900,
+                ..Track::default()
+            },
+            None,
+        );
         window.app.playback.as_mut().unwrap().clock.playing = false;
         window.settle();
         let length = window.find("3:20").unwrap();
@@ -2917,7 +3014,7 @@ mod tests {
         assert!(window.find("Nothing is playing").is_some());
 
         let play = |window: &mut Window, song: &str, seconds: u64| {
-            window.app.show_at_once(named(song));
+            window.app.show_at_once(named(song), None);
             let clock = &mut window.app.playback.as_mut().unwrap().clock;
             clock.playing = false;
             clock.position = Duration::from_secs(seconds);
@@ -3447,7 +3544,7 @@ mod tests {
     fn played(commands: &mut UnboundedReceiver<Command>) -> Vec<(String, usize)> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                Command::Play { songs, index } => {
+                Command::Play { songs, index, .. } => {
                     Some((songs.iter().map(|song| song.uri.as_str()).collect(), index))
                 }
                 _ => None,
@@ -3518,10 +3615,13 @@ mod tests {
         let (store, mut window) = with_playlists("record");
         let (mut asked, _events) = listen(&mut window.app);
         let small = "ab67616d00004851387a29c90de3b2398c29c34f";
-        window.app.show_at_once(Track {
-            cover: Some(small.into()),
-            ..named("song")
-        });
+        window.app.show_at_once(
+            Track {
+                cover: Some(small.into()),
+                ..named("song")
+            },
+            None,
+        );
         window.settle();
         let title = window.find("song").unwrap();
 
@@ -3920,7 +4020,7 @@ mod tests {
         let (store, mut window) = with_playlists("volume");
         assert_eq!(saved_volume(&store), None);
         let (_asked, mut commands, events) = listen_to_all(&mut window.app);
-        window.app.show_at_once(named("a"));
+        window.app.show_at_once(named("a"), None);
         window.settle();
         assert_eq!(saved_volume(&store), None, "Soloist has not told it yet");
 
@@ -3952,7 +4052,7 @@ mod tests {
 
         hear(&mut window, 7, false);
         assert_eq!(saved_volume(&store), Some(100), "that is the phone");
-        window.app.show_at_once(named("b"));
+        window.app.show_at_once(named("b"), None);
         assert_eq!(window.app.playback.as_ref().unwrap().volume, 100);
         hear(&mut window, 65, true);
         assert_eq!(Window::open(&store).app.volume, Some(65));

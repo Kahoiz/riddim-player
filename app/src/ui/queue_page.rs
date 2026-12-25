@@ -244,12 +244,13 @@ impl App {
     fn obey_in_queue(&mut self, context: &Context, song: Track, row: Row, click: SongClick) {
         match (click, row) {
             (SongClick::Play, Row::Queued(id)) => {
-                self.show_at_once(song);
+                self.show_at_once(song, None);
                 self.command(Command::PlayQueued(id));
             }
             (SongClick::Play, Row::InList(place)) => {
                 let uri = song.uri.clone();
-                self.show_at_once(song);
+                let list = self.playback.as_ref().and_then(|it| it.list.clone());
+                self.show_at_once(song, list);
                 self.command(Command::PlayInList { place, uri });
             }
             (SongClick::Remove, Row::Queued(id)) => self.command(Command::RemoveQueued(id)),

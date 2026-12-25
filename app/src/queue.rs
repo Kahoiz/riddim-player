@@ -210,6 +210,11 @@ impl Queue {
         self.playing_queued.as_ref().map(|queued| &queued.song)
     }
 
+    /// The current song is from the list, and not queued by the user.
+    pub fn plays_from_list(&self) -> bool {
+        self.playing_queued.is_none() && self.current().is_some()
+    }
+
     /// In front of the queued song `before`, or last for `None`.
     pub fn add(&mut self, song: Track, before: Option<u64>) {
         self.last_id += 1;
