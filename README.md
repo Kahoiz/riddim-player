@@ -52,8 +52,16 @@ Measured in December 2026, each on one computer.
 
 ## Setup
 
-You need Spotify Premium and an [API key for Soloist](https://developer.spotify.com/dashboard/soloist),
-which [makes the sound](#soloist). Riddim downloads Soloist itself.
+You need Spotify Premium and an API key.
+
+### Get your API key
+
+Get it from Spotify, at **<https://developer.spotify.com/dashboard/soloist>**:
+
+1. Log in with your Spotify Premium account.
+2. Generate a key and copy it.
+
+Everyone needs their own. Do not share it.
 
 ### Windows
 
@@ -65,8 +73,8 @@ For 64-bit Intel and AMD computers.
 2. Start Riddim. It is not signed, so Windows may warn you: choose More info, then
    Run anyway. Sign in to Spotify in the browser that opens.
 
-3. When Riddim asks for your API key, paste it under Options, which is the gear in
-   the top right corner, and press Save. It says "Saved" once Soloist has it.
+3. Paste [your API key](#get-your-api-key) under Options, the gear in the top right
+   corner, and press Save.
 
 4. Choose "Riddim" once in the device list of the Spotify app, on the same network.
    The app on a phone is enough.
@@ -80,8 +88,8 @@ For Apple Silicon and macOS 13 or newer.
 
 2. Start Riddim, and sign in to Spotify in the browser that opens.
 
-3. When Riddim asks for your API key, paste it under Options, which is the gear in
-   the top right corner, and press Save. It says "Saved" once Soloist has it.
+3. Paste [your API key](#get-your-api-key) under Options, the gear in the top right
+   corner, and press Save.
 
 4. Choose "Riddim" once in the device list of the Spotify app, on the same network.
    The app on a phone is enough.
@@ -119,7 +127,7 @@ and offers to restart.
 without a window. Riddim runs it hidden to make the sound.
 
 - **Download**: automatic, from Spotify, at the first start
-- **API key**: your own, kept on your computer; do not share it
+- **API key**: [get your own from Spotify](#get-your-api-key); it stays on your computer
 - **Sign-in**: choose "Riddim" once in the device list of the Spotify app
 - **Song cache**: 2 GB, or what you choose under Options
 - **Expiry**: 90 days after Spotify built it; Riddim replaces it by itself
