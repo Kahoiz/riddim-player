@@ -53,16 +53,11 @@ which [makes the sound](#soloist). Riddim downloads Soloist itself.
 
 For 64-bit Intel and AMD computers.
 
-1. Build Riddim with [Docker](https://docs.docker.com/desktop/setup/install/windows-install/),
-   in the folder with this repository:
+1. Download [Riddim-Windows.zip](https://github.com/Kahoiz/riddim-player/releases/latest/download/Riddim-Windows.zip),
+   unzip it, and put `riddim.exe` anywhere.
 
-   ```powershell
-   docker compose run --rm -w /app/app rust cargo build --release --target x86_64-pc-windows-gnu
-   ```
-
-   That makes `app\target\x86_64-pc-windows-gnu\release\riddim.exe`. Put it anywhere.
-
-2. Start Riddim, and sign in to Spotify in the browser that opens.
+2. Start Riddim. It is not signed, so Windows may warn you: choose More info, then
+   Run anyway. Sign in to Spotify in the browser that opens.
 
 3. When Riddim asks for your API key, paste it under Options, which is the gear in
    the top right corner, and press Save. It says "Saved" once Soloist has it.
@@ -74,16 +69,11 @@ For 64-bit Intel and AMD computers.
 
 For Apple Silicon and macOS 13 or newer.
 
-1. Build Riddim with [Rust](https://rustup.rs) and Xcode's command line tools, in
-   the folder with this repository:
+1. Download [Riddim-Mac.zip](https://github.com/Kahoiz/riddim-player/releases/latest/download/Riddim-Mac.zip),
+   unzip it, and move Riddim to Applications.
 
-   ```sh
-   mac/package.sh
-   ```
-
-   That makes `app/target/Riddim.app`. Move it to Applications.
-
-2. Start Riddim, and sign in to Spotify in the browser that opens.
+2. Start Riddim. macOS refuses it the first time: allow it under System Settings >
+   Privacy & Security > [Open Anyway](https://support.apple.com/en-us/102445). Sign in to Spotify in the browser that opens.
 
 3. When Riddim asks for your API key, paste it under Options, which is the gear in
    the top right corner, and press Save. It says "Saved" once Soloist has it.
@@ -93,14 +83,25 @@ For Apple Silicon and macOS 13 or newer.
    If "Riddim" is not there, allow it and Spotify under System Settings > Privacy & Security >
    Local Network, and restart Spotify.
 
-### Passing on the Mac app
+### Building it yourself
 
-`mac/package.sh` signs the app without an Apple account, so macOS refuses a copy
-that was downloaded until it is allowed under System Settings > Privacy &
-Security > [Open Anyway](https://support.apple.com/en-us/102445). Opening it
-without a warning takes a Developer ID Application certificate, which needs a
-paid Apple Developer Program membership, and Apple's notarization of every
-version.
+In the folder with this repository, for Windows with
+[Docker](https://docs.docker.com/desktop/setup/install/windows-install/):
+
+```powershell
+docker compose run --rm -w /app/app rust cargo build --release --target x86_64-pc-windows-gnu
+```
+
+That makes `app\target\x86_64-pc-windows-gnu\release\riddim.exe`.
+
+On a Mac with [Rust](https://rustup.rs) and Xcode's command line tools:
+
+```sh
+mac/package.sh
+```
+
+That makes `app/target/Riddim.app`, which that Mac opens without a warning. For
+other Macs that takes a paid Apple Developer Program membership.
 
 ## Soloist
 
