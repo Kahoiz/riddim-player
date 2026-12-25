@@ -10,6 +10,7 @@ use super::{App, Page, ROW_PADDING, arrival::Arrival, cover, header, heart};
 use crate::{
     covers::large_version,
     icons::{self, Icon},
+    liking::{self, Goal},
     links::{self, Pointed},
     model::{Album, LIKED_SONGS, LibraryItem, List, Playlist, Show, Track},
     play_button,
@@ -86,6 +87,13 @@ impl App {
         // The heart is in line with the text above it.
         let area = area.with_max_x(area.left() + heart::SIZE);
         if heart::show(ui, Id::unique("save"), area, is_saved, name, true) {
+            if !is_saved {
+                let goal = match &item {
+                    LibraryItem::Album(_) => Goal::Albums,
+                    LibraryItem::Show(_) => Goal::Podcasts,
+                };
+                liking::send_heart(ui.ctx(), goal);
+            }
             self.save_item(item, !is_saved);
         }
     }

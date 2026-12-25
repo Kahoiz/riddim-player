@@ -49,7 +49,7 @@ use crate::{
     covers::{self, Covers},
     folder_page, found,
     icons::{self, Icon},
-    liking,
+    liking::{self, Goal},
     links::{self, Pointed},
     model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Show, Track},
     motion::{Entrance, Way},
@@ -1058,7 +1058,7 @@ impl App {
             SongClick::Open(list) => self.open_from_here(Page::Songs(list)),
             SongClick::Rate(rating) => self.rate(&song, rating),
             SongClick::Like(true) => {
-                liking::send_heart(context);
+                liking::send_heart(context, Goal::LikedSongs);
                 self.like(track, true);
             }
             SongClick::Like(false) => {
@@ -3692,6 +3692,37 @@ mod tests {
         assert!(hops[..25].iter().all(|hop| !hop), "it is on its way");
         assert!(hops[35..60].iter().any(|hop| *hop));
         assert!(!hops[89]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_saved_podcast_makes_only_its_own_tab_hop() {
+        let root = std::env::temp_dir().join(format!("riddim-hop-{}", std::process::id()));
+        let mut window = Window::open(&Store::open(root.clone()).unwrap());
+        let show = Show {
+            uri: "spotify:show:s".into(),
+            ..Show::default()
+        };
+        window.app.open(Page::Songs(List {
+            uri: show.uri.clone(),
+            name: "The Show".into(),
+        }));
+        window.app.opened_shows.insert(show.uri.clone(), show);
+        window.settle();
+        let size = vec2(heart::SIZE, list_page::FACT_HEIGHT);
+        let heart = window.drawn(size)[0].center();
+        let still = ["Podcasts", "Albums", "Playlists"].map(|tab| (tab, window.find(tab)));
+        for is_saving in [true, false] {
+            window.click(heart);
+            let mut hopped = [false; 3];
+            for _ in 0..90 {
+                window.draw(Vec::new());
+                for (hopped, (tab, place)) in hopped.iter_mut().zip(&still) {
+                    *hopped |= window.find(tab) != *place;
+                }
+            }
+            assert_eq!(hopped, [is_saving, false, false]);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

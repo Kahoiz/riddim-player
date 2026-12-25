@@ -5,10 +5,13 @@ use eframe::egui::{CursorIcon, Id, Rect, Role, Sense, Ui, WidgetInfo};
 
 use crate::{
     icons::{self, Icon},
+    motion,
     widgets::{accent, paint_focus},
 };
 
 pub(super) const SIZE: f32 = 14.0;
+/// What it grows by halfway through a beat, and shrinks by when taken away.
+const BEAT: f32 = 7.0;
 
 /// What a click does to a song.
 pub(super) fn name(is_liked: bool) -> &'static str {
@@ -41,11 +44,17 @@ pub(super) fn show(
         } else {
             ui.visuals().weak_text_color()
         };
-        icons::paint(ui.painter(), Icon::Heart(is_liked), area, SIZE, color);
+        let beat = BEAT * motion::beat(ui.ctx(), id);
+        let size = if is_liked { SIZE + beat } else { SIZE - beat };
+        icons::paint(ui.painter(), Icon::Heart(is_liked), area, size, color);
     }
     paint_focus(ui, &response);
     let response = response.on_hover_text(name);
     // Taking a song away moves the next one under the pointer, which the second
     // half of a double click must not take away too.
-    response.clicked() && !response.double_clicked() && !response.triple_clicked()
+    let is_pressed = response.clicked() && !response.double_clicked() && !response.triple_clicked();
+    if is_pressed {
+        motion::start_beat(ui.ctx(), id);
+    }
+    is_pressed
 }
