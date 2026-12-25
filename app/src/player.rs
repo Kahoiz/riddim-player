@@ -1458,7 +1458,7 @@ mod restart_tests {
         put_soloist(&stand_in.directory, 1, &needs_key);
         let (commands, wanted, events) = start(&stand_in);
         told_of_key(&events, false).await;
-        told_of(&events, "Paste it under Options").await;
+        told_of(&events, "API key in Options").await;
 
         wanted.send_modify(|wanted| wanted.new_key = ApiKey::read("secret"));
         let mut first = stand_in.connection().await;
