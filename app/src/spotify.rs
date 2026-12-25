@@ -404,16 +404,17 @@ impl Spotify {
         Ok(items.into_iter().map(|item| item.uri).collect())
     }
 
-    pub async fn set_liked(&self, song: &str, liked: bool) -> Result<()> {
+    /// A song, an album or a podcast.
+    pub async fn set_saved(&self, uri: &str, saved: bool) -> Result<()> {
         let session = self.session().await?;
         let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let request = WriteRequest {
             username: session.username(),
-            set: SAVED_SET.into(),
+            set: set_with(uri).into(),
             items: vec![CollectionItem {
-                uri: song.to_owned(),
+                uri: uri.to_owned(),
                 added_at: since_1970.as_secs().try_into()?,
-                is_removed: !liked,
+                is_removed: !saved,
             }],
             client_update_id: format!("{:016x}", fastrand::u64(..)),
         };
@@ -426,7 +427,7 @@ impl Spotify {
                 Some(&request.encode_to_vec()),
             )
             .await
-            .context("changing your liked songs")?;
+            .context("changing what you saved")?;
         Ok(())
     }
 
@@ -1021,6 +1022,14 @@ fn is_track(uri: &str) -> bool {
 
 pub fn is_album(uri: &str) -> bool {
     uri.starts_with("spotify:album:")
+}
+
+fn set_with(uri: &str) -> &'static str {
+    if is_show(uri) {
+        FOLLOWED_SHOWS_SET
+    } else {
+        SAVED_SET
+    }
 }
 
 pub fn is_show(uri: &str) -> bool {

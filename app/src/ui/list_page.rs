@@ -6,22 +6,24 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-use super::{App, Page, ROW_PADDING, arrival::Arrival, cover, header};
+use super::{App, Page, ROW_PADDING, arrival::Arrival, cover, header, heart};
 use crate::{
     covers::large_version,
     icons::{self, Icon},
     links::{self, Pointed},
-    model::{Album, LIKED_SONGS, List, Playlist, Show, Track},
+    model::{Album, LIKED_SONGS, LibraryItem, List, Playlist, Show, Track},
     play_button,
     spotify::{is_album, is_show},
     widgets::{accent, is_fully_shown, one_line, paint_cover, quarters},
+    worker::Request,
 };
 
 pub(super) const COVER_SIZE: f32 = 140.0;
 const NAME_HEIGHT: f32 = 36.0;
-const FACT_HEIGHT: f32 = 22.0;
+pub(super) const FACT_HEIGHT: f32 = 22.0;
 const FACT_SIZE: f32 = 13.0;
 const HEART_SIZE: f32 = 56.0;
+const SAVE_WIDTH: f32 = 22.0;
 
 impl App {
     pub(super) fn list_heading(&mut self, ui: &mut Ui, list: &List) {
@@ -62,8 +64,46 @@ impl App {
             facts.push(self.summary());
         }
         let facts = RichText::new(facts.join(" · ")).size(FACT_SIZE).weak();
-        one_line(ui, line(NAME_HEIGHT, FACT_HEIGHT), facts);
+        let mut facts_area = line(NAME_HEIGHT, FACT_HEIGHT);
+        if is_album(&list.uri) || is_show(&list.uri) {
+            let (button, rest) = facts_area.split_left_right_at_x(left + SAVE_WIDTH);
+            self.save_button(ui, &list.uri, button);
+            facts_area = rest;
+        }
+        one_line(ui, facts_area, facts);
         self.featured_artists(ui, list, line(NAME_HEIGHT + FACT_HEIGHT, FACT_HEIGHT));
+    }
+
+    /// Not there until it is known what would be saved.
+    fn save_button(&mut self, ui: &Ui, uri: &str, area: Rect) {
+        let is_saved = self.collection.album(uri).is_some() || self.collection.show(uri).is_some();
+        let album = self.known_album(uri).cloned().map(LibraryItem::Album);
+        let show = || self.known_show(uri).cloned().map(LibraryItem::Show);
+        let Some(item) = album.or_else(show) else {
+            return;
+        };
+        let name = if is_saved { "Remove" } else { "Save" };
+        // The heart is in line with the text above it.
+        let area = area.with_max_x(area.left() + heart::SIZE);
+        if heart::show(ui, Id::unique("save"), area, is_saved, name, true) {
+            self.save_item(item, !is_saved);
+        }
+    }
+
+    fn save_item(&mut self, item: LibraryItem, saved: bool) {
+        self.collection.save_item(&item, saved);
+        if !saved {
+            // Its page still shows it.
+            match item.clone() {
+                LibraryItem::Album(album) => {
+                    self.opened_albums.insert(album.uri.clone(), album);
+                }
+                LibraryItem::Show(show) => {
+                    self.opened_shows.insert(show.uri.clone(), show);
+                }
+            }
+        }
+        self.request(Request::Save { item, saved });
     }
 
     fn known_album(&self, uri: &str) -> Option<&Album> {

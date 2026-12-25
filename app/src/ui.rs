@@ -1521,7 +1521,15 @@ fn stars_and_heart(
     let stars_id = song.with("stars");
     let stars = stars::show(ui, stars_id, columns.stars, look.rating, is_pointed_at);
     let heart_id = song.with("heart");
-    if heart::show(ui, heart_id, columns.heart, look.is_liked, is_pointed_at) {
+    let name = heart::name(look.is_liked);
+    if heart::show(
+        ui,
+        heart_id,
+        columns.heart,
+        look.is_liked,
+        name,
+        is_pointed_at,
+    ) {
         return Some(SongClick::Like(!look.is_liked));
     }
     stars.map(|click| match click {
@@ -1588,7 +1596,7 @@ mod tests {
     use crate::{
         collection::Click,
         lyrics::{Line, Lyrics},
-        model::{Artist, Links, Release, ReleaseDate},
+        model::{Artist, LibraryItem, Links, Release, ReleaseDate},
         player::Upcoming,
         queue::Queued,
         ratings::STARS,
@@ -2135,6 +2143,68 @@ mod tests {
         window.settle();
         assert!(window.find("Blue").is_some());
         assert_eq!(window.find("Hit"), Some(place), "it stays where it was");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_heart_saves_an_album_or_a_podcast_and_takes_it_away() {
+        let root = std::env::temp_dir().join(format!("riddim-save-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, events) = listen(&mut window.app);
+        let mut saved = move || -> Vec<(LibraryItem, bool)> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Save { item, saved } => Some((item, saved)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let album = Album {
+            uri: "spotify:album:a".into(),
+            ..Album::default()
+        };
+        let show = Show {
+            uri: "spotify:show:s".into(),
+            ..Show::default()
+        };
+        for (uri, known, item) in [
+            (
+                &album.uri,
+                Event::Album(album.clone()),
+                LibraryItem::Album(album.clone()),
+            ),
+            (
+                &show.uri,
+                Event::Show(show.clone()),
+                LibraryItem::Show(show.clone()),
+            ),
+        ] {
+            let is_there = |window: &Window| {
+                let collection = &window.app.collection;
+                collection.album(uri).is_some() || collection.show(uri).is_some()
+            };
+            window.app.open(Page::Songs(List {
+                uri: uri.to_owned(),
+                name: "Name".into(),
+            }));
+            window.settle();
+            let size = vec2(heart::SIZE, list_page::FACT_HEIGHT);
+            assert_eq!(window.drawn(size), [], "nothing is known yet");
+            events.send(known).unwrap();
+            window.settle();
+            let heart = window.drawn(size)[0].center();
+            window.click(heart);
+            window.settle();
+            assert!(is_there(&window));
+            assert_eq!(saved(), [(item.clone(), true)]);
+
+            window.click(heart);
+            window.settle();
+            assert!(!is_there(&window));
+            assert_eq!(saved(), [(item, false)]);
+            assert_eq!(window.drawn(size)[0].center(), heart, "it can be undone");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

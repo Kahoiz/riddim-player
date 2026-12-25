@@ -51,6 +51,13 @@ pub struct Show {
     pub large_cover: Option<String>,
 }
 
+/// What can be saved besides songs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LibraryItem {
+    Album(Album),
+    Show(Show),
+}
+
 /// As exact as Spotify knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ReleaseDate {

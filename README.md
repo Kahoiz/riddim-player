@@ -23,7 +23,8 @@ Rust.
 - **Search** for songs, artists, albums, playlists and podcasts
 - **Podcasts** you follow in a tab of their own, with all their episodes
 - **A side panel** that folds away
-- **Liked songs**: add and remove them with the heart on a song, or drag them there
+- **Liked songs**: add and remove them with the heart on a song, or drag them there.
+  The heart on an album or a podcast saves it
 - **Playlists**: create them, and add songs by dragging. They are real Spotify
   playlists, so they show up in Spotify's own apps too
 - **Sound**: up to lossless, evened out volume, a choice of device, exclusive

@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     folders::{Folder, Folders},
     icons::{self, Icon},
-    model::{Album, List, Playlist, Show, Track},
+    model::{Album, LibraryItem, List, Playlist, Show, Track},
     selection::{Pick, Selection},
     spotify::{FOUND_OF_EACH, is_episode},
     store::Store,
     unfolding::Unfolding,
     widgets::{accent, pressed},
-    worker::{ALBUMS, PLAYLISTS, SHOWS},
+    worker::{ALBUMS, PLAYLISTS, SHOWS, with_saved},
 };
 
 const FOLDERS: &str = "folders";
@@ -171,6 +171,20 @@ impl Collection {
 
     pub fn set_shows(&mut self, shows: Vec<Show>) {
         self.shows = shows;
+    }
+
+    /// Shown at once. The worker tells what Spotify made of it.
+    pub fn save_item(&mut self, item: &LibraryItem, saved: bool) {
+        match item {
+            LibraryItem::Album(album) => {
+                let albums = std::mem::take(&mut self.albums);
+                self.albums = with_saved(albums, album, saved, |album| &album.uri);
+            }
+            LibraryItem::Show(show) => {
+                let shows = std::mem::take(&mut self.shows);
+                self.shows = with_saved(shows, show, saved, |show| &show.uri);
+            }
+        }
     }
 
     pub fn tab(&self) -> Tab {
