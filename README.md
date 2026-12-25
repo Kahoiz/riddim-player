@@ -115,26 +115,14 @@ and offers to restart.
 
 ## Soloist
 
-[Soloist](https://developer.spotify.com/documentation/soloist) is Spotify's own
-player without a window. Spotify does not let Riddim play songs by itself, so it
-starts Soloist hidden, tells it what to play, and stops it when you close Riddim.
+[Soloist](https://developer.spotify.com/documentation/soloist) is Spotify's own player
+without a window. Riddim runs it hidden to make the sound.
 
-- **Download**: Spotify does not allow passing Soloist on, so it is not in this
-  repository. Riddim gets it from Spotify the first time it starts. If that fails,
-  it tries again every minute.
-- **API key**: everyone needs one of their own; do not share it. Riddim hands it to
-  Soloist, which keeps it on your computer. Paste a new one to replace it.
-- **Device list**: you choose "Riddim" in the Spotify app once, on a phone or a
-  computer, which signs Soloist in to your account. Riddim does not need the app
-  after that.
-- **Song cache**: Soloist keeps songs you play, so that they need not be downloaded
-  again. That takes up to 2 GB, or what you choose under Options.
-- **It expires**: a Soloist stops working 90 days after Spotify built it. After 60
-  days Riddim downloads a newer one while you listen, and switches to it at the next
-  start. If yours has expired already, it is replaced when Riddim starts. Your key
-  and sign-in are kept.
-
-The options page shows which version you have, and whether your key is saved.
+- **Download**: automatic, from Spotify, at the first start
+- **API key**: your own, kept on your computer; do not share it
+- **Sign-in**: choose "Riddim" once in the device list of the Spotify app
+- **Song cache**: 2 GB, or what you choose under Options
+- **Expiry**: 90 days after Spotify built it; Riddim replaces it by itself
 
 ## How it works
 
