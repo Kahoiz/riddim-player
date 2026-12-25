@@ -1,4 +1,4 @@
-//! The user's albums, playlists and folders, and what can be done with them.
+//! The user's albums, podcasts, playlists and folders, and what can be done with them.
 //! The sidebar and the folder page show it and report clicks back.
 
 use std::{
@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     folders::{Folder, Folders},
     icons::{self, Icon},
-    model::{Album, List, Playlist, Track},
+    model::{Album, LibraryItem, List, Playlist, Show, Track},
     selection::{Pick, Selection},
-    spotify::FOUND_OF_EACH,
+    spotify::{FOUND_OF_EACH, is_episode},
     store::Store,
     unfolding::Unfolding,
     widgets::{accent, pressed},
-    worker::{ALBUMS, PLAYLISTS},
+    worker::{ALBUMS, PLAYLISTS, SHOWS, with_saved},
 };
 
 const FOLDERS: &str = "folders";
@@ -58,6 +58,7 @@ pub enum Tab {
     #[default]
     Playlists,
     Albums,
+    Podcasts,
 }
 
 pub enum Click {
@@ -132,6 +133,7 @@ pub struct Collection {
     store: Store,
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
+    shows: Vec<Show>,
     folders: Folders,
     selection: Selection,
     tab: Tab,
@@ -147,6 +149,7 @@ impl Collection {
         Ok(Self {
             playlists: store.read(PLAYLISTS).unwrap_or_default(),
             albums: store.read(ALBUMS).unwrap_or_default(),
+            shows: store.read(SHOWS).unwrap_or_default(),
             folders: store.read_own(FOLDERS)?.unwrap_or_default(),
             selection: Selection::default(),
             tab: store.read(TAB).unwrap_or_default(),
@@ -166,6 +169,34 @@ impl Collection {
         self.albums = albums;
     }
 
+    pub fn set_shows(&mut self, shows: Vec<Show>) {
+        self.shows = shows;
+    }
+
+    /// A folder or a new playlist.
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some() || self.new_playlist.is_some()
+    }
+
+    pub fn stop_naming(&mut self) {
+        self.naming = None;
+        self.new_playlist = None;
+    }
+
+    /// Shown at once. The worker tells what Spotify made of it.
+    pub fn save_item(&mut self, item: &LibraryItem, saved: bool) {
+        match item {
+            LibraryItem::Album(album) => {
+                let albums = std::mem::take(&mut self.albums);
+                self.albums = with_saved(albums, album, saved, |album| &album.uri);
+            }
+            LibraryItem::Show(show) => {
+                let shows = std::mem::take(&mut self.shows);
+                self.shows = with_saved(shows, show, saved, |show| &show.uri);
+            }
+        }
+    }
+
     pub fn tab(&self) -> Tab {
         self.tab
     }
@@ -180,7 +211,7 @@ impl Collection {
 
     /// Without those the user no longer has in Spotify.
     pub fn playlists_in(&self, folder: &Folder) -> Vec<&Playlist> {
-        let playlist = |uri: &String| self.playlists.iter().find(|it| it.uri == *uri);
+        let playlist = |uri: &String| self.playlist(uri);
         folder.items.iter().filter_map(playlist).collect()
     }
 
@@ -188,9 +219,23 @@ impl Collection {
         &self.albums
     }
 
+    /// One of the user's.
+    pub fn playlist(&self, uri: &str) -> Option<&Playlist> {
+        self.playlists.iter().find(|playlist| playlist.uri == uri)
+    }
+
     /// One the user has saved.
     pub fn album(&self, uri: &str) -> Option<&Album> {
         self.albums.iter().find(|album| album.uri == uri)
+    }
+
+    pub fn shows(&self) -> &[Show] {
+        &self.shows
+    }
+
+    /// One the user follows.
+    pub fn show(&self, uri: &str) -> Option<&Show> {
+        self.shows.iter().find(|show| show.uri == uri)
     }
 
     /// The user has opened it, or holds a song over it.
@@ -540,9 +585,12 @@ pub fn held_beside<T: Send + Sync + 'static>(ui: &Ui, area: Rect) -> Option<(Arc
     Some((dragged, side))
 }
 
-/// The song being dropped on `response`.
+/// The song being dropped on `response`. Playlists take no episodes.
 pub fn dropped_song(ui: &Ui, response: &Response) -> Option<Track> {
-    response.dnd_hover_payload::<DraggedSong>()?;
+    let held = response.dnd_hover_payload::<DraggedSong>()?;
+    if is_episode(&held.song.uri) {
+        return None;
+    }
     paint_drop_target(ui, response.rect);
     let dragged = response.dnd_release_payload::<DraggedSong>()?;
     Some(dragged.song.clone())

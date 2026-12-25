@@ -17,7 +17,7 @@ use crate::{
     themes::{Accent, Theme},
     tone::{self, Tone},
     tone_graph,
-    vinyl::{Finish, Place, VinylColor},
+    vinyl::{Finish, LabelPicture, Place, VinylColor},
     widgets::{accent, paint_focus, pressed},
     worker::Request,
 };
@@ -334,7 +334,16 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
     if chosen.record == Place::Off {
         return;
     }
-    on_or_off(ui, "Random per album", &mut chosen.random_vinyl);
+    let pictures = [
+        (LabelPicture::Album, "Album"),
+        (LabelPicture::Playlist, "Playlist"),
+    ];
+    choice(ui, "Picture", &mut chosen.label, &pictures);
+    let random = match chosen.label {
+        LabelPicture::Album => "Random per album",
+        LabelPicture::Playlist => "Random per playlist",
+    };
+    on_or_off(ui, random, &mut chosen.random_vinyl);
     if chosen.random_vinyl {
         return;
     }

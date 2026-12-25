@@ -9,7 +9,7 @@ use std::{collections::VecDeque, mem};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::Track;
+use crate::{model::Track, spotify::is_episode};
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -210,6 +210,11 @@ impl Queue {
         self.playing_queued.as_ref().map(|queued| &queued.song)
     }
 
+    /// The current song is from the list, and not queued by the user.
+    pub fn plays_from_list(&self) -> bool {
+        self.playing_queued.is_none() && self.current().is_some()
+    }
+
     /// In front of the queued song `before`, or last for `None`.
     pub fn add(&mut self, song: Track, before: Option<u64>) {
         self.last_id += 1;
@@ -318,9 +323,21 @@ impl Queue {
             return None;
         }
         let next = self.song_of(self.what_is_next()?)?.to_owned();
+        if is_episode(&next) {
+            // Soloist takes only songs. `ended` goes on with it.
+            return None;
+        }
         self.handed_over = true;
         self.awaiting = false;
         Some(Action::AddToQueue(next))
+    }
+
+    /// Called when the current song has ended and Soloist has no other.
+    pub fn ended(&mut self) -> Option<Action> {
+        if self.handed_over || self.awaiting {
+            return None;
+        }
+        self.play(self.what_is_next()?)
     }
 
     /// Soloist has the current song as the next one too.
@@ -619,6 +636,26 @@ mod tests {
         assert_eq!(queue.reported("elsewhere"), None);
         assert_eq!(queue.reported("a"), None);
         assert_eq!(queue.current(), None);
+    }
+
+    #[test]
+    fn an_episode_waits_until_the_one_before_it_has_ended() {
+        let (first, second) = ("spotify:episode:1", "spotify:episode:2");
+        let mut queue = playing(&["a", first, second], 0);
+        assert_eq!(queue.hand_over(), None);
+        assert_eq!(queue.ended(), play(first));
+        assert_eq!(queue.ended(), None, "it has yet to begin");
+        assert_eq!(queue.reported("a"), None, "Soloist goes back to its start");
+        assert_eq!(queue.reported(first), None);
+        assert_eq!(queue.hand_over(), None);
+        assert_eq!(queue.ended(), play(second));
+        assert_eq!(queue.reported(second), None);
+        assert_eq!(queue.ended(), None, "it was the last one");
+        assert_eq!(queue.current(), Some(second));
+
+        let mut queue = playing(&[first, "b"], 0);
+        assert_eq!(queue.hand_over(), Some(Action::AddToQueue("b".into())));
+        assert_eq!(queue.ended(), None, "Soloist goes on by itself");
     }
 
     #[test]

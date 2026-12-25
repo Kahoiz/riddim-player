@@ -96,7 +96,7 @@ impl App {
     fn play_list(&mut self, list: String) {
         self.first_click = None;
         let songs = self.saved_tracks(&list);
-        self.play_songs(songs.clone(), 0);
+        self.play_songs(&list, songs.clone(), 0);
         self.request(Request::List(list.clone()));
         self.awaited = Some(Awaited {
             list,
@@ -117,7 +117,7 @@ impl App {
             // The saved copy comes first. An empty list has none.
             self.awaited = Some(awaited).filter(|awaited| !awaited.playing.is_empty());
         } else if awaited.playing.is_empty() || awaited.since.elapsed() < JUST_STARTED {
-            self.play_songs(songs.to_vec(), 0);
+            self.play_songs(list, songs.to_vec(), 0);
         }
     }
 }

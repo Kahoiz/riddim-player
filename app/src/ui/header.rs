@@ -4,11 +4,11 @@
 use std::time::Instant;
 
 use eframe::egui::{
-    Align, Color32, Frame, Id, Key, KeyboardShortcut, Label, Layout, Modifiers, Rect, RichText,
-    Sense, TextEdit, Ui, UiBuilder, lerp, vec2,
+    Align, Align2, Color32, FontId, Frame, Id, Key, KeyboardShortcut, Label, Layout, Modifiers,
+    Rect, RichText, Sense, TextEdit, Ui, UiBuilder, lerp, vec2,
 };
 
-use super::{App, Page, SEARCH, TYPING_PAUSE, divider};
+use super::{App, Page, TYPING_PAUSE, divider, is_search};
 use crate::{
     icons::{self, Icon},
     sidebar::select_all,
@@ -20,6 +20,7 @@ const SEARCH_WIDTH: f32 = 320.0;
 /// For the name or the cover, next to an open search in a small window.
 const LEAST_NAME_WIDTH: f32 = 160.0;
 const LONGEST_SEARCH: usize = 200;
+const SHORTCUT_SIZE: f32 = 12.0;
 const SEARCH_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 
 /// The page draws its name in the same row. Gives where that has to end.
@@ -60,26 +61,41 @@ impl App {
     fn search_button(&mut self, ui: &mut Ui) {
         let field = Id::unique("search");
         let is_focused = ui.memory(|memory| memory.has_focus(field));
-        let has_results = matches!(&self.page, Page::Songs(list) if list.uri.starts_with(SEARCH));
+        let has_results = matches!(&self.page, Page::Songs(list) if is_search(&list.uri));
         let was_open = is_focused || has_results || self.search.due.is_some();
 
         let opened = ui
             .ctx()
             .animate_bool_responsive(Id::unique("search opens"), was_open);
+        let shortcut = ui.painter().layout_no_wrap(
+            ui.ctx().format_shortcut(&SEARCH_SHORTCUT),
+            FontId::proportional(SHORTCUT_SIZE),
+            ui.visuals().weak_text_color(),
+        );
+        let closed_width = HEIGHT + shortcut.size().x;
         let room = ui.available_width() - LEAST_NAME_WIDTH;
-        let width = lerp(HEIGHT..=SEARCH_WIDTH.min(room).max(HEIGHT), opened);
+        let width = lerp(
+            closed_width..=SEARCH_WIDTH.min(room).max(closed_width),
+            opened,
+        );
         let (area, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
         let background = ui.visuals().text_edit_bg_color().gamma_multiply(opened);
         let corners = ui.visuals().widgets.inactive.corner_radius;
         ui.painter().rect_filled(area, corners, background);
 
-        let shortcut = ui.ctx().format_shortcut(&SEARCH_SHORTCUT);
         let (button, text) = area.split_left_right_at_x(area.left() + HEIGHT);
         let mut button = ui.new_child(UiBuilder::new().max_rect(button));
-        let name = format!("Search  {shortcut}");
-        let button = icons::toggle_response(&mut button, Icon::Search, 16.0, &name, was_open);
+        let button = icons::toggle_response(&mut button, Icon::Search, 16.0, "Search", was_open);
         // Not when it goes down: a click ends with the text field losing the focus.
-        let is_clicked = button.clicked();
+        let mut is_clicked = button.clicked();
+        if !was_open {
+            let place = Align2::LEFT_CENTER.anchor_size(text.left_center(), shortcut.size());
+            let color = ui.visuals().weak_text_color();
+            ui.painter().galley(place.min, shortcut, color);
+            is_clicked |= ui
+                .interact(text, field.with("shortcut"), Sense::click())
+                .clicked();
+        }
         let is_called = ui.input_mut(|input| input.consume_shortcut(&SEARCH_SHORTCUT));
         let is_closed = is_clicked && was_open;
         let is_opened = is_called || (is_clicked && !was_open);

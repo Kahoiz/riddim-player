@@ -8,6 +8,7 @@ use super::{App, COVER_SIZE, ROW_PADDING};
 use crate::{
     icons::{self, Icon},
     model::List,
+    spotify::is_show,
     stars,
     widgets::{accent, pressed},
 };
@@ -79,13 +80,19 @@ impl App {
         let columns = Columns::of(area, is_compact);
         let weak = ui.visuals().weak_text_color();
         let font = FontId::proportional(NAME_SIZE);
+        let are_episodes = is_show(&list.uri);
+        let (songs, album) = if are_episodes {
+            ("Episodes", "Released")
+        } else {
+            (songs, "Album")
+        };
         for (name, place, align) in [
             (
                 songs,
                 area.left_center() + vec2(ROW_PADDING, 0.0),
                 Align2::LEFT_CENTER,
             ),
-            ("Album", columns.album.left_center(), Align2::LEFT_CENTER),
+            (album, columns.album.left_center(), Align2::LEFT_CENTER),
             (
                 "Time",
                 columns.duration.right_center(),
@@ -97,11 +104,15 @@ impl App {
         if is_compact {
             let place = columns.artists.left_center();
             let painter = ui.painter();
-            painter.text(place, Align2::LEFT_CENTER, "Artist", font.clone(), weak);
+            let artist = if are_episodes { "Podcast" } else { "Artist" };
+            painter.text(place, Align2::LEFT_CENTER, artist, font.clone(), weak);
         }
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
         ui.painter().hline(area.x_range(), area.bottom(), line);
 
+        if are_episodes {
+            return;
+        }
         // Search results are already in order of how well they fit.
         let can_be_sorted = self.search.before.is_none();
         let is_sorted = can_be_sorted && self.ratings.sorts(&list.uri);

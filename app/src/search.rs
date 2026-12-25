@@ -9,7 +9,7 @@ use serde::{
 };
 use serde_json::{Value, json};
 
-use crate::model::{Album, Artist, Found, Playlist};
+use crate::model::{Album, Artist, Found, Playlist, Show};
 
 pub const ADDRESS: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 const STORED_QUERY: &str = "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc";
@@ -49,6 +49,7 @@ pub fn read(answer: &[u8]) -> Result<Found> {
         artists: results.artists.known().map(Artist::from).collect(),
         albums: results.albums.known().map(Album::from).collect(),
         playlists: results.playlists.known().map(Playlist::from).collect(),
+        shows: results.podcasts.known().map(Show::from).collect(),
     })
 }
 
@@ -77,6 +78,7 @@ struct Results {
     #[serde(rename = "albumsV2")]
     albums: Items<FoundAlbum>,
     playlists: Items<FoundPlaylist>,
+    podcasts: Items<FoundShow>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +154,15 @@ struct FoundPlaylist {
     images: Option<Pictures>,
     #[serde(rename = "ownerV2")]
     owner: Option<Item<Profile>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FoundShow {
+    uri: String,
+    name: String,
+    publisher: Option<Profile>,
+    cover_art: Option<Picture>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +260,20 @@ impl From<FoundPlaylist> for Playlist {
     }
 }
 
+impl From<FoundShow> for Show {
+    fn from(show: FoundShow) -> Self {
+        let picture = show.cover_art.as_ref();
+        let publisher = show.publisher.map(|publisher| publisher.name);
+        Self {
+            uri: show.uri,
+            name: show.name,
+            publisher: publisher.unwrap_or_default(),
+            cover: picture.and_then(|picture| picture.cover(SMALL)),
+            large_cover: picture.and_then(|picture| picture.cover(LARGE)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +290,16 @@ mod tests {
             "artists": { "items": artists, "totalCount": 190 },
             "albumsV2": { "items": albums },
             "playlists": { "items": playlists },
+            "podcasts": { "items": [
+                { "data": { "__typename": "NotFound" } },
+                { "data": {
+                    "uri": "spotify:show:a",
+                    "name": "Kind of a Show",
+                    "publisher": { "name": "Ella" },
+                    "coverArt": { "sources": [picture(LARGE_ID, Some(300)), picture(SMALL_ID, Some(64))] },
+                } },
+                { "data": { "uri": "spotify:show:b", "name": "Bare" } },
+            ] },
             "tracksV2": { "items": [] },
         } } });
         read(answer.to_string().as_bytes()).unwrap()
@@ -309,6 +344,19 @@ mod tests {
         assert_eq!(found.playlists[0].covers, [LARGE_ID]);
         assert_eq!(found.playlists[0].owner.as_deref(), Some("Ella"));
         assert!(!found.playlists[0].editable);
+    }
+
+    #[test]
+    fn podcasts_are_read_with_their_publishers() {
+        let shows = found(json!([]), json!([]), json!([])).shows;
+        assert_eq!(shows.len(), 2);
+        assert_eq!(
+            (shows[0].name.as_str(), shows[0].publisher.as_str()),
+            ("Kind of a Show", "Ella")
+        );
+        assert_eq!(shows[0].cover.as_deref(), Some(SMALL_ID));
+        assert_eq!(shows[0].large_cover.as_deref(), Some(LARGE_ID));
+        assert_eq!((shows[1].publisher.as_str(), &shows[1].cover), ("", &None));
     }
 
     #[test]

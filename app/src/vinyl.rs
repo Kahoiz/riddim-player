@@ -1,8 +1,10 @@
-//! The playing song as a record, with its cover as the label.
+//! The playing song as a record, with its cover or that of its playlist as the
+//! label.
 
+mod heart;
 mod surface;
 
-use std::{f32::consts::TAU, time::Duration};
+use std::{f32::consts::TAU, ops::Range, time::Duration};
 
 use eframe::egui::{
     Color32, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureFilter, TextureHandle, TextureId,
@@ -11,7 +13,7 @@ use eframe::egui::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::Track;
+use crate::{model::Track, widgets::accent};
 
 pub use surface::{Finish, Look, VinylColor};
 
@@ -32,6 +34,10 @@ const GAPS: [f32; 3] = [0.75, 0.83, 0.91];
 
 /// In points, however large the record is.
 const GROOVE_DISTANCE: f32 = 2.4;
+/// Of what is drawn as round.
+const CORNERS: u32 = 96;
+/// Where the covers of a collage lie, counted as `Record::quarter_ring` does.
+const QUARTERS: [u32; 4] = [2, 3, 1, 0];
 const NO_COVER: Color32 = Color32::from_gray(38);
 /// The small record would flicker as it turns without the mipmaps.
 const SURFACE: TextureOptions = TextureOptions {
@@ -50,24 +56,43 @@ pub enum Place {
     Off,
 }
 
+/// What is on the label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum LabelPicture {
+    #[default]
+    Album,
+    /// So that the record stays the same from song to song. Songs from no
+    /// playlist have the cover of their album.
+    Playlist,
+}
+
+/// `None` is for a picture that is missing.
+pub enum Label {
+    Picture(Option<TextureId>),
+    /// In the order they are read.
+    Collage([Option<TextureId>; 4]),
+}
+
 #[derive(Default)]
 pub struct Vinyl {
     /// How far the record has turned.
     angle: f32,
     surface: Option<(Look, TextureHandle)>,
-    /// A random look, and the song it was first for.
-    rolled: Option<(Track, Look)>,
+    /// In the colour it was made for.
+    heart: Option<(Color32, TextureHandle)>,
+    rolled: Option<Rolled>,
+}
+
+/// A random look, and what it was first for.
+struct Rolled {
+    song: Track,
+    /// If its picture is on the label.
+    playlist: Option<String>,
+    look: Look,
 }
 
 impl Vinyl {
-    pub fn show(
-        &mut self,
-        ui: &Ui,
-        area: Rect,
-        look: Look,
-        cover: Option<TextureId>,
-        playing: bool,
-    ) {
+    pub fn show(&mut self, ui: &Ui, area: Rect, look: Look, label: &Label, playing: bool) {
         let speed =
             ui.ctx()
                 .animate_bool_with_time(Id::unique("vinyl"), playing, SECONDS_TO_FULL_SPEED);
@@ -83,20 +108,42 @@ impl Vinyl {
             radius: area.size().min_elem() / 2.0,
             angle: self.angle,
         };
-        record.paint(ui.painter(), look, surface, cover);
+        record.paint(ui.painter(), look, surface, label);
     }
 
     /// The same for every song on an album, until one from another album plays.
-    pub fn random_look(&mut self, song: &Track) -> Look {
+    /// Of a playlist when its picture is on the label.
+    pub fn random_look(&mut self, song: &Track, playlist: Option<&str>) -> Look {
         let last = self.rolled.as_ref();
-        if let Some((rolled_for, look)) = last
-            && song.is_on_album_of(rolled_for)
+        if let Some(rolled) = last
+            && rolled.playlist.as_deref() == playlist
+            && (playlist.is_some() || song.is_on_album_of(&rolled.song))
         {
-            return *look;
+            return rolled.look;
         }
-        let look = Look::random_other_than(last.map(|(_, look)| *look));
-        self.rolled = Some((song.clone(), look));
+        let look = Look::random_other_than(last.map(|rolled| rolled.look));
+        self.rolled = Some(Rolled {
+            song: song.clone(),
+            playlist: playlist.map(str::to_owned),
+            look,
+        });
         look
+    }
+
+    /// For the label while Liked Songs plays.
+    pub fn heart(&mut self, ui: &Ui) -> TextureId {
+        let color = accent(ui);
+        if let Some((made_for, texture)) = &self.heart
+            && *made_for == color
+        {
+            return texture.id();
+        }
+        let texture = ui
+            .ctx()
+            .load_texture("vinyl heart", heart::image(color), SURFACE);
+        let id = texture.id();
+        self.heart = Some((color, texture));
+        id
     }
 
     fn surface(&mut self, ui: &Ui, look: Look) -> TextureId {
@@ -120,7 +167,7 @@ struct Record {
 
 impl Record {
     /// Nothing is painted in the hole, so what is behind the record shows.
-    fn paint(&self, painter: &Painter, look: Look, surface: TextureId, cover: Option<TextureId>) {
+    fn paint(&self, painter: &Painter, look: Look, surface: TextureId, shown: &Label) {
         // Its width is outside of its radius.
         let circle = |radius: f32, width: f32, color: Color32| {
             painter.circle_stroke(self.center, radius, Stroke::new(width, color));
@@ -136,11 +183,25 @@ impl Record {
                 painter.add(self.shine(direction, look.shine()));
             }
         }
-        match cover {
-            Some(cover) => {
-                painter.add(self.ring((hole, label), label, cover));
+        let covers = match shown {
+            Label::Picture(cover) => std::slice::from_ref(cover),
+            Label::Collage(covers) => covers.as_slice(),
+        };
+        if covers.contains(&None) {
+            circle(hole, label - hole, NO_COVER);
+        }
+        match shown {
+            Label::Picture(Some(cover)) => {
+                painter.add(self.ring((hole, label), label, *cover));
             }
-            None => circle(hole, label - hole, NO_COVER),
+            Label::Picture(None) => {}
+            Label::Collage(covers) => {
+                for (quarter, cover) in QUARTERS.into_iter().zip(covers) {
+                    if let Some(cover) = cover {
+                        painter.add(self.quarter_ring((hole, label), quarter, *cover));
+                    }
+                }
+            }
         }
         // These hide the hard edges of the pictures.
         circle(edge - 0.5, 1.0, look.groove(0.25));
@@ -179,22 +240,45 @@ impl Record {
     }
 
     /// The part of a round picture between two distances from its middle.
-    fn ring(&self, (inner, outer): (f32, f32), picture_radius: f32, picture: TextureId) -> Shape {
-        const CORNERS: u32 = 96;
+    fn ring(&self, edges: (f32, f32), picture_radius: f32, picture: TextureId) -> Shape {
+        let in_picture = |place: Vec2| pos2(0.5, 0.5) + 0.5 * place / picture_radius;
+        self.part_of_ring(edges, 0..CORNERS, picture, in_picture)
+    }
+
+    /// The same for a picture that fills one quarter, which are counted the way
+    /// the record turns, from the right below.
+    fn quarter_ring(&self, edges: (f32, f32), quarter: u32, picture: TextureId) -> Shape {
+        let corners = CORNERS / 4;
+        let middle = Vec2::angled(TAU * (quarter as f32 + 0.5) / 4.0);
+        let first = pos2(
+            if middle.x > 0.0 { 0.0 } else { 1.0 },
+            if middle.y > 0.0 { 0.0 } else { 1.0 },
+        );
+        let corners = quarter * corners..(quarter + 1) * corners;
+        self.part_of_ring(edges, corners, picture, |place| first + place / edges.1)
+    }
+
+    /// `in_picture` is for places from the middle of a record that has not turned.
+    fn part_of_ring(
+        &self,
+        (inner, outer): (f32, f32),
+        corners: Range<u32>,
+        picture: TextureId,
+        in_picture: impl Fn(Vec2) -> Pos2,
+    ) -> Shape {
         let mut mesh = Mesh::with_texture(picture);
-        for corner in 0..CORNERS {
+        for corner in corners.start..=corners.end {
             let direction = TAU * corner as f32 / CORNERS as f32;
             for distance in [inner, outer] {
-                let in_picture = 0.5 * distance / picture_radius * Vec2::angled(direction);
                 mesh.vertices.push(Vertex {
                     pos: self.center + distance * Vec2::angled(direction + self.angle),
-                    uv: pos2(0.5, 0.5) + in_picture,
+                    uv: in_picture(distance * Vec2::angled(direction)),
                     color: Color32::WHITE,
                 });
             }
         }
-        for corner in 0..CORNERS {
-            let (here, next) = (2 * corner, 2 * ((corner + 1) % CORNERS));
+        for corner in 0..corners.end - corners.start {
+            let (here, next) = (2 * corner, 2 * (corner + 1));
             mesh.add_triangle(here, here + 1, next);
             mesh.add_triangle(here + 1, next, next + 1);
         }
@@ -211,12 +295,12 @@ mod tests {
 
     /// Whether anything is painted at `place` when a record 200 points wide is
     /// around `CENTER`.
-    fn is_painted(place: Pos2, look: Look, cover: Option<TextureId>) -> bool {
+    fn is_painted(place: Pos2, look: Look, label: &Label) -> bool {
         let context = Context::default();
         let mut vinyl = Vinyl::default();
         let mut output = context.run_ui(RawInput::default(), |ui| {
             let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
-            vinyl.show(ui, area, look, cover, false);
+            vinyl.show(ui, area, look, label, false);
         });
         output.textures_delta.clear();
         let shapes = context.tessellate(output.shapes, 1.0);
@@ -260,11 +344,45 @@ mod tests {
         let mut vinyl = Vinyl::default();
         // Often, as a look that comes twice in a row is rare.
         for _ in 0..200 {
-            let first = vinyl.random_look(&song("a", "Hits", Some("one")));
-            assert_eq!(vinyl.random_look(&song("b", "Hits", Some("one"))), first);
-            assert_eq!(vinyl.random_look(&song("b", "Hits", None)), first);
-            let second = vinyl.random_look(&song("c", "Hits", Some("two")));
+            let first = vinyl.random_look(&song("a", "Hits", Some("one")), None);
+            assert_eq!(
+                vinyl.random_look(&song("b", "Hits", Some("one")), None),
+                first
+            );
+            assert_eq!(vinyl.random_look(&song("b", "Hits", None), None), first);
+            let second = vinyl.random_look(&song("c", "Hits", Some("two")), None);
             assert_ne!(second, first, "another album with the same name");
+            let playlist = vinyl.random_look(&song("c", "Hits", Some("two")), Some("mix"));
+            assert_ne!(playlist, second);
+            let other_album = song("a", "Hits", Some("one"));
+            assert_eq!(vinyl.random_look(&other_album, Some("mix")), playlist);
+            assert_ne!(vinyl.random_look(&other_album, Some("new")), playlist);
+        }
+    }
+
+    #[test]
+    fn a_collage_has_each_cover_in_its_quarter() {
+        let record = Record {
+            center: CENTER,
+            radius: 100.0,
+            angle: 0.0,
+        };
+        let places = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+        for (quarter, (x, y)) in QUARTERS.into_iter().zip(places) {
+            let ring = record.quarter_ring((7.0, 60.0), quarter, TextureId::User(1));
+            let Shape::Mesh(mesh) = ring else {
+                panic!("it has no picture");
+            };
+            for vertex in &mesh.vertices {
+                let from_middle = vertex.pos - CENTER;
+                assert!(from_middle.x * x > -0.01 && from_middle.y * y > -0.01);
+                // The corner of the picture at the middle of the record.
+                let corner = pos2(
+                    if x > 0.0 { 0.0 } else { 1.0 },
+                    if y > 0.0 { 0.0 } else { 1.0 },
+                );
+                assert!((corner + from_middle / 60.0 - vertex.uv).length() < 0.01);
+            }
         }
     }
 
@@ -275,11 +393,16 @@ mod tests {
                 finish,
                 ..Look::default()
             };
-            for cover in [None, Some(TextureId::User(1))] {
-                assert!(!is_painted(CENTER + vec2(0.3, 0.2), look, cover));
-                assert!(!is_painted(CENTER + vec2(4.0, 1.0), look, cover));
-                assert!(is_painted(CENTER + vec2(30.0, 1.0), look, cover));
-                assert!(is_painted(CENTER + vec2(80.0, 1.0), look, cover));
+            let cover = Some(TextureId::User(1));
+            for label in [
+                Label::Picture(None),
+                Label::Picture(cover),
+                Label::Collage([None, cover, cover, cover]),
+            ] {
+                assert!(!is_painted(CENTER + vec2(0.3, 0.2), look, &label));
+                assert!(!is_painted(CENTER + vec2(4.0, 1.0), look, &label));
+                assert!(is_painted(CENTER + vec2(-30.0, -1.0), look, &label));
+                assert!(is_painted(CENTER + vec2(80.0, 1.0), look, &label));
             }
         }
     }

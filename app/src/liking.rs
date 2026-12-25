@@ -1,5 +1,5 @@
-//! What there is to see when a song is liked: a heart flies to Liked Songs,
-//! which hops for joy.
+//! What there is to see when something is liked or saved: a heart flies to where
+//! it is from now on, which hops for joy.
 
 use std::f32::consts::{PI, TAU};
 
@@ -24,8 +24,17 @@ const HOP_HEIGHT: f32 = 6.0;
 const HOPS: f32 = 2.0;
 const GLOW: f32 = 0.35;
 
+/// Where a heart flies to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Goal {
+    LikedSongs,
+    Albums,
+    Podcasts,
+}
+
 #[derive(Clone, Copy)]
 struct Heart {
+    to: Goal,
     /// `None` when the song was dropped where it belongs.
     from: Option<Pos2>,
     since: f64,
@@ -56,27 +65,27 @@ impl Heart {
 }
 
 /// From where the pointer has clicked. With keys it is there at once.
-pub fn send_heart(context: &Context) {
+pub fn send_heart(context: &Context, to: Goal) {
     let from = context.input(|input| {
         let pointer = &input.pointer;
         pointer.latest_pos().filter(|_| pointer.any_click())
     });
-    add_heart(context, from);
+    add_heart(context, from, to);
 }
 
 /// For a song that was dropped on Liked Songs.
 pub fn land_heart(context: &Context) {
-    add_heart(context, None);
+    add_heart(context, None, Goal::LikedSongs);
 }
 
-fn add_heart(context: &Context, from: Option<Pos2>) {
+fn add_heart(context: &Context, from: Option<Pos2>, to: Goal) {
     if !motion::is_animated(context) {
         return;
     }
     let since = context.input(|input| input.time);
     context.data_mut(|data| {
         let hearts: &mut Vec<Heart> = data.get_temp_mut_or_default(hearts_id());
-        hearts.push(Heart { from, since });
+        hearts.push(Heart { to, from, since });
     });
     context.request_repaint();
 }
@@ -109,14 +118,15 @@ impl Joy {
     }
 }
 
-/// Hearts end at `place` in `row`.
-pub fn show(ui: &Ui, row: Rect, place: Pos2) -> Joy {
+/// Hearts for `goal` end at `place` in `row`.
+pub fn show(ui: &Ui, goal: Goal, row: Rect, place: Pos2) -> Joy {
     let context = ui.ctx();
     let now = context.input(|input| input.time);
-    let hearts = context.data_mut(|data| {
+    let hearts: Vec<Heart> = context.data_mut(|data| {
         let hearts: &mut Vec<Heart> = data.get_temp_mut_or_default(hearts_id());
         hearts.retain(|heart| heart.age(now) < heart.flight() + JOY);
-        hearts.clone()
+        let coming = hearts.iter().filter(|heart| heart.to == goal);
+        coming.copied().collect()
     });
     let Some(newest_joy) = joy_of(&hearts, now) else {
         paint_flying(ui, &hearts, place, now);
@@ -173,6 +183,7 @@ mod tests {
     fn a_heart_flies_in_a_bow_and_then_brings_joy() {
         let (from, to) = (pos2(900.0, 400.0), pos2(120.0, 30.0));
         let heart = Heart {
+            to: Goal::Albums,
             from: Some(from),
             since: 1.0,
         };

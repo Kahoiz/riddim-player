@@ -20,6 +20,7 @@ use crate::{
     model::{Links, List, Track},
     queue::{Action, Options, Queue, Queued, Repeat, SavedQueue},
     soloist::{self, DEVICE_NAME, Expired, KeyMissing, Soloist, Wanted},
+    spotify::is_episode,
     store::Store,
     tone::Tone,
     worker::{Event, Events},
@@ -38,6 +39,8 @@ const CLOSED_CHECK: Duration = Duration::from_millis(100);
 
 pub enum Command {
     Play {
+        /// Its URI, or what else stands for it.
+        list: String,
         songs: Vec<Track>,
         index: usize,
     },
@@ -105,6 +108,9 @@ impl Clock {
 #[derive(Clone, Debug)]
 pub struct Playback {
     pub track: Track,
+    /// What it was started from. `None` for a song the user queued, and for what
+    /// another device chose.
+    pub list: Option<String>,
     pub clock: Clock,
     pub volume: u8,
     /// Riddim makes the sound, and not another device.
@@ -128,6 +134,9 @@ pub struct LastTime {
 
 #[derive(Serialize, Deserialize)]
 struct LastPlayed<'a> {
+    /// `None` from before Riddim kept it.
+    #[serde(default)]
+    list: Option<Cow<'a, str>>,
     songs: Cow<'a, [Track]>,
     queue: SavedQueue,
     position: Duration,
@@ -283,6 +292,7 @@ enum End {
 #[derive(Default)]
 struct Kept {
     queue: Queue,
+    list: Option<String>,
     songs: Vec<Track>,
     shown: Option<Playback>,
     left: Option<Left>,
@@ -299,6 +309,7 @@ impl Kept {
             return nothing;
         };
         let songs = played.songs.into_owned();
+        let list = played.list.map(Cow::into_owned);
         let uris = songs.iter().map(|song| song.uri.clone()).collect();
         let Some(queue) = Queue::from_saved(last_time.options, uris, played.queue) else {
             log::warn!("ignoring what played last, as it is damaged");
@@ -315,15 +326,17 @@ impl Kept {
             played.position
         };
         Self {
-            queue,
-            songs,
             shown: Some(Playback {
                 track,
+                list: list.clone().filter(|_| queue.plays_from_list()),
                 clock: stopped_at(position),
                 volume: last_time.volume.unwrap_or(100),
                 is_here: true,
                 quality: None,
             }),
+            queue,
+            list,
+            songs,
             left: Some(Left {
                 position,
                 playing: false,
@@ -345,6 +358,8 @@ struct Player<'a> {
     store: &'a Store,
     media_keys: &'a mut Option<MediaKeys>,
     queue: Queue,
+    /// What the queue was started from.
+    list: Option<String>,
     /// Details of the songs in the queue.
     songs: Vec<Track>,
     active: bool,
@@ -377,6 +392,7 @@ impl<'a> Player<'a> {
             store,
             media_keys,
             queue: kept.queue,
+            list: kept.list,
             songs: kept.songs,
             active: false,
             volume: None,
@@ -436,6 +452,7 @@ impl<'a> Player<'a> {
         self.queue.player_restarted();
         let kept = Kept {
             queue: self.queue,
+            list: self.list,
             songs: self.songs,
             shown: self.shown,
             left: self.left,
@@ -470,6 +487,7 @@ impl<'a> Player<'a> {
             &[]
         };
         let played = LastPlayed {
+            list: self.list.as_deref().map(Cow::from),
             songs: songs.into(),
             queue: self.queue.to_saved(),
             position: self
@@ -495,8 +513,9 @@ impl<'a> Player<'a> {
 
     async fn obey(&mut self, command: Command) -> Result<()> {
         match command {
-            Command::Play { songs, index } => {
+            Command::Play { list, songs, index } => {
                 let uris = songs.iter().map(|song| song.uri.clone()).collect();
+                self.list = Some(list);
                 self.songs = songs;
                 let action = self.queue.start(uris, index);
                 self.act(action).await
@@ -658,8 +677,16 @@ impl<'a> Player<'a> {
             && let Some(uri) = self.queue.current()
             && let Some(song) = song(&self.queue, &self.songs, uri)
         {
-            self.events.send(Event::Chosen(song.clone()));
+            self.events.send(Event::Chosen {
+                track: song.clone(),
+                list: self.playing_list(),
+            });
         }
+    }
+
+    /// The one the current song is from.
+    fn playing_list(&self) -> Option<String> {
+        self.list.clone().filter(|_| self.queue.plays_from_list())
     }
 
     async fn hear(&mut self, event: &Value) -> Result<()> {
@@ -701,7 +728,7 @@ impl<'a> Player<'a> {
             self.left = None;
         }
         let Some(mut track) = track(&state["item"]) else {
-            return Ok(());
+            return self.go_on_after_end().await;
         };
         let action = self.queue.reported(&track.uri);
         self.act(action).await?;
@@ -715,7 +742,7 @@ impl<'a> Player<'a> {
             uri.clone_into(&mut track.uri);
         }
         if let Some(known) = song(&self.queue, &self.songs, &track.uri) {
-            track = known.or_links_of(track);
+            track = known.as_played(track);
         }
         let repeats = state["options"]["repeat"] == "track";
         let is_told = self.repeat_told_for.as_ref() == Some(&track.uri);
@@ -735,12 +762,26 @@ impl<'a> Player<'a> {
         self.notice_start_over(&clock);
         self.show(Playback {
             track,
+            list: self.playing_list(),
             clock,
             volume: volume(state),
             is_here: self.active,
             quality: quality(&state["audio_quality"]),
         });
         Ok(())
+    }
+
+    /// Soloist plays nothing. It says so when a song has ended with none to follow.
+    async fn go_on_after_end(&mut self) -> Result<()> {
+        let is_at_end = self.shown.as_ref().is_some_and(|shown| {
+            !self.queue.is_awaiting() && is_near_end(&shown.clock, shown.duration())
+        });
+        if !self.active || !is_at_end {
+            return Ok(());
+        }
+        let action = self.queue.ended();
+        self.show_chosen(&action);
+        self.act(action).await
     }
 
     fn hear_position(&mut self, position: &Value) -> Result<()> {
@@ -867,18 +908,20 @@ fn volume(state: &Value) -> u8 {
     state["volume"].as_u64().unwrap_or(100).min(100) as u8
 }
 
+/// `None` when nothing plays.
 fn track(item: &Value) -> Option<Track> {
+    let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
     let details = &item["decorations"];
-    let artists: Vec<List> = details["creators"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(list)
-        .collect();
+    let parent = list(&details["parent"]);
+    let (artists, album) = if is_episode(uri) {
+        (vec![parent], List::default())
+    } else {
+        let creators = details["creators"].as_array();
+        (creators.into_iter().flatten().map(list).collect(), parent)
+    };
     let names: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
-    let album = list(&details["parent"]);
     Some(Track {
-        uri: item["uri"].as_str()?.to_owned(),
+        uri: uri.to_owned(),
         title: name(item).unwrap_or_default().to_owned(),
         artists: names.join(", "),
         album: album.name.clone(),
@@ -924,6 +967,7 @@ mod tests {
     #[test]
     fn a_song_needs_only_its_uri() {
         assert!(track(&Value::Null).is_none());
+        assert!(track(&json!({"uri": "", "decorations": {}})).is_none());
         assert_eq!(track(&json!({"uri": "x"})).unwrap().title, "");
     }
 
@@ -952,6 +996,19 @@ mod tests {
             assert_eq!(links.artists[1].uri, "b");
             assert_eq!(links.album.uri, "c");
         }
+    }
+
+    #[test]
+    fn an_episode_from_soloist_names_its_show() {
+        let show = json!({"uri": "s", "decorations": {"identity": {"name": "The Show"}}});
+        let decorations = json!({"parent": {"entity": show}, "playback": {"duration_ms": 9}});
+        let episode = json!({"uri": "spotify:episode:e", "decorations": decorations});
+        let episode = track(&episode).unwrap();
+        assert_eq!(
+            (episode.artists.as_str(), episode.duration_ms),
+            ("The Show", 9)
+        );
+        assert_eq!(episode.links.unwrap().artists[0].uri, "s");
     }
 
     #[test]
@@ -1136,7 +1193,12 @@ mod restart_tests {
             ..Track::default()
         };
         let songs = vec![song("a"), song("b"), song("c")];
-        assert!(commands.send(Command::Play { songs, index: 1 }).is_ok());
+        let play = Command::Play {
+            list: "abc".into(),
+            songs,
+            index: 1,
+        };
+        assert!(commands.send(play).is_ok());
     }
 
     /// Waits for the song to be shown at `seconds`.
@@ -1153,6 +1215,8 @@ mod restart_tests {
                             && playback.clock.playing == playing =>
                     {
                         assert_eq!(playback.track.uri, uri);
+                        let list = playback.list.unwrap_or_default();
+                        assert_eq!(list == "abc", "abc".contains(uri), "{uri}");
                         return;
                     }
                     Ok(_) => {}
@@ -1175,6 +1239,63 @@ mod restart_tests {
             sound,
             ..Wanted::default()
         }
+    }
+
+    #[tokio::test]
+    async fn the_next_episode_starts_when_one_has_ended() {
+        let stand_in = StandIn::new("episodes").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        let episodes = ["spotify:episode:1", "spotify:episode:2"];
+        let play = Command::Play {
+            list: "spotify:show:s".into(),
+            songs: episodes
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    duration_ms: 100_000,
+                    ..Track::default()
+                })
+                .to_vec(),
+            index: 0,
+        };
+        assert!(commands.send(play).is_ok());
+        soloist.expect_play(episodes[0]).await;
+        let idle = json!({
+            "type": "playback_state",
+            "status": "idle",
+            "is_active": true,
+            "volume": 65,
+            "item": {"uri": "", "decorations": {}},
+        });
+        // It is longer than the library says, so this is not its end yet.
+        let state = |position: u64| {
+            json!({
+                "type": "playback_state",
+                "status": "playing",
+                "is_active": true,
+                "volume": 65,
+                "item": {
+                    "uri": episodes[0],
+                    "decorations": {"playback": {"duration_ms": 200_000}},
+                },
+                "position": {"position_ms": position},
+            })
+        };
+        soloist.say(state(99_000)).await;
+        soloist.say(idle.clone()).await;
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+
+        soloist.say(state(199_000)).await;
+        soloist.say(idle).await;
+        assert_eq!(soloist.command().await["uri"], episodes[1]);
+        let chosen = events.try_iter().find_map(|event| match event {
+            Event::Chosen { track, .. } => Some(track.uri),
+            _ => None,
+        });
+        assert_eq!(chosen.as_deref(), Some(episodes[1]));
+        fs::remove_dir_all(&stand_in.directory).unwrap();
     }
 
     #[tokio::test]

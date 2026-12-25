@@ -8,15 +8,19 @@ use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 /// About 16 MB, or 40 large covers and a long list of small ones.
 const MAX_PIXELS: usize = 4_000_000;
 
-/// How the ids of the 64-pixel and the 300-pixel cover of an album start. The
-/// rest of them is the same.
-const SMALL: &str = "ab67616d00004851";
-const LARGE: &str = "ab67616d00001e02";
+/// How the ids of the 64-pixel and the 300-pixel cover start, of an album and of
+/// a podcast. The rest of them is the same.
+const SIZES: [(&str, &str); 2] = [
+    ("ab67616d00004851", "ab67616d00001e02"),
+    ("ab6765630000f68d", "ab67656300005f1f"),
+];
 
 /// The id of the same cover, but large. Not every picture has one.
 pub fn large_version(small: &str) -> Option<String> {
-    let rest = small.strip_prefix(SMALL)?;
-    Some(format!("{LARGE}{rest}"))
+    SIZES.iter().find_map(|(start, large)| {
+        let rest = small.strip_prefix(start)?;
+        Some(format!("{large}{rest}"))
+    })
 }
 
 /// The id of the blurred copy of a banner.
@@ -103,10 +107,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_cover_of_an_album_has_a_large_version() {
+    fn covers_of_albums_and_podcasts_have_a_large_version() {
         let large = large_version("ab67616d00004851387a29c90de3b2398c29c34f");
         let expected = "ab67616d00001e02387a29c90de3b2398c29c34f";
         assert_eq!(large.as_deref(), Some(expected));
+        let podcast = large_version("ab6765630000f68dc6608ed650ee535e0b550515");
+        let expected_podcast = "ab67656300005f1fc6608ed650ee535e0b550515";
+        assert_eq!(podcast.as_deref(), Some(expected_podcast));
         for other in ["", expected, "https://i.scdn.co/image/x", "blå"] {
             assert_eq!(large_version(other), None);
         }

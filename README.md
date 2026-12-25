@@ -20,8 +20,11 @@ Rust.
 - **Goes on where you left off**: it opens with the last song, and with what comes
   before and after it
 - **Lyrics** that move along with the song; a click on a line goes there
-- **Search** for songs, artists, albums and playlists
-- **Liked songs**: add and remove them with the heart on a song, or drag them there
+- **Search** for songs, artists, albums, playlists and podcasts
+- **Podcasts** you follow in a tab of their own, with all their episodes
+- **A side panel** that folds to its pictures
+- **Liked songs**: add and remove them with the heart on a song, or drag them there.
+  The heart on an album or a podcast saves it
 - **Playlists**: create them, and add songs by dragging. They are real Spotify
   playlists, so they show up in Spotify's own apps too
 - **Sound**: up to lossless, evened out volume, a choice of device, exclusive
@@ -29,7 +32,8 @@ Rust.
 - **Media keys**, and the song in the media controls of the system
 - **Looks**: dark, light and Catppuccin, accent colours, sizes and a compact list
 - **A record** that turns with the song, small or large, in the colour and finish you
-  like, or another one for each album; or only the cover
+  like, or another one for each album; or only the cover. Its label shows the cover
+  of the album or the picture of the playlist
 
 Ratings and folders are kept on your computer, not in Spotify.
 
@@ -129,8 +133,8 @@ The options page shows which version you have, and whether your key is saved.
 
 - [librespot](https://github.com/librespot-org/librespot) reads the library,
   searches, and creates and changes playlists. The Web API is not used. Artists,
-  albums and other people's playlists are found the way Spotify's desktop app
-  does it; if that ever stops working, a search still finds songs, the artists
+  albums, podcasts and other people's playlists are found the way Spotify's desktop
+  app does it; if that ever stops working, a search still finds songs, the artists
   and albums they are from, and your own playlists.
 - [Soloist](#soloist) makes the sound. Riddim talks to it over a local socket.
   It has no equalizer, so while that is not flat, Riddim turns Soloist down,

@@ -4,7 +4,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use eframe::egui::{
     Color32, CornerRadius, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke, Ui, Vec2,
-    WidgetInfo, vec2,
+    WidgetInfo, lerp, vec2,
 };
 
 use crate::widgets::{accent, paint_focus, pressed};
@@ -27,11 +27,16 @@ pub enum Icon {
     Plus,
     Remove,
     Queue,
+    Playlists,
+    Albums,
+    Podcasts,
     Bin,
     Star,
     Gear,
     Microphone,
     Search,
+    /// Open, or folded away.
+    Sidebar(bool),
     /// Filled, or only its outline.
     Heart(bool),
 }
@@ -119,6 +124,25 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         Icon::Gear => canvas.gear(),
         Icon::Microphone => canvas.microphone(),
         Icon::Search => canvas.magnifier(),
+        Icon::Playlists => canvas.note_beside_lines(),
+        Icon::Albums => {
+            canvas.arc((0.0, 0.0), 0.95, 0.0, TAU);
+            canvas.dot((0.0, 0.0), 0.3);
+        }
+        Icon::Podcasts => canvas.antenna(),
+        Icon::Sidebar(is_open) => {
+            canvas.line(&[
+                (-0.95, -0.75),
+                (0.95, -0.75),
+                (0.95, 0.75),
+                (-0.95, 0.75),
+                (-0.95, -0.85),
+            ]);
+            canvas.line(&[(-0.25, -0.75), (-0.25, 0.75)]);
+            if is_open {
+                canvas.block((-0.95, -0.75), (-0.25, 0.75), 0.0);
+            }
+        }
         Icon::Heart(is_filled) => canvas.heart(is_filled),
     }
 }
@@ -274,6 +298,42 @@ impl Canvas<'_> {
             .collect();
         self.line(&lens);
         self.line(&[(0.23, 0.23), (0.9, 0.9)]);
+    }
+
+    fn note_beside_lines(&self) {
+        self.line(&[(-0.95, -0.75), (0.2, -0.75)]);
+        self.line(&[(-0.95, -0.1), (0.2, -0.1)]);
+        self.line(&[(-0.95, 0.55), (-0.25, 0.55)]);
+        self.dot((0.32, 0.65), 0.28);
+        self.line(&[(0.53, 0.65), (0.53, -0.8), (0.95, -0.55)]);
+    }
+
+    /// Sends from the top of a mast.
+    fn antenna(&self) {
+        let top = (0.0, -0.15);
+        self.dot(top, 0.24);
+        self.block((-0.17, 0.25), (0.17, 1.0), 0.17);
+        for radius in [0.53, 0.88] {
+            self.arc(top, radius, 0.8 * PI, 2.2 * PI);
+        }
+    }
+
+    fn dot(&self, center: (f32, f32), radius: f32) {
+        let radius = radius * self.half;
+        self.painter
+            .circle_filled(self.point(center), radius, self.color);
+    }
+
+    /// Clockwise, from the right.
+    fn arc(&self, (x, y): (f32, f32), radius: f32, from: f32, to: f32) {
+        const STEPS: u8 = 24;
+        let points: Vec<_> = (0..=STEPS)
+            .map(|step| {
+                let angle = lerp(from..=to, f32::from(step) / f32::from(STEPS));
+                (x + radius * angle.cos(), y + radius * angle.sin())
+            })
+            .collect();
+        self.line(&points);
     }
 
     fn wave(&self, radius: f32) {

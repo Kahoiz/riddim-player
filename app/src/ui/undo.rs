@@ -4,7 +4,7 @@ use eframe::egui::{
     Align2, Area, Context, Frame, Id, Label, Order, RichText, TextWrapMode, Ui, pos2,
 };
 
-use super::{App, PLAYER_HEIGHT, SIDEBAR_WIDTH};
+use super::{App, PLAYER_HEIGHT};
 use crate::{
     model::{List, Track},
     motion,
@@ -46,6 +46,7 @@ impl App {
     }
 
     pub(super) fn offer_undo(&mut self, context: &Context) {
+        let side_panel = self.side_panel_width(context);
         let Some(removed) = &mut self.removed else {
             return;
         };
@@ -59,7 +60,7 @@ impl App {
         }
         let window = context.content_rect();
         let place = pos2(
-            (window.left() + SIDEBAR_WIDTH + window.right()) / 2.0,
+            (window.left() + side_panel + window.right()) / 2.0,
             window.bottom() - PLAYER_HEIGHT - ABOVE_PLAYER,
         );
         let offer = Area::new(id)

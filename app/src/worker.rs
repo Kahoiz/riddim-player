@@ -31,18 +31,19 @@ use crate::{
     installation::Installation,
     lyrics::Lyrics,
     media_keys::MediaKeys,
-    model::{Account, Album, Found, LIKED_SONGS, Playlist, Track},
+    model::{Account, Album, Found, LIKED_SONGS, LibraryItem, Playlist, Show, Track},
     player::{self, LastTime, Playback, UpNext},
     queue::Options,
     soloist::{self, Wanted},
     sound::{self, Device},
-    spotify::{Place, Spotify, is_album, is_artist},
+    spotify::{Place, Spotify, is_album, is_artist, is_show},
     store::{Store, write_whole},
     tone::Tone,
 };
 
 pub const PLAYLISTS: &str = "playlists";
 pub const ALBUMS: &str = "albums";
+pub const SHOWS: &str = "shows";
 /// The folder Soloist is in.
 const SOLOIST: &str = "soloist";
 const COVER_DOWNLOADS: usize = 8;
@@ -58,6 +59,8 @@ const LONGEST_CHANGE: Duration = Duration::from_secs(20);
 pub enum Request {
     Playlists,
     Albums,
+    /// The podcasts the user follows.
+    Shows,
     List(String),
     Search {
         list: String,
@@ -93,6 +96,11 @@ pub enum Request {
         song: Track,
         liked: bool,
     },
+    /// Puts an album or a podcast in the library, or takes it away.
+    Save {
+        item: LibraryItem,
+        saved: bool,
+    },
 }
 
 pub enum Event {
@@ -100,6 +108,9 @@ pub enum Event {
     Albums(Vec<Album>),
     /// One that was opened without being saved.
     Album(Album),
+    Shows(Vec<Show>),
+    /// One that was opened without being followed.
+    Show(Show),
     Tracks {
         list: String,
         tracks: Vec<Track>,
@@ -131,8 +142,11 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Playback(Playback),
     UpNext(UpNext),
-    /// The song asked for, before it plays.
-    Chosen(Track),
+    /// The song asked for, before it plays, and the list it is from.
+    Chosen {
+        track: Track,
+        list: Option<String>,
+    },
     PlayerProblem(Option<String>),
     LibraryProblem(Option<String>),
 }
@@ -229,6 +243,8 @@ impl Worker {
                         playlist_reads: Mutex::new(()),
                         liked_songs: Mutex::new(()),
                         likes_under_way: AtomicUsize::new(0),
+                        library: Mutex::new(()),
+                        saves_under_way: AtomicUsize::new(0),
                     };
                     tokio::join!(playing, serve(Arc::new(library), request_receiver));
                 });
@@ -287,6 +303,9 @@ struct Library {
     /// Held to read or change them, so that neither misses the other.
     liked_songs: Mutex<()>,
     likes_under_way: AtomicUsize,
+    /// Held while the saved albums and podcasts are read or changed.
+    library: Mutex<()>,
+    saves_under_way: AtomicUsize,
 }
 
 impl Library {
@@ -328,8 +347,10 @@ impl Library {
             Request::Playlists => self.playlists().await,
             Request::About => self.about().await,
             Request::Albums => self.albums().await,
+            Request::Shows => self.shows().await,
             Request::List(uri) if is_artist(uri) => self.artist(uri).await,
             Request::List(uri) if is_album(uri) => self.album(uri).await,
+            Request::List(uri) if is_show(uri) => self.podcast(uri).await,
             Request::List(uri) if uri == LIKED_SONGS => {
                 let _turn = self.liked_songs.lock().await;
                 self.list(uri).await
@@ -341,6 +362,7 @@ impl Library {
             Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
+            Request::Save { item, saved } => self.save(item, *saved).await,
         };
         let problem = result.err().map(|error| {
             log::error!("library: {error:#}");
@@ -376,11 +398,36 @@ impl Library {
     }
 
     async fn albums(&self) -> Result<()> {
+        let _turn = self.library.lock().await;
         let uris = self.spotify.saved_albums().await?;
         let mut details = self.spotify.albums(&uris).await?;
         let albums: Vec<Album> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
         self.store.write(ALBUMS, &albums)?;
         self.events.send(Event::Albums(albums));
+        Ok(())
+    }
+
+    async fn shows(&self) -> Result<()> {
+        let _turn = self.library.lock().await;
+        let uris = self.spotify.followed_shows().await?;
+        let mut details = self.spotify.shows(&uris).await?;
+        let shows: Vec<Show> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
+        self.store.write(SHOWS, &shows)?;
+        self.events.send(Event::Shows(shows));
+        Ok(())
+    }
+
+    /// The window knows those the user follows already.
+    async fn podcast(&self, uri: &str) -> Result<()> {
+        self.list(uri).await?;
+        let followed: Vec<Show> = self.store.read(SHOWS).unwrap_or_default();
+        if followed.iter().any(|show| show.uri == uri) {
+            return Ok(());
+        }
+        let mut details = self.spotify.shows(&[uri.to_owned()]).await?;
+        if let Some(show) = details.remove(uri) {
+            self.events.send(Event::Show(show));
+        }
         Ok(())
     }
 
@@ -449,10 +496,42 @@ impl Library {
 
     /// The window shows it as done already. Once no more changes are under way,
     /// it is told how they went.
+    async fn save(&self, item: &LibraryItem, saved: bool) -> Result<()> {
+        self.saves_under_way.fetch_add(1, Ordering::Relaxed);
+        let change = async {
+            match item {
+                LibraryItem::Album(album) => {
+                    self.spotify.set_saved(&album.uri, saved).await?;
+                    let albums = self.store.read(ALBUMS).unwrap_or_default();
+                    let albums = with_saved(albums, album, saved, |album| &album.uri);
+                    self.store.write(ALBUMS, &albums)
+                }
+                LibraryItem::Show(show) => {
+                    self.spotify.set_saved(&show.uri, saved).await?;
+                    let shows = self.store.read(SHOWS).unwrap_or_default();
+                    let shows = with_saved(shows, show, saved, |show| &show.uri);
+                    self.store.write(SHOWS, &shows)
+                }
+            }
+        };
+        let result = in_turn(&self.library, change).await;
+        if self.saves_under_way.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let albums = self.store.read(ALBUMS).unwrap_or_default();
+            self.events.send(Event::Albums(albums));
+            let shows = self.store.read(SHOWS).unwrap_or_default();
+            self.events.send(Event::Shows(shows));
+        }
+        result.context(Failed(if saved {
+            "It was not saved."
+        } else {
+            "It was not removed."
+        }))
+    }
+
     async fn like(&self, song: &Track, liked: bool) -> Result<()> {
         self.likes_under_way.fetch_add(1, Ordering::Relaxed);
         let change = async {
-            self.spotify.set_liked(&song.uri, liked).await?;
+            self.spotify.set_saved(&song.uri, liked).await?;
             let saved = self.store.read(LIKED_SONGS).unwrap_or_default();
             let songs = with_like(saved, song, liked);
             self.store.write(LIKED_SONGS, &songs)
@@ -646,12 +725,22 @@ async fn in_turn<T>(turns: &Mutex<()>, change: impl Future<Output = Result<T>>) 
 }
 
 /// The newest come first.
-pub fn with_like(mut songs: Vec<Track>, song: &Track, liked: bool) -> Vec<Track> {
-    songs.retain(|known| known.uri != song.uri);
-    if liked {
-        songs.insert(0, song.clone());
+pub fn with_like(songs: Vec<Track>, song: &Track, liked: bool) -> Vec<Track> {
+    with_saved(songs, song, liked, |song| &song.uri)
+}
+
+/// The newest first.
+pub fn with_saved<Item: Clone>(
+    mut items: Vec<Item>,
+    item: &Item,
+    saved: bool,
+    uri: fn(&Item) -> &str,
+) -> Vec<Item> {
+    items.retain(|known| uri(known) != uri(item));
+    if saved {
+        items.insert(0, item.clone());
     }
-    songs
+    items
 }
 
 /// Gives playlists without a picture the covers they had. Returns those whose

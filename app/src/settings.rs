@@ -10,7 +10,7 @@ use crate::{
     store::Store,
     themes::{Accent, Theme},
     tone::Tone,
-    vinyl::{Look, Place},
+    vinyl::{LabelPicture, Look, Place},
 };
 
 pub const NAME: &str = "settings";
@@ -30,13 +30,15 @@ pub struct Settings {
     #[serde(alias = "record_in_sidebar", deserialize_with = "place_or_switch")]
     pub record: Place,
     pub vinyl: Look,
-    /// Another look for each album, instead of the one above.
+    pub label: LabelPicture,
+    /// Another look for each album or playlist, instead of the one above.
     pub random_vinyl: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
     /// second click.
     pub double_click_plays_lists: bool,
     /// Beside the timeline, instead of the length of the song.
     pub shows_time_left: bool,
+    pub is_sidebar_folded: bool,
     pub sound: Sound,
     pub tone: Tone,
     /// Under another name than when it was one of a few sizes.
@@ -54,9 +56,11 @@ impl Default for Settings {
             compact: false,
             record: Place::default(),
             vinyl: Look::default(),
+            label: LabelPicture::default(),
             random_vinyl: false,
             double_click_plays_lists: false,
             shows_time_left: false,
+            is_sidebar_folded: false,
             sound: Sound::default(),
             tone: Tone::default(),
             song_cache: SongCache::default(),
