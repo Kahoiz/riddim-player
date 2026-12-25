@@ -3,7 +3,8 @@
 use std::{env, path::PathBuf, process::Command};
 
 use eframe::egui::{
-    Align, Button, Color32, Frame, Layout, Margin, Panel, RichText, Ui, ViewportCommand,
+    Align, Align2, Area, Button, Color32, Context, Frame, Id, Layout, Margin, Order, RichText, Ui,
+    ViewportCommand, emath::easing, vec2,
 };
 
 use super::App;
@@ -14,7 +15,11 @@ use crate::{
     widgets::{accent, pressed},
 };
 
-const HEIGHT: f32 = 40.0;
+/// Of the button with the x, the tallest in it.
+const HEIGHT: f32 = 28.0;
+const BELOW_TOP: f32 = 10.0;
+/// Puts it out of sight, with its shadow.
+const SLIDE: f32 = 80.0;
 /// How much of the accent is in the color of the theme.
 const TINT: f32 = 0.18;
 
@@ -24,6 +29,8 @@ pub(super) struct Restart {
     pub(super) song_cache_in_use: SongCache,
     pub(super) is_put_off: bool,
     is_wanted: bool,
+    /// Still told while the banner slides away.
+    reason: String,
 }
 
 impl Restart {
@@ -33,38 +40,57 @@ impl Restart {
             song_cache_in_use,
             is_put_off: false,
             is_wanted: false,
+            reason: String::new(),
         }
     }
 }
 
 impl App {
-    pub(super) fn restart_banner(&mut self, ui: &mut Ui) {
-        let Some(reason) = self.reason_to_restart() else {
+    /// Slides in over the top of the window, and moves nothing.
+    pub(super) fn restart_banner(&mut self, context: &Context) {
+        let reason = self.reason_to_restart();
+        let id = Id::unique("restart banner");
+        let openness = context.animate_bool(id, reason.is_some());
+        if let Some(reason) = reason {
+            self.restart.reason = reason;
+        }
+        if openness == 0.0 {
             return;
-        };
-        let accent = accent(ui);
-        let background = ui.visuals().panel_fill.lerp_to_gamma(accent, TINT);
-        let look = Frame::new()
-            .fill(background)
-            .inner_margin(Margin::symmetric(16, 0));
-        let panel = Panel::top("restart").exact_size(HEIGHT).frame(look);
-        panel.show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(reason).strong());
-                ui.add_space(8.0);
-                let name = RichText::new("Restart").color(readable_on(accent));
-                let restart = ui.add(Button::new(name).fill(accent));
-                if pressed(ui, &restart) {
-                    self.restart.is_wanted = true;
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icons::button(ui, Icon::Remove, 10.0, "Later") {
-                        self.restart.is_put_off = true;
-                    }
-                });
+        }
+        let above = SLIDE * (1.0 - easing::cubic_out(openness));
+        Area::new(id)
+            .order(Order::Foreground)
+            .constrain(false)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, BELOW_TOP - above))
+            .fade_in(false)
+            .show(context, |ui| {
+                let accent = accent(ui);
+                let background = ui.visuals().panel_fill.lerp_to_gamma(accent, TINT);
+                Frame::popup(ui.style())
+                    .fill(background)
+                    .inner_margin(Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        let size = vec2(ui.available_width(), HEIGHT);
+                        let in_line = Layout::left_to_right(Align::Center);
+                        ui.allocate_ui_with_layout(size, in_line, |ui| {
+                            self.offer_restart(ui, accent);
+                        });
+                    });
             });
-        });
+    }
+
+    fn offer_restart(&mut self, ui: &mut Ui, accent: Color32) {
+        ui.label(RichText::new(&self.restart.reason).strong());
+        ui.add_space(8.0);
+        let name = RichText::new("Restart").color(readable_on(accent));
+        let restart = ui.add(Button::new(name).fill(accent));
+        if pressed(ui, &restart) {
+            self.restart.is_wanted = true;
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        if icons::button(ui, Icon::Remove, 10.0, "Later") {
+            self.restart.is_put_off = true;
+        }
     }
 
     fn reason_to_restart(&self) -> Option<String> {

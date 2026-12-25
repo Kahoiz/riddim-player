@@ -1315,7 +1315,6 @@ impl eframe::App for App {
         self.keys(&context);
         self.follow_size(&context);
 
-        self.restart_banner(ui);
         egui::Panel::bottom("player")
             .exact_size(PLAYER_HEIGHT)
             .show(ui, |ui| self.player(ui));
@@ -1324,6 +1323,7 @@ impl eframe::App for App {
         self.open_after_one_click(&context);
         self.save_volume(&context);
         self.offer_undo(&context);
+        self.restart_banner(&context);
         paint_dragged(&context);
     }
 
@@ -1670,7 +1670,6 @@ mod tests {
                 if hears_keys {
                     app.keys(&ui.ctx().clone());
                 }
-                app.restart_banner(ui);
                 egui::Panel::bottom("player")
                     .exact_size(PLAYER_HEIGHT)
                     .show(ui, |ui| app.player(ui));
@@ -1679,6 +1678,7 @@ mod tests {
                 app.open_after_one_click(&ui.ctx().clone());
                 app.save_volume(&ui.ctx().clone());
                 app.offer_undo(&ui.ctx().clone());
+                app.restart_banner(&ui.ctx().clone());
             });
             output.textures_delta.clear();
             self.texts.clear();
@@ -1721,6 +1721,19 @@ mod tests {
         fn tab(&self, name: &str) -> Pos2 {
             let tab = self.context.read_response(Id::unique(("tab", name)));
             tab.unwrap().rect.center()
+        }
+
+        /// Clicks the x of the banner that tells this.
+        fn put_off(&mut self, told: &str) {
+            let banner = self.find(told).unwrap();
+            let crosses = self.drawn(Vec2::splat(28.0));
+            let is_beside = |cross: &&Rect| {
+                cross.y_range().contains(banner.y)
+                    && (0.0..300.0).contains(&(cross.left() - banner.x))
+            };
+            let cross = crosses.iter().find(is_beside).unwrap().center();
+            self.click(cross);
+            self.settle();
         }
 
         /// The middle of the first such text, if it is on screen.
@@ -2878,21 +2891,22 @@ mod tests {
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
+        let option = window.find("Song cache").unwrap();
         window.flip("No limit");
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        let slides_from = window.find(told).unwrap().y;
         window.settle();
-        assert!(window.find(told).is_some());
+        assert!(window.find(told).unwrap().y > slides_from + 20.0);
         assert!(window.find("Restart").is_some());
+        assert_eq!(window.find("Song cache"), Some(option), "nothing moves");
         window.flip("No limit");
         window.settle();
         assert_eq!(window.find(told), None, "it is as it was");
 
         window.flip("No limit");
         window.settle();
-        let banner = window.find(told).unwrap();
-        let crosses = window.drawn(Vec2::splat(28.0));
-        let later = crosses.iter().find(|it| it.y_range().contains(banner.y));
-        window.click(later.unwrap().center());
-        window.settle();
+        window.put_off(told);
         assert_eq!(window.find(told), None, "it was put off");
         assert!(window.app.settings.song_cache.is_unlimited);
 
@@ -3799,9 +3813,7 @@ mod tests {
         events.send(Event::Updated(installed())).unwrap();
         window.settle();
         assert!(window.find("Riddim 0.2.0 is ready").is_some());
-        let later = window.drawn(Vec2::splat(28.0))[0].center();
-        window.click(later);
-        window.settle();
+        window.put_off("Riddim 0.2.0 is ready");
         assert_eq!(window.find("Restart"), None);
         #[cfg(unix)]
         {
