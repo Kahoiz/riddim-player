@@ -138,16 +138,19 @@ fn age(built: SystemTime) -> Duration {
 }
 
 async fn fetch(address: &str) -> Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(LONGEST_SILENCE)
-        .build()?;
-    let answer = client.get(address).send().await?.error_for_status()?;
+    let answer = client()?.get(address).send().await?.error_for_status()?;
     Ok(answer.bytes().await?.into())
 }
 
+pub fn client() -> Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(LONGEST_SILENCE);
+    Ok(client.build()?)
+}
+
 /// Windows and macOS both come with a tar that reads zip files too.
-async fn unpack(archive: &Path, into: &Path) -> Result<()> {
+pub async fn unpack(archive: &Path, into: &Path) -> Result<()> {
     let output = without_window(Command::new(tar()?))
         .arg("-xf")
         .arg(archive)
@@ -166,7 +169,7 @@ async fn unpack(archive: &Path, into: &Path) -> Result<()> {
 }
 
 /// By its full path on Windows, as another tar may come first there.
-fn tar() -> Result<PathBuf> {
+pub fn tar() -> Result<PathBuf> {
     if !cfg!(windows) {
         return Ok("tar".into());
     }
@@ -174,7 +177,7 @@ fn tar() -> Result<PathBuf> {
     Ok(Path::new(&windows).join("System32").join("tar.exe"))
 }
 
-fn remove_folder(path: &Path) -> Result<()> {
+pub fn remove_folder(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             Err(error).with_context(|| format!("removing {}", path.display()))

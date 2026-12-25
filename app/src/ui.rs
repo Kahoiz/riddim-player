@@ -158,6 +158,8 @@ pub struct App {
     size_of_window: f32,
     account: Option<Account>,
     soloist_version: Option<String>,
+    /// The newer Riddim that runs from the next start on.
+    next_version: Option<String>,
     vinyl: Vinyl,
     covers: Covers,
     player_problem: Option<String>,
@@ -258,6 +260,7 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
+            next_version: None,
             vinyl: Vinyl::default(),
             covers: Covers::default(),
             player_problem: None,
@@ -331,6 +334,7 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
+            next_version: None,
             vinyl: Vinyl::default(),
             covers,
             player_problem: None,
@@ -510,6 +514,7 @@ impl App {
                 }
                 Event::Account(account) => self.account = Some(account),
                 Event::SoloistVersion(version) => self.soloist_version = Some(version),
+                Event::Updated(version) => self.next_version = Some(version),
                 Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Album(album) => {

@@ -277,7 +277,11 @@ impl App {
     }
 
     fn about(&self, ui: &mut Ui) {
-        fact(ui, "Riddim", env!("CARGO_PKG_VERSION"));
+        let version = env!("CARGO_PKG_VERSION");
+        match &self.next_version {
+            Some(next) => fact(ui, "Riddim", &format!("{version}, {next} after a restart")),
+            None => fact(ui, "Riddim", version),
+        }
         fact(ui, "Files", &self.store.root().display().to_string());
         // The rest comes later, and must not move what is there.
         if let Some(version) = &self.soloist_version {

@@ -106,6 +106,11 @@ without a warning takes a Developer ID Application certificate, which needs a
 paid Apple Developer Program membership, and Apple's notarization of every
 version.
 
+## Updates
+
+Riddim looks for a newer release on GitHub when it starts and every hour, and puts it
+in its own place. It runs from the next start on.
+
 ## Soloist
 
 [Soloist](https://developer.spotify.com/documentation/soloist) is Spotify's own
