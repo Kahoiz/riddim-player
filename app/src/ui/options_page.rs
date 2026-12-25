@@ -11,7 +11,7 @@ use crate::{
     icons::{self, Icon},
     settings::{self, Settings},
     soloist::{ApiKey, LONGEST_KEY},
-    song_cache::{CacheLimit, MOST, SongCache},
+    song_cache::{CacheLimit, SongCache},
     sound::{Device, Normalization, Sound},
     switch,
     themes::{Accent, Theme},
@@ -36,7 +36,7 @@ const KEY_WIDTH: f32 = 300.0;
 const SAVED_KEY: &str = "••••••••••••••••";
 const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
 const SYSTEM_DEVICE: &str = "System default";
-const CACHE_WIDTH: f32 = 44.0;
+const CACHE_WIDTH: f32 = 52.0;
 const SWATCH_SIZE: f32 = 26.0;
 const SWATCH_RADIUS: f32 = 8.0;
 const SIZES: [(f32, &str); 6] = [
@@ -182,7 +182,6 @@ impl App {
                     .desired_width(CACHE_WIDTH),
             );
             ui.label("GB");
-            ui.weak(format!("Up to {MOST}"));
             field
         });
         let limit = CacheLimit::read(&text);

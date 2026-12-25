@@ -2443,7 +2443,7 @@ mod tests {
         assert_eq!(limit(&window), 25);
         window.draw(vec![Input::Text("0".into())]);
         window.draw(Vec::new());
-        assert_eq!(limit(&window), 50, "that is the most");
+        assert_eq!(limit(&window), 250);
 
         let select_all = Input::Key {
             key: Key::A,
@@ -2455,26 +2455,26 @@ mod tests {
         window.draw(vec![select_all, Input::Text("e".into())]);
         window.draw(Vec::new());
         assert!(
-            window.find("50").is_none(),
+            window.find("250").is_none(),
             "it can be emptied to type anew"
         );
-        assert_eq!(limit(&window), 50);
+        assert_eq!(limit(&window), 250);
         window.click(field + vec2(0.0, 200.0));
         window.draw(Vec::new());
-        assert!(window.find("50").is_some(), "the last one is back");
+        assert!(window.find("250").is_some(), "the last one is back");
 
         assert!(!wanted.has_changed().unwrap(), "the music goes on");
-        assert_eq!(wanted.borrow().song_cache.megabytes(), 50_000);
+        assert_eq!(wanted.borrow().song_cache.megabytes(), 250_000);
         window.flip("No limit");
         assert!(!wanted.has_changed().unwrap(), "the music still goes on");
         assert_eq!(wanted.borrow().song_cache.megabytes(), 0);
         window.click(field);
         window.draw(vec![Input::Text("1".into())]);
         window.draw(Vec::new());
-        assert_eq!(limit(&window), 50, "it cannot be changed now");
+        assert_eq!(limit(&window), 250, "it cannot be changed now");
         let after = Window::open(&store).app.settings.song_cache;
         assert!(after.is_unlimited);
-        assert_eq!(after.limit.gigabytes(), 50, "for when it is limited again");
+        assert_eq!(after.limit.gigabytes(), 250, "for when it is limited again");
         fs::remove_dir_all(root).unwrap();
     }
 

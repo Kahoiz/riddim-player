@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 const LEAST: u32 = 1;
-pub const MOST: u32 = 50;
+/// What fits in the box. More is what no limit is for.
+const MOST: u32 = 999;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,7 +26,7 @@ impl SongCache {
     }
 }
 
-/// In gigabytes, from 1 to 50.
+/// In gigabytes, from 1 to 999.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "u32", into = "u32")]
 pub struct CacheLimit(u32);
@@ -70,14 +71,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_numbers_from_1_to_50_can_be_entered() {
+    fn only_numbers_from_1_to_999_can_be_entered() {
         for (text, gigabytes) in [
             ("2", Some(2)),
             ("50", Some(50)),
-            ("51", Some(50)),
+            ("999", Some(999)),
+            ("1000", Some(999)),
             ("0", Some(1)),
             ("007", Some(7)),
-            ("99999999999999999999", Some(50)),
+            ("99999999999999999999", Some(999)),
             (" 1a2 GB", Some(12)),
             ("-5", Some(5)),
             ("", None),
@@ -99,7 +101,7 @@ mod tests {
 
     #[test]
     fn a_saved_limit_stays_within_bounds() {
-        for (saved, gigabytes) in [("0", 1), ("7", 7), ("4000000000", 50)] {
+        for (saved, gigabytes) in [("0", 1), ("7", 7), ("4000000000", 999)] {
             let limit: CacheLimit = serde_json::from_str(saved).unwrap();
             assert_eq!(limit.gigabytes(), gigabytes);
         }
