@@ -143,12 +143,12 @@ impl App {
             let apply = ui.button("Apply");
             if pressed(ui, &apply) {
                 self.sound_in_use = chosen.clone();
+                self.restart.song_cache_in_use = self.settings.song_cache;
                 if let Some(worker) = &self.worker {
                     let sound = chosen.clone();
                     worker.soloist.send_modify(|wanted| wanted.sound = sound);
                 }
             }
-            ui.weak("The music stops for a moment.");
         });
     }
 
@@ -157,10 +157,11 @@ impl App {
             self.song_cache_limit(ui, &mut chosen.limit);
         });
         on_or_off(ui, "No limit", &mut chosen.is_unlimited);
-        hint(ui, "From the next start.");
-        if *chosen != self.settings.song_cache
-            && let Some(worker) = &self.worker
-        {
+        if *chosen == self.settings.song_cache {
+            return;
+        }
+        self.restart.is_put_off = false;
+        if let Some(worker) = &self.worker {
             // Not announced, as that would stop the music.
             worker.soloist.send_if_modified(|wanted| {
                 wanted.song_cache = *chosen;
@@ -240,6 +241,7 @@ impl App {
         };
         self.typed_key.text.clear();
         self.typed_key.state = KeyState::Saving;
+        self.restart.song_cache_in_use = self.settings.song_cache;
         if let Some(worker) = &self.worker {
             worker
                 .soloist
@@ -277,14 +279,7 @@ impl App {
     }
 
     fn about(&self, ui: &mut Ui) {
-        let version = env!("CARGO_PKG_VERSION");
-        match &self.update.installed {
-            Some(next) => {
-                let next = &next.version;
-                fact(ui, "Riddim", &format!("{version}, {next} after a restart"));
-            }
-            None => fact(ui, "Riddim", version),
-        }
+        fact(ui, "Riddim", env!("CARGO_PKG_VERSION"));
         fact(ui, "Files", &self.store.root().display().to_string());
         // The rest comes later, and must not move what is there.
         if let Some(version) = &self.soloist_version {
