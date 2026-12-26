@@ -67,6 +67,8 @@ pub enum Request {
     /// The podcasts the user follows.
     Shows,
     List(String),
+    /// Every song of an artist.
+    SongsBy(String),
     Search {
         list: String,
         query: String,
@@ -127,6 +129,10 @@ pub enum Event {
     Tracks {
         list: String,
         tracks: Vec<Track>,
+    },
+    SongsBy {
+        artist: String,
+        songs: Vec<Track>,
     },
     /// A playlist that already has the song it was to get.
     Refused(String),
@@ -422,6 +428,7 @@ impl Library {
                 self.list(uri).await
             }
             Request::List(uri) => self.list(uri).await,
+            Request::SongsBy(artist) => self.songs_by(artist).await,
             Request::Search { list, query } => self.search(list, query).await,
             Request::CreatePlaylist { name, songs } => self.create_playlist(name, songs).await,
             Request::DeletePlaylists(playlists) => self.delete_playlists(playlists).await,
@@ -556,6 +563,15 @@ impl Library {
             Err(error) => log::warn!("the banner of {uri}: {error:#}"),
         }
         music
+    }
+
+    async fn songs_by(&self, artist: &str) -> Result<()> {
+        let songs = self.spotify.songs_by(artist).await?;
+        self.events.send(Event::SongsBy {
+            artist: artist.to_owned(),
+            songs,
+        });
+        Ok(())
     }
 
     /// Waits for earlier changes, but not for ever.

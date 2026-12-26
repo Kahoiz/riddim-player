@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -43,6 +44,11 @@ pub enum Command {
         list: String,
         songs: Vec<Track>,
         index: usize,
+    },
+    /// Adds the songs `list` does not have yet, if it still plays.
+    Extend {
+        list: String,
+        songs: Vec<Track>,
     },
     Resume,
     Pause,
@@ -523,6 +529,20 @@ impl<'a> Player<'a> {
                 self.songs = songs;
                 let action = self.queue.start(uris, index);
                 self.act(action).await
+            }
+            Command::Extend { list, songs } => {
+                if self.list.as_ref() != Some(&list) || !self.queue.has_list() {
+                    return Ok(());
+                }
+                let known: HashSet<&str> =
+                    self.songs.iter().map(|song| song.uri.as_str()).collect();
+                let new: Vec<Track> = songs
+                    .into_iter()
+                    .filter(|song| !known.contains(song.uri.as_str()))
+                    .collect();
+                let uris = new.iter().map(|song| song.uri.clone()).collect();
+                self.songs.extend(new);
+                self.edit(|queue| queue.extend(uris)).await
             }
             Command::Next => {
                 let action = self.queue.next();
@@ -1199,13 +1219,16 @@ mod restart_tests {
         (commands, sound, events)
     }
 
-    fn play(commands: &UnboundedSender<Command>) {
-        let song = |uri: &str| Track {
+    fn track(uri: &str) -> Track {
+        Track {
             uri: uri.into(),
             duration_ms: 200_000,
             ..Track::default()
-        };
-        let songs = vec![song("a"), song("b"), song("c")];
+        }
+    }
+
+    fn play(commands: &UnboundedSender<Command>) {
+        let songs = ["a", "b", "c"].map(track).into();
         let play = Command::Play {
             list: "abc".into(),
             songs,
@@ -1252,6 +1275,41 @@ mod restart_tests {
             sound,
             ..Wanted::default()
         }
+    }
+
+    #[tokio::test]
+    async fn only_new_songs_are_added_and_only_to_the_list_that_plays() {
+        let stand_in = StandIn::new("extended").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        play(&commands);
+        for (list, songs) in [
+            ("other", ["x", "y"]),
+            ("abc", ["a", "d"]),
+            ("abc", ["d", "e"]),
+        ] {
+            let extend = Command::Extend {
+                list: list.into(),
+                songs: songs.map(track).into(),
+            };
+            assert!(commands.send(extend).is_ok());
+        }
+        let extended = async {
+            let mut longest = Vec::new();
+            while longest.len() < 3 {
+                match events.try_recv() {
+                    Ok(Event::UpNext(up_next)) => {
+                        longest = up_next.list.into_iter().map(|next| next.song.uri).collect();
+                    }
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+            longest
+        };
+        let coming = timeout(LONGEST_WAIT, extended).await.expect("too short");
+        assert_eq!(coming, ["c", "d", "e"]);
     }
 
     #[tokio::test]

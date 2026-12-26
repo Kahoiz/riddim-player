@@ -193,6 +193,19 @@ impl Queue {
         self.play(Next::Place(self.place))
     }
 
+    /// More songs for the end of the list, or anywhere after the current one
+    /// when they are shuffled.
+    pub fn extend(&mut self, songs: Vec<String>) {
+        self.change_what_is_next(|queue| {
+            let known = queue.songs.len();
+            queue.songs.extend(songs);
+            queue.order.extend(known..queue.songs.len());
+            if queue.options.shuffle {
+                fastrand::shuffle(&mut queue.order[queue.place + 1..]);
+            }
+        });
+    }
+
     /// Else another device chose what plays, or nothing was played yet.
     pub fn has_list(&self) -> bool {
         !self.songs.is_empty()
@@ -934,6 +947,41 @@ mod tests {
         assert_ne!(played[1..], names[8..], "50 songs stay in order by chance");
         played.sort_by_key(|song| song.parse::<u32>().unwrap());
         assert_eq!(played, names);
+    }
+
+    #[test]
+    fn more_songs_follow_those_of_the_list() {
+        let mut queue = playing(&["a", "b"], 1);
+        assert_eq!(queue.hand_over(), None, "b is the last");
+        queue.extend(songs(&["c", "d"]));
+        assert_eq!(queue.current(), Some("b"));
+        assert_eq!(queue.hand_over(), Some(Action::AddToQueue("c".into())));
+        queue.extend(songs(&["e"]));
+        assert_eq!(queue.reported("c"), None, "it was handed over before");
+        assert_eq!(queue.next(), play("d"));
+        assert_eq!(queue.next(), play("e"));
+        assert_eq!(queue.next(), None);
+    }
+
+    #[test]
+    fn more_songs_are_shuffled_among_those_still_to_come() {
+        let mut queue = Queue::new(SHUFFLE);
+        queue.start(songs(&["a", "b", "c"]), 0);
+        let Some(Action::Play(second)) = queue.next() else {
+            panic!("nothing plays");
+        };
+        let more: Vec<String> = (0..50).map(|number| number.to_string()).collect();
+        queue.extend(more.clone());
+        assert_eq!(queue.current(), Some(second.as_str()));
+        let mut played = vec!["a".to_owned(), second];
+        while let Some(Action::Play(song)) = queue.next() {
+            played.push(song);
+        }
+        assert_ne!(played[3..], more, "50 songs stay in order by chance");
+        let mut expected = [songs(&["a", "b", "c"]), more].concat();
+        expected.sort();
+        played.sort();
+        assert_eq!(played, expected);
     }
 
     #[test]

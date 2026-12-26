@@ -287,6 +287,23 @@ impl Spotify {
         Ok(uris.iter().filter_map(|uri| albums.remove(uri)).collect())
     }
 
+    /// The popular ones first, then those of each release.
+    pub async fn songs_by(&self, artist: &str) -> Result<Vec<Track>> {
+        let artist = self.artist(artist).await?;
+        let mut uris = popular_songs(&artist)?;
+        let releases = releases(&artist)?;
+        let albums = self.details(&releases, ExtensionKind::ALBUM_V4).await?;
+        for album in releases.iter().filter_map(|uri| albums.get(uri)) {
+            uris.extend(album_songs(album)?);
+        }
+        keep_first(&mut uris);
+        let mut details = self.details(&uris, ExtensionKind::TRACK_V4).await?;
+        let songs = uris.iter().filter_map(|uri| details.remove_entry(uri));
+        Ok(each_recording(songs)
+            .map(|(uri, details)| track(uri, &details))
+            .collect())
+    }
+
     /// When only the songs can be found, the artists and albums are those the
     /// songs are from.
     pub async fn search(&self, query: &str) -> Result<(Vec<Track>, Found)> {
@@ -1013,6 +1030,18 @@ fn releases(artist: &metadata::Artist) -> Result<Vec<String>> {
         .collect()
 }
 
+/// A single is often on an album too, as another song to Spotify.
+fn each_recording(
+    songs: impl Iterator<Item = (String, metadata::Track)>,
+) -> impl Iterator<Item = (String, metadata::Track)> {
+    let mut seen = HashSet::new();
+    songs.filter(move |(_, song)| {
+        let mut ids = song.external_id.iter();
+        let recording = ids.find(|id| id.type_() == "isrc");
+        recording.is_none_or(|recording| seen.insert(recording.id().to_owned()))
+    })
+}
+
 fn albums_of(songs: &[(String, metadata::Track)]) -> Result<Vec<Album>> {
     let mut albums = Vec::new();
     for (_, song) in songs {
@@ -1431,6 +1460,33 @@ mod tests {
         };
         let expected = [1, 3, 4].map(|id| uri_of("album", &[id; 16]).unwrap());
         assert_eq!(releases(&artist).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_recording_counts_once_however_many_releases_it_is_on() {
+        let song = |uri: &str, ids: &[(&str, &str)]| {
+            let external_id = ids.iter().map(|(kind, id)| metadata::ExternalId {
+                type_: Some((*kind).into()),
+                id: Some((*id).into()),
+                ..Default::default()
+            });
+            let details = metadata::Track {
+                external_id: external_id.collect(),
+                ..Default::default()
+            };
+            (uri.to_owned(), details)
+        };
+        let songs = [
+            song("single", &[("isrc", "one")]),
+            song("on the album", &[("upc", "x"), ("isrc", "one")]),
+            song("another", &[("upc", "x"), ("isrc", "two")]),
+            song("unknown", &[]),
+            song("unknown too", &[]),
+        ];
+        let kept: Vec<String> = each_recording(songs.into_iter())
+            .map(|(uri, _)| uri)
+            .collect();
+        assert_eq!(kept, ["single", "another", "unknown", "unknown too"]);
     }
 
     #[test]

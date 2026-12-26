@@ -500,6 +500,10 @@ impl App {
         self.awaited = None;
         let list = list.to_owned();
         self.show_at_once(track, Some(list.clone()));
+        if is_artist(&list) {
+            // Only the popular ones are here.
+            self.request(Request::SongsBy(list.clone()));
+        }
         self.command(Command::Play { list, songs, index });
     }
 
@@ -627,6 +631,12 @@ impl App {
                     if matches!(self.arrival, Arrival::Awaited) {
                         self.arrival = Arrival::Later(Entrance::new(Way::AtOnce));
                     }
+                }
+                Event::SongsBy { artist, songs } => {
+                    self.command(Command::Extend {
+                        list: artist,
+                        songs,
+                    });
                 }
                 Event::Found { list, mut found } if self.page.shows(&list) => {
                     if let Some(query) = list.strip_prefix(SEARCH) {
@@ -4757,6 +4767,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn an_artist_goes_on_with_every_song_after_the_popular_ones() {
+        let (store, mut window) = with_playlists("whole-artist");
+        let (mut asked, mut commands, events) = listen_to_all(&mut window.app);
+        let mut all_asked = move || -> Vec<String> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::SongsBy(artist) => Some(artist),
+                    _ => None,
+                })
+                .collect()
+        };
+        window
+            .app
+            .play_songs("spotify:album:x", vec![named("a")], 0);
+        assert!(all_asked().is_empty(), "an album is whole");
+
+        let artist = "spotify:artist:x".to_owned();
+        window.app.play_songs(&artist, vec![named("a")], 0);
+        assert_eq!(all_asked(), [artist.as_str()]);
+        assert_eq!(played(&mut commands).len(), 2, "without waiting");
+
+        let songs = vec![named("a"), named("b")];
+        let every_song = Event::SongsBy {
+            artist: artist.clone(),
+            songs: songs.clone(),
+        };
+        events.send(every_song).unwrap();
+        window.settle();
+        let is_extended = std::iter::from_fn(|| commands.try_recv().ok()).any(|command| {
+            matches!(command, Command::Extend { list, songs: more } if list == artist && more == songs)
+        });
+        assert!(is_extended);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     fn with_playlists(name: &str) -> (Store, Window) {
