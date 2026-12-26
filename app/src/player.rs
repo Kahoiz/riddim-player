@@ -377,6 +377,10 @@ struct Player<'a> {
     shown: Option<Playback>,
     /// The song has yet to go on after a restart.
     left: Option<Left>,
+    /// The songs in Soloist's own queue, which it keeps when it starts again.
+    waiting_in_soloist: Vec<String>,
+    /// It has yet to say which those are, for a song that has just begun.
+    asks_for_queue: bool,
     /// Where the song that was asked for is to start, unless at its beginning.
     starts_at: Option<Duration>,
     /// The song Soloist was last told whether to repeat.
@@ -409,6 +413,8 @@ impl<'a> Player<'a> {
             volume: None,
             shown: kept.shown,
             left: kept.left,
+            waiting_in_soloist: Vec::new(),
+            asks_for_queue: false,
             starts_at: None,
             repeat_told_for: None,
             up_next_told: None,
@@ -682,11 +688,37 @@ impl<'a> Player<'a> {
                 self.activate().await?;
                 json!({"command": "play", "uri": uri})
             }
+            // It would play twice.
+            Action::AddToQueue(uri) if self.waiting_in_soloist.contains(&uri) => {
+                log::info!("the next song is still in Soloist's queue");
+                return Ok(());
+            }
             Action::AddToQueue(uri) => json!({"command": "add_to_queue", "uri": uri}),
             Action::SkipNext => json!({"command": "skip_next"}),
             Action::Pause => json!({"command": "pause"}),
         };
         self.soloist.send(command).await
+    }
+
+    /// Soloist cannot remove a song from its queue. When the first one is the
+    /// song that has just begun, that one is used instead, or it would play twice.
+    async fn hear_queue(&mut self, upcoming: &Value) -> Result<()> {
+        self.waiting_in_soloist = waiting(upcoming);
+        let was_asked = std::mem::take(&mut self.asks_for_queue);
+        let Some(first) = self.waiting_in_soloist.first() else {
+            self.queue.nothing_is_left_over();
+            return Ok(());
+        };
+        let is_playing = self.active && !self.queue.is_awaiting();
+        if !was_asked || !is_playing || self.queue.current() != Some(first.as_str()) {
+            return Ok(());
+        }
+        let Some(shown) = self.shown.as_ref().filter(|shown| shown.clock.playing) else {
+            return Ok(());
+        };
+        log::info!("the song that plays was in Soloist's queue too");
+        self.starts_at = Some(shown.clock.now());
+        self.soloist.send(json!({"command": "skip_next"})).await
     }
 
     async fn activate(&mut self) -> Result<()> {
@@ -725,7 +757,8 @@ impl<'a> Player<'a> {
         match event["type"].as_str().unwrap_or_default() {
             "auth_state" => return self.hear_sign_in(event).await,
             "playback_state" => return self.hear_playback(event).await,
-            "position_sync" => self.hear_position(&event["position"])?,
+            "position_sync" => return self.hear_position(&event["position"]).await,
+            "queue_changed" => return self.hear_queue(&event["upcoming"]).await,
             "error" => {
                 let message = event["message"].as_str().unwrap_or("unknown problem");
                 log::warn!("Soloist refused a command: {message}");
@@ -762,6 +795,7 @@ impl<'a> Player<'a> {
         let Some(mut track) = track(&state["item"]) else {
             return self.go_on_after_end().await;
         };
+        let was_asked_for = self.queue.is_awaiting() && self.queue.expected().is_none();
         let action = if self.active && self.is_unexpected(&track) {
             self.queue.reported_unexpected(&track.uri)
         } else {
@@ -771,6 +805,10 @@ impl<'a> Player<'a> {
 
         if self.queue.is_awaiting() {
             return Ok(());
+        }
+        if was_asked_for {
+            self.asks_for_queue = true;
+            self.soloist.send(json!({"command": "get_queue"})).await?;
         }
         // The list the user is looking at knows the song by the queue's URI,
         // and the library knows more about it than Soloist does.
@@ -833,13 +871,17 @@ impl<'a> Player<'a> {
         self.act(action).await
     }
 
-    fn hear_position(&mut self, position: &Value) -> Result<()> {
+    async fn hear_position(&mut self, position: &Value) -> Result<()> {
         // Soloist starts at zero, wherever the song that waits was left.
         if self.left.is_some() || self.queue.is_awaiting() {
             return Ok(());
         }
         if let Some(mut shown) = self.shown.clone() {
             shown.clock = clock(position, shown.clock.playing, unix_ms()?);
+            if let Some(position) = self.starts_at.take() {
+                self.seek(position).await?;
+                shown.clock.position = position;
+            }
             self.notice_start_over(&shown.clock);
             self.show(shown);
         }
@@ -893,6 +935,7 @@ impl<'a> Player<'a> {
 
     fn is_near_end(&self) -> bool {
         !self.queue.is_awaiting()
+            && !self.asks_for_queue
             && self.shown.as_ref().is_some_and(|shown| {
                 shown.clock.playing && is_near_end(&shown.clock, shown.duration())
             })
@@ -972,6 +1015,16 @@ fn volume(state: &Value) -> u8 {
 }
 
 /// `None` when nothing plays.
+/// Not what Soloist would play from a list or on its own.
+fn waiting(upcoming: &Value) -> Vec<String> {
+    let entries = upcoming.as_array().into_iter().flatten();
+    entries
+        .filter(|entry| entry["source"] == "queue")
+        .filter_map(|entry| entry["item"]["uri"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn track(item: &Value) -> Option<Track> {
     let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
     let details = &item["decorations"];
@@ -1193,23 +1246,46 @@ mod restart_tests {
         async fn connection(&self) -> Connection {
             let accepted = timeout(LONGEST_WAIT, self.listener.accept()).await;
             let (stream, _) = accepted.expect("it was not started").unwrap();
-            let mut connection = Connection(accept_async(stream).await.unwrap());
+            let mut connection = Connection {
+                socket: accept_async(stream).await.unwrap(),
+                queue: Vec::new(),
+            };
             assert_eq!(connection.command().await["command"], "get_auth_state");
             connection
         }
     }
 
-    struct Connection(WebSocketStream<TcpStream>);
+    struct Connection {
+        socket: WebSocketStream<TcpStream>,
+        queue: Vec<&'static str>,
+    }
 
     impl Connection {
+        /// Answers what is in the queue on the way.
         async fn command(&mut self) -> Value {
-            let message = timeout(LONGEST_WAIT, self.0.next()).await;
-            let message = message.expect("no command came").unwrap().unwrap();
-            serde_json::from_str(message.to_text().unwrap()).unwrap()
+            loop {
+                let message = timeout(LONGEST_WAIT, self.socket.next()).await;
+                let message = message.expect("no command came").unwrap().unwrap();
+                let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                if command["command"] != "get_queue" {
+                    return command;
+                }
+                self.tell_queue().await;
+            }
+        }
+
+        async fn tell_queue(&mut self) {
+            let entry = |uri: &&str| json!({"source": "queue", "item": {"uri": uri}});
+            let upcoming: Vec<Value> = self.queue.iter().map(entry).collect();
+            self.say(json!({"type": "queue_changed", "upcoming": upcoming}))
+                .await;
         }
 
         async fn say(&mut self, event: Value) {
-            self.0.send(Message::text(event.to_string())).await.unwrap();
+            self.socket
+                .send(Message::text(event.to_string()))
+                .await
+                .unwrap();
         }
 
         async fn sign_in(&mut self) {
@@ -1537,6 +1613,134 @@ mod restart_tests {
         assert!(commands.send(Command::Next).is_ok());
         assert_eq!(third.command().await["uri"], "b");
         fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_next_song_plays_once_though_the_app_was_closed_just_before_it() {
+        let stand_in = StandIn::new("plays-once").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 190_000).await;
+        let hand_over = first.command().await;
+        assert_eq!(
+            (&hand_over["command"], &hand_over["uri"]),
+            (&json!("add_to_queue"), &json!("c"))
+        );
+        close(commands, &events).await;
+
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut second = stand_in.connection().await;
+        second.queue = vec!["c"];
+        second.sign_in().await;
+        assert!(commands.send(Command::Resume).is_ok());
+        second.expect_play("b").await;
+        second.plays("b", 0).await;
+        assert_eq!(second.command().await["command"], "seek");
+        sleep(3 * HAND_OVER_CHECK).await;
+        second.plays("c", 0).await;
+        song_shown_at(&events, "c", 0, true).await;
+        assert!(commands.send(Command::Previous).is_ok());
+        let previous = second.command().await;
+        assert_eq!(
+            (&previous["command"], &previous["uri"]),
+            (&json!("play"), &json!("b")),
+            "nothing was added before that"
+        );
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_song_does_not_play_again_from_the_queue_soloist_kept() {
+        let stand_in = StandIn::new("not-again").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut first = stand_in.connection().await;
+        first.sign_in().await;
+        play(&commands);
+        first.expect_play("b").await;
+        first.plays("b", 188_000).await;
+        shown_at(&events, 188, true).await;
+        close(commands, &events).await;
+
+        let (commands, _wanted, _events) = start(&stand_in);
+        let mut second = stand_in.connection().await;
+        second.queue = vec!["b", "c"];
+        second.sign_in().await;
+        assert!(commands.send(Command::Resume).is_ok());
+        second.expect_play("b").await;
+        second.plays("b", 0).await;
+        // The answer takes a while, and nothing is added until then.
+        sleep(3 * HAND_OVER_CHECK).await;
+        let mut heard = [second.command().await, second.command().await];
+        heard.sort_by_key(|command| command["command"].to_string());
+        assert_eq!(heard[0]["command"], "seek");
+        assert_eq!(heard[1]["command"], "skip_next");
+
+        second.queue = vec!["c"];
+        second.tell_queue().await;
+        // It may say only this when the same song plays again.
+        second
+            .say(json!({"type": "position_sync", "position": {"position_ms": 0}}))
+            .await;
+        let seek = second.command().await;
+        assert_eq!(seek["command"], "seek");
+        assert!((188_000..195_000).contains(&seek["position_ms"].as_u64().unwrap()));
+
+        assert!(commands.send(Command::Previous).is_ok());
+        assert_eq!(second.command().await["uri"], "a", "nothing else was sent");
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_song_that_was_about_to_begin_and_is_chosen_plays_once() {
+        let stand_in = StandIn::new("chosen").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        assert!(commands.send(Command::Repeat(Repeat::All)).is_ok());
+        play(&commands);
+        soloist.expect_play("b").await;
+        soloist.plays("b", 190_000).await;
+        assert_eq!(soloist.command().await["command"], "add_to_queue");
+        soloist.queue = vec!["c"];
+        soloist.tell_queue().await;
+        let start_from_it = Command::Play {
+            list: "abc".into(),
+            songs: ["a", "b", "c"].map(track).into(),
+            index: 2,
+        };
+        assert!(commands.send(start_from_it).is_ok());
+        assert_eq!(soloist.command().await["command"], "play");
+        soloist.plays("c", 0).await;
+        assert_eq!(soloist.command().await["command"], "skip_next");
+
+        soloist.queue.clear();
+        soloist.tell_queue().await;
+        soloist.plays("c", 0).await;
+        assert_eq!(soloist.command().await["command"], "seek");
+        soloist.plays("c", 190_000).await;
+        let hand_over = soloist.command().await;
+        assert_eq!(
+            (&hand_over["command"], &hand_over["uri"]),
+            (&json!("add_to_queue"), &json!("a"))
+        );
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[test]
+    fn only_queued_songs_wait_in_soloist() {
+        let entry = |source: &str, uri: &str| json!({"source": source, "item": {"uri": uri}});
+        let upcoming = json!([
+            entry("queue", "a"),
+            entry("context", "b"),
+            entry("autoplay", "c"),
+            {"source": "queue"},
+        ]);
+        assert_eq!(waiting(&upcoming), ["a"]);
+        assert!(waiting(&Value::Null).is_empty());
     }
 
     #[tokio::test]

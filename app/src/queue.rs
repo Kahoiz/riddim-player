@@ -380,6 +380,11 @@ impl Queue {
         self.play(self.what_is_next()?)
     }
 
+    /// Soloist's queue is empty.
+    pub fn nothing_is_left_over(&mut self) {
+        self.leftover = false;
+    }
+
     /// Soloist has the current song as the next one too.
     pub fn is_current_handed_over(&self) -> bool {
         let next = self.what_is_next().and_then(|next| self.song_of(next));
