@@ -23,6 +23,8 @@ mod liking;
 mod links;
 mod lyrics;
 mod media_keys;
+#[cfg(windows)]
+mod memory;
 mod model;
 mod motion;
 #[cfg(any(windows, test))]
@@ -84,6 +86,9 @@ fn main() -> Result<()> {
     if let Some(drawing) = env::args().nth(1) {
         return smoothness::run(&drawing, store);
     }
+
+    #[cfg(windows)]
+    memory::give_back_after_start();
 
     let window = WindowSize::saved_in(&store);
     let options = eframe::NativeOptions {
