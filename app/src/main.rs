@@ -19,6 +19,8 @@ mod lyrics;
 mod media_keys;
 mod model;
 mod motion;
+#[cfg(any(windows, test))]
+mod pictures;
 mod play_button;
 mod player;
 #[cfg_attr(unix, path = "process_group_unix.rs")]
@@ -39,6 +41,8 @@ mod spotify;
 mod stars;
 mod store;
 mod switch;
+#[cfg(windows)]
+mod taskbar;
 mod themes;
 mod tone;
 mod tone_graph;

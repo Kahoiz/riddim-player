@@ -70,6 +70,11 @@ use crate::{
     widgets::{paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     worker::{Event, Request, Worker, with_like},
 };
+#[cfg(windows)]
+use crate::{
+    pictures::Colors,
+    taskbar::{Button, Taskbar},
+};
 
 const SIDEBAR_WIDTH: f32 = 270.0;
 const OPTIONS: &str = "playback-options";
@@ -162,6 +167,8 @@ pub struct App {
     account: Option<Account>,
     soloist_version: Option<String>,
     restart: Restart,
+    #[cfg(windows)]
+    taskbar: Option<Taskbar>,
     vinyl: Vinyl,
     covers: Covers,
     player_problem: Option<String>,
@@ -264,6 +271,8 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
+            #[cfg(windows)]
+            taskbar: window_handle(creation).and_then(|window| attach_to_taskbar(window, context)),
             vinyl: Vinyl::default(),
             covers: Covers::default(),
             player_problem: None,
@@ -339,6 +348,8 @@ impl App {
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
+            #[cfg(windows)]
+            taskbar: None,
             vinyl: Vinyl::default(),
             covers,
             player_problem: None,
@@ -501,6 +512,23 @@ impl App {
         } else {
             Command::Pause
         });
+    }
+
+    #[cfg(windows)]
+    fn taskbar_buttons(&mut self, context: &egui::Context) {
+        let clicked = self.taskbar.as_ref().map(Taskbar::take_clicked);
+        for button in clicked.unwrap_or_default() {
+            match button {
+                Button::Previous => self.command(Command::Previous),
+                Button::Toggle => self.toggle(),
+                Button::Next => self.command(Command::Next),
+            }
+        }
+        if let Some(taskbar) = &self.taskbar {
+            let playback = self.playback.as_ref();
+            let is_playing = playback.is_some_and(|playback| playback.clock.playing);
+            taskbar.show(is_playing, colors_of_buttons(context));
+        }
     }
 
     fn receive(&mut self, context: &egui::Context) {
@@ -1310,11 +1338,17 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also while the window is minimized.
+    fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+        self.receive(context);
+        #[cfg(windows)]
+        self.taskbar_buttons(context);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.report_speed(frame);
         self.covers.begin_frame();
         let context = ui.ctx().clone();
-        self.receive(&context);
         self.history_keys(&context);
         self.keys(&context);
         self.follow_size(&context);
@@ -1424,6 +1458,22 @@ fn window_handle(creation: &eframe::CreationContext<'_>) -> Option<*mut c_void> 
     match creation.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(window) => Some(window.hwnd.get() as *mut c_void),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn attach_to_taskbar(window: *mut c_void, context: &egui::Context) -> Option<Taskbar> {
+    Taskbar::attach(window, context, colors_of_buttons(context))
+        .inspect_err(|error| log::warn!("{error:#}"))
+        .ok()
+}
+
+#[cfg(windows)]
+fn colors_of_buttons(context: &egui::Context) -> Colors {
+    let visuals = &context.style_of(context.theme()).visuals;
+    Colors {
+        disc: visuals.hyperlink_color,
+        icon: visuals.panel_fill,
     }
 }
 
