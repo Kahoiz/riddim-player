@@ -16,22 +16,24 @@ use crate::{
     collection::{DraggedSong, Opened, paint_empty_slot},
     covers::large_version,
     home::{
-        Background, Block, COLUMNS, HOME, Home, Item, Kind, Layout, Module, Recents, Tiles, place,
-        refresh,
+        Background, Block, COLUMNS, HOME, Home, Item, Kind, LINE_HEIGHT, Layout, Module, Recents,
+        Tiles, place, refresh,
     },
     icons::{self, Icon},
-    model::Track,
+    model::{Artist, Track},
     motion, play_button,
     sidebar::scroll_towards_pointer,
+    spotify::is_artist,
     stars,
     themes::adapt,
     widgets::{
         accent, one_line, paint_cover, paint_portrait, paint_row, pressed, quarters, title_line,
     },
+    worker::Request,
 };
 
 mod adding;
-mod look_menu;
+mod module_menu;
 mod presets;
 
 use adding::Adding;
@@ -96,7 +98,7 @@ struct Held {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Handle {
-    Heading,
+    Grip,
     Corner,
 }
 
@@ -253,7 +255,7 @@ impl App {
         }
     }
 
-    /// The song, and the list it is played from.
+    /// The song, who it is by, and the list it is played from.
     pub(super) fn remember_played(&mut self) {
         let Some(playback) = self.playback.as_ref().filter(|it| it.clock.playing) else {
             return;
@@ -261,11 +263,43 @@ impl App {
         let song = Item::Song(playback.track.clone());
         let list = playback.list.as_deref();
         let list = list.and_then(|list| self.known_item(list));
-        for item in [Some(song), list].into_iter().flatten() {
+        // On the page of an artist, the songs of others with them are theirs too.
+        let kind = list.as_ref().map(Item::kind);
+        let maker = self.maker_of(&playback.track);
+        let maker = maker.filter(|maker| Some(maker.kind()) != kind);
+        for item in [Some(song), maker, list].into_iter().flatten() {
             let kind = item.kind();
+            let without_portrait =
+                (kind == Kind::Artists && item.covers().is_empty()).then(|| item.uri().to_owned());
             if Arc::make_mut(&mut self.recents).remember(item) {
                 self.save_recents(kind);
+                if let Some(artist) = without_portrait {
+                    self.request(Request::Portrait(artist));
+                }
             }
+        }
+    }
+
+    /// The first artist of a song, as the others are guests, or the podcast of an
+    /// episode.
+    fn maker_of(&self, song: &Track) -> Option<Item> {
+        let maker = song.links.as_ref()?.artists.first()?;
+        self.known_item(&maker.uri).or_else(|| {
+            is_artist(&maker.uri).then(|| {
+                Item::from(&Artist {
+                    uri: maker.uri.clone(),
+                    name: maker.name.clone(),
+                    cover: None,
+                })
+            })
+        })
+    }
+
+    pub(super) fn show_portrait(&mut self, artist: &Artist) {
+        let artists = Arc::make_mut(&mut self.recents).of_mut(Kind::Artists);
+        let now = |uri: &str| (uri == artist.uri).then(|| Item::from(artist));
+        if refresh(artists.iter_mut(), now) {
+            self.save_recents(Kind::Artists);
         }
     }
 
@@ -303,8 +337,7 @@ impl App {
         let corner = page.min.to_vec2();
         let mut lifted = None;
         for (module, place) in home.modules.iter().zip(&places) {
-            let is_lifted =
-                held.is_some_and(|(id, by, _)| id == module.id && by == Handle::Heading);
+            let is_lifted = held.is_some_and(|(id, by, _)| id == module.id && by == Handle::Grip);
             if is_lifted {
                 lifted = Some((module, *place));
                 continue;
@@ -346,13 +379,12 @@ impl App {
             return;
         };
         scroll_towards_pointer(ui);
-        ui.ctx().set_cursor_icon(match held.by {
-            Handle::Heading => CursorIcon::Grabbing,
-            Handle::Corner => CursorIcon::ResizeNwSe,
-        });
+        if held.by == Handle::Corner {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+        }
         let at = pointer - held.offset - corner;
         let layout = self.settings.home.layout;
-        if layout == Layout::Shelves && held.by == Handle::Heading {
+        if layout == Layout::Shelves && held.by == Handle::Grip {
             let (top, bottom) = (at.y, at.y + places[index].height());
             let above = index.checked_sub(1);
             let above = above.filter(|above| top < places[*above].center().y);
@@ -366,7 +398,7 @@ impl App {
         let before = held.before.clone();
         let mut wanted = before[index];
         match held.by {
-            Handle::Heading => (wanted.column, wanted.row) = grid.nearest(at),
+            Handle::Grip => (wanted.column, wanted.row) = grid.nearest(at),
             Handle::Corner => {
                 let size = at - places[index].min.to_vec2() + Vec2::splat(GAP);
                 let (width, height) = grid.nearest(size);
@@ -482,30 +514,19 @@ impl App {
         more: Option<More>,
     ) {
         let id = Id::unique(("module", module.id));
-        let (look_id, add_id) = (id.with("look"), id.with("add"));
+        let (more_id, add_id) = (id.with("more"), id.with("add"));
         let is_open = |id: Id| Popup::is_id_open(ui.ctx(), id);
-        let is_menu_open = is_open(look_id) || is_open(add_id);
+        let is_menu_open = is_open(more_id) || is_open(add_id);
         let held = self.home_page.held.as_ref().map(|held| held.module);
         let is_dragging = ui.input(|input| input.pointer.is_decidedly_dragging());
-        let is_pointed_at = ui.rect_contains_pointer(area) && !is_dragging;
+        let whole = ui.interact(area, id.with("area"), Sense::hover());
+        let is_pointed_at = whole.contains_pointer() && !is_dragging;
         let has_tools =
             held == Some(module.id) || is_menu_open || (held.is_none() && is_pointed_at);
 
-        let response = if has_tools || more.is_some() || !module.name.is_empty() {
-            ui.interact(heading, id.with("heading"), Sense::click_and_drag())
-                .on_hover_cursor(CursorIcon::Grab)
-        } else {
-            return;
-        };
-        if response.drag_started_by(PointerButton::Primary) {
-            let from = ui.input(|input| input.pointer.press_origin());
-            self.hold(
-                module.id,
-                Handle::Heading,
-                from.unwrap_or(area.min) - area.min,
-            );
-        }
         if has_tools && module.name.is_empty() {
+            // What this hides is not to be clicked.
+            ui.interact(heading, id.with("heading"), Sense::CLICK);
             ui.painter()
                 .rect_filled(heading, CornerRadius::same(ROUNDING), fill);
         }
@@ -520,7 +541,8 @@ impl App {
             self.arrows(tools, module, more);
         }
         if has_tools {
-            self.tools(tools, module, (look_id, add_id));
+            self.tools(tools, module, (more_id, add_id));
+            self.grip(tools, module, area);
         }
         let name = heading.with_max_x(tools.min_rect().left().min(heading.right()));
         let text = RichText::new(&module.name).size(NAME_SIZE).strong();
@@ -540,33 +562,46 @@ impl App {
         ui.add_space(PADDING);
     }
 
-    fn tools(&mut self, ui: &mut Ui, module: &Module, (look_id, add_id): (Id, Id)) {
-        if icons::button(ui, Icon::Remove, TOOL_SIZE - 2.0, "Remove") {
-            self.remove_module(ui.ctx(), module.id);
+    fn grip(&mut self, ui: &mut Ui, module: &Module, area: Rect) {
+        let size = Vec2::splat(TOOL_SIZE + 2.0 * TOOL_MARGIN);
+        let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+        let id = Id::unique(("module", module.id)).with("grip");
+        let response = ui.interact(place, id, Sense::DRAG);
+        if response.drag_started_by(PointerButton::Primary) {
+            let from = ui.input(|input| input.pointer.press_origin());
+            let from = from.unwrap_or(area.min);
+            self.hold(module.id, Handle::Grip, from - area.min);
         }
+        let color = if response.hovered() || response.dragged() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        icons::paint(ui.painter(), Icon::Grip, place, TOOL_SIZE, color);
+        response.on_hover_text("Drag to move");
+    }
+
+    fn tools(&mut self, ui: &mut Ui, module: &Module, (more_id, add_id): (Id, Id)) {
+        let is_open = Popup::is_id_open(ui.ctx(), more_id);
+        let more = icons::toggle_response(ui, Icon::More, TOOL_SIZE, "More", is_open);
+        self.module_menu(&more, more_id, module);
         if module.kind != Kind::Recents {
             let is_open = Popup::is_id_open(ui.ctx(), add_id);
             let add = icons::toggle_response(ui, Icon::Plus, TOOL_SIZE, "Add", is_open);
             self.adding_menu(&add, add_id, module);
         }
-        let is_open = Popup::is_id_open(ui.ctx(), look_id);
-        let look = icons::toggle_response(ui, Icon::Look, TOOL_SIZE, "Look", is_open);
-        self.look_menu(&look, look_id, module);
-        // The whole heading can be held, and this tells so.
-        let size = Vec2::splat(TOOL_SIZE + 2.0 * TOOL_MARGIN);
-        let (grip, response) = ui.allocate_exact_size(size, Sense::hover());
-        response.on_hover_text("Drag to move");
-        let color = ui.visuals().weak_text_color();
-        icons::paint(ui.painter(), Icon::Grip, grip, TOOL_SIZE, color);
     }
 
-    fn look_menu(&mut self, button: &Response, id: Id, module: &Module) {
+    fn module_menu(&mut self, button: &Response, id: Id, module: &Module) {
         let mut chosen = module.clone();
-        Popup::menu(button)
+        let menu = Popup::menu(button)
             .id(id)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| look_menu::show(ui, id, &mut chosen));
-        if chosen != *module {
+            .show(|ui| module_menu::show(ui, id, &mut chosen));
+        if menu.is_some_and(|menu| menu.inner) {
+            Popup::close_id(&button.ctx, id);
+            self.remove_module(&button.ctx, module.id);
+        } else if chosen != *module {
             self.change_home(|home| {
                 if let Some(module) = home.module_mut(chosen.id) {
                     *module = chosen;
@@ -625,11 +660,19 @@ impl App {
         };
         let layout = self.settings.home.layout;
         if items.is_empty() {
-            let tiles = Tiles::of(module.look, USUAL_COUNT, area.size(), layout);
+            let tiles = Tiles::of(module.look, USUAL_COUNT, area.size(), layout, 1);
             nothing_yet(ui, module, &tiles, area);
             return None;
         }
-        let tiles = Tiles::of(module.look, items.len(), area.size(), layout);
+        let has_more_than_names = items.iter().any(|item| !item.below().is_empty());
+        let text_lines = if has_more_than_names { 2 } else { 1 };
+        let (tiles, items) = if module.kind == Kind::Recents {
+            let tiles = Tiles::one_page(module.look, area.size(), layout, text_lines);
+            (tiles, &items[..items.len().min(tiles.on_page())])
+        } else {
+            let tiles = Tiles::of(module.look, items.len(), area.size(), layout, text_lines);
+            (tiles, items)
+        };
         let is_sideways = tiles.scrolls_sideways();
         let turned = self.home_page.turned.take_if(|(id, _)| *id == module.id);
         let size = tiles.size(items.len());
@@ -807,13 +850,23 @@ impl App {
                 ui.visuals().strong_text_color()
             };
             let height = vec2(area.width(), 28.0);
-            let top = Rect::from_min_size(pos2(area.left(), middle - 26.0), height);
+            let above_middle = if item.below().is_empty() { 14.0 } else { 26.0 };
+            let top = Rect::from_min_size(pos2(area.left(), middle - above_middle), height);
             one_line(ui, top, name.color(color));
             one_line(ui, top.translate(vec2(0.0, 26.0)), below);
             return;
         }
-        let area =
-            Rect::from_center_size(area.center(), vec2(area.width(), area.height().min(36.0)));
+        if item.below().is_empty() {
+            let name = if tiles.is_text_beside {
+                area
+            } else {
+                area.with_max_y(area.top() + LINE_HEIGHT)
+            };
+            title_line(ui, name, item.name(), is_playing);
+            return;
+        }
+        let height = area.height().min(2.0 * LINE_HEIGHT);
+        let area = Rect::from_center_size(area.center(), vec2(area.width(), height));
         let (top, bottom) = area.split_top_bottom_at_fraction(0.5);
         title_line(ui, top, item.name(), is_playing);
         one_line(ui, bottom, below);
@@ -900,7 +953,7 @@ fn nothing_yet(ui: &mut Ui, module: &Module, tiles: &Tiles, area: Rect) {
     let text = if tiles.is_row {
         text
     } else {
-        text.with_max_y(text.top() + 18.0)
+        text.with_max_y(text.top() + LINE_HEIGHT)
     };
     let hint = format!("Add {}", module.kind.name().to_lowercase());
     one_line(ui, text, RichText::new(hint).weak());

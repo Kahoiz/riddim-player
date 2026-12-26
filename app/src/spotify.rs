@@ -271,6 +271,15 @@ impl Spotify {
             .with_context(|| format!("Spotify has no details for {uri}"))
     }
 
+    pub async fn portrayed(&self, uri: &str) -> Result<Artist> {
+        let artist = self.artist(uri).await?;
+        Ok(Artist {
+            uri: uri.to_owned(),
+            name: artist.name().to_owned(),
+            cover: portrait(&artist),
+        })
+    }
+
     /// Albums first, then singles.
     pub async fn albums_by(&self, artist: &str) -> Result<Vec<Album>> {
         let uris = releases(&self.artist(artist).await?)?;

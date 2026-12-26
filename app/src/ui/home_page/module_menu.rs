@@ -1,6 +1,7 @@
-//! The name of a module, how it shows what is in it, and what is behind that.
+//! What is seldom changed about a module: its name, how it looks, and whether
+//! it is there at all.
 
-use eframe::egui::{Id, TextEdit, Ui, vec2};
+use eframe::egui::{CollapsingHeader, Id, TextEdit, Ui, vec2};
 
 use crate::{
     color_picker,
@@ -13,7 +14,8 @@ const WIDTH: f32 = 200.0;
 const LONGEST_NAME: usize = 60;
 const FIRST_COLOR: Rgb = Rgb([38, 70, 83]);
 
-pub(super) fn show(ui: &mut Ui, id: Id, module: &mut Module) {
+/// Whether it is to be removed.
+pub(super) fn show(ui: &mut Ui, id: Id, module: &mut Module) -> bool {
     ui.set_width(WIDTH);
     ui.add(
         TextEdit::singleline(&mut module.name)
@@ -23,23 +25,31 @@ pub(super) fn show(ui: &mut Ui, id: Id, module: &mut Module) {
             .desired_width(f32::INFINITY),
     );
     ui.add_space(4.0);
-    if module.kind == Kind::Recents {
-        let mut recent = module.recent;
-        choices(
-            ui,
-            &mut recent,
-            &Recents::KINDS.map(|kind| (kind, kind.name())),
-        );
-        if recent != module.recent {
-            module.show_recent(recent);
-        }
-        ui.add_space(4.0);
-        ui.weak("Show as");
-    }
     let looks = [(Look::Covers, "Covers"), (Look::Rows, "Rows")];
     choices(ui, &mut module.look, &looks);
     ui.add_space(4.0);
-    ui.weak("Background");
+    if module.kind == Kind::Recents {
+        CollapsingHeader::new("Show")
+            .id_salt(id.with("recent"))
+            .show(ui, |ui| recent(ui, module));
+    }
+    CollapsingHeader::new("Background")
+        .id_salt(id)
+        .show(ui, |ui| background(ui, id, module));
+    ui.separator();
+    ui.button("Remove").clicked()
+}
+
+fn recent(ui: &mut Ui, module: &mut Module) {
+    let mut recent = module.recent;
+    let kinds = Recents::KINDS.map(|kind| (kind, kind.name()));
+    choices(ui, &mut recent, &kinds);
+    if recent != module.recent {
+        module.show_recent(recent);
+    }
+}
+
+fn background(ui: &mut Ui, id: Id, module: &mut Module) {
     let own = match module.background {
         Some(Background::Own(own)) => own,
         _ => FIRST_COLOR,

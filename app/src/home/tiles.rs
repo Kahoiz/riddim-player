@@ -8,8 +8,8 @@ pub const ROW_HEIGHT: f32 = 44.0;
 /// Above and below the cover in a row, together.
 const ROW_MARGINS: f32 = 10.0;
 const NARROWEST_ROW: f32 = 300.0;
-/// Below a cover.
-const TEXT_HEIGHT: f32 = 42.0;
+pub const LINE_HEIGHT: f32 = 18.0;
+/// Between a cover and its name.
 const ABOVE_TEXT: f32 = 6.0;
 const SMALLEST_COVER: f32 = 72.0;
 const LARGEST_COVER: f32 = 240.0;
@@ -39,13 +39,15 @@ pub struct Tiles {
     columns: usize,
     lines: usize,
     rest: Rest,
-    is_text_beside: bool,
+    pub is_text_beside: bool,
     pub is_row: bool,
 }
 
 impl Tiles {
     /// None of them is ever cut in half, except at the end of a shelf.
-    pub fn of(look: Look, count: usize, area: Vec2, layout: Layout) -> Self {
+    /// `text_lines` is how many there are below a cover.
+    pub fn of(look: Look, count: usize, area: Vec2, layout: Layout, text_lines: usize) -> Self {
+        let text = ABOVE_TEXT + text_lines as f32 * LINE_HEIGHT;
         let is_shelf = layout == Layout::Shelves;
         match look {
             Look::Rows => Self::rows(area, is_shelf),
@@ -62,30 +64,49 @@ impl Tiles {
             Look::Covers => {
                 let grid = if is_shelf {
                     Grid {
-                        cover: area.y - TEXT_HEIGHT,
+                        cover: area.y - text,
                         gap: GAP,
                         columns: 1,
                         lines: 1,
                     }
                 } else {
-                    all_covers(count, area).unwrap_or_else(|| page_of_covers(area))
+                    all_covers(count, area, text).unwrap_or_else(|| page_of_covers(area, text))
                 };
-                let cover = grid.cover.clamp(1.0, LARGEST_COVER);
-                Self {
-                    cell: vec2(cover, cover + TEXT_HEIGHT),
-                    gap: vec2(grid.gap, GAP),
-                    cover,
-                    columns: grid.columns,
-                    lines: grid.lines,
-                    rest: if is_shelf {
-                        Rest::Right
-                    } else {
-                        Rest::NextPage
-                    },
-                    is_text_beside: false,
-                    is_row: false,
-                }
+                let rest = if is_shelf {
+                    Rest::Right
+                } else {
+                    Rest::NextPage
+                };
+                Self::covers(&grid, text, rest)
             }
+        }
+    }
+
+    /// The same however many there are, for lists that grow by themselves. Those
+    /// after the first `on_page` are to be left out.
+    pub fn one_page(look: Look, area: Vec2, layout: Layout, text_lines: usize) -> Self {
+        let text = ABOVE_TEXT + text_lines as f32 * LINE_HEIGHT;
+        match look {
+            Look::Rows => Self::rows(area, layout == Layout::Shelves),
+            Look::Covers => Self::covers(&page_of_covers(area, text), text, Rest::NextPage),
+        }
+    }
+
+    pub fn on_page(&self) -> usize {
+        self.columns * self.lines
+    }
+
+    fn covers(grid: &Grid, text: f32, rest: Rest) -> Self {
+        let cover = grid.cover.clamp(1.0, LARGEST_COVER);
+        Self {
+            cell: vec2(cover, cover + text),
+            gap: vec2(grid.gap, GAP),
+            cover,
+            columns: grid.columns,
+            lines: grid.lines,
+            rest,
+            is_text_beside: false,
+            is_row: false,
         }
     }
 
@@ -114,7 +135,7 @@ impl Tiles {
     }
 
     pub fn size(&self, count: usize) -> Vec2 {
-        let on_page = self.columns * self.lines;
+        let on_page = self.on_page();
         let (columns, lines) = match self.rest {
             Rest::Below => (self.columns.min(count), count.div_ceil(self.columns)),
             Rest::Right => (count.div_ceil(self.lines), self.lines.min(count)),
@@ -184,10 +205,10 @@ struct Grid {
 }
 
 /// As large as they can be while all are seen. `None` if they would be too small.
-fn all_covers(count: usize, area: Vec2) -> Option<Grid> {
+fn all_covers(count: usize, area: Vec2, text: f32) -> Option<Grid> {
     let grids = (1..=count.max(1)).map(|columns| {
         let lines = count.max(1).div_ceil(columns);
-        let height = share(area.y, lines, GAP) - TEXT_HEIGHT;
+        let height = share(area.y, lines, GAP) - text;
         let cover = share(area.x, columns, GAP).min(height);
         Grid {
             cover: cover.min(LARGEST_COVER),
@@ -201,10 +222,10 @@ fn all_covers(count: usize, area: Vec2) -> Option<Grid> {
 }
 
 /// As wide as the area, and with as little as possible of it left empty.
-fn page_of_covers(area: Vec2) -> Grid {
-    let most_lines = fitting(area.y, SMALLEST_COVER + TEXT_HEIGHT, GAP);
+fn page_of_covers(area: Vec2, text: f32) -> Grid {
+    let most_lines = fitting(area.y, SMALLEST_COVER + text, GAP);
     let pages = (1..=most_lines).flat_map(|lines| {
-        let highest = (share(area.y, lines, GAP) - TEXT_HEIGHT).clamp(1.0, LARGEST_COVER);
+        let highest = (share(area.y, lines, GAP) - text).clamp(1.0, LARGEST_COVER);
         let fitting = fitting(area.x, highest, GAP);
         // They get smaller to fill the width, or the gaps get wider.
         [fitting, fitting + 1].map(|columns| {
@@ -221,7 +242,7 @@ fn page_of_covers(area: Vec2) -> Grid {
     let pages = pages.filter(|page| page.gap <= WIDEST_GAP || page.columns == 1);
     let used = |page: &Grid| {
         let cells = (page.columns * page.lines) as f32;
-        cells * page.cover * (page.cover + TEXT_HEIGHT)
+        cells * page.cover * (page.cover + text)
     };
     let best = pages.max_by(|one, other| used(one).total_cmp(&used(other)));
     best.unwrap_or(Grid {
@@ -249,7 +270,7 @@ mod tests {
     const LAYOUTS: [Layout; 2] = [Layout::Shelves, Layout::Board];
 
     fn board(count: usize, area: Vec2) -> Tiles {
-        Tiles::of(Look::Covers, count, area, Layout::Board)
+        Tiles::of(Look::Covers, count, area, Layout::Board, 2)
     }
 
     #[test]
@@ -261,6 +282,16 @@ mod tests {
         }
         assert!(board(2, area).cover > board(4, area).cover);
         assert!(board(4, area * 1.5).cover > board(4, area).cover);
+    }
+
+    #[test]
+    fn names_alone_leave_more_room_for_the_covers() {
+        let area = vec2(900.0, 200.0);
+        for layout in LAYOUTS {
+            let of = |lines| Tiles::of(Look::Covers, 4, area, layout, lines);
+            assert_eq!(of(1).cover, of(2).cover + LINE_HEIGHT);
+            assert!(of(1).size(4).y <= area.y + 0.1);
+        }
     }
 
     #[test]
@@ -287,9 +318,22 @@ mod tests {
     }
 
     #[test]
+    fn one_page_fits_and_does_not_need_to_scroll() {
+        for area in [vec2(372.0, 174.0), vec2(1290.0, 340.0), vec2(700.0, 600.0)] {
+            for look in [Look::Covers, Look::Rows] {
+                for layout in LAYOUTS {
+                    let tiles = Tiles::one_page(look, area, layout, 1);
+                    let size = tiles.size(tiles.on_page());
+                    assert!(size.x <= area.x + 0.1 && size.y <= area.y + 0.1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_shelf_goes_on_to_the_right() {
         let area = vec2(400.0, 200.0);
-        let shelf = Tiles::of(Look::Covers, 50, area, Layout::Shelves);
+        let shelf = Tiles::of(Look::Covers, 50, area, Layout::Shelves, 2);
         assert!(shelf.size(50).y <= area.y && shelf.size(50).x > area.x);
         assert!(shelf.scrolls_sideways() && !shelf.has_pages());
     }
@@ -301,7 +345,7 @@ mod tests {
             (Layout::Shelves, vec2(0.0, 1.0)),
             (Layout::Board, vec2(1.0, 0.0)),
         ] {
-            let rows = Tiles::of(Look::Rows, 8, area, layout);
+            let rows = Tiles::of(Look::Rows, 8, area, layout, 2);
             assert_eq!(rows.size(8), area);
             let step = rows.cell + rows.gap;
             assert_eq!(rows.place(1).min.to_vec2(), second * step);
@@ -320,7 +364,7 @@ mod tests {
         for look in [Look::Covers, Look::Rows] {
             for count in [0, 1, 30] {
                 for layout in LAYOUTS {
-                    let tiles = Tiles::of(look, count, vec2(1.0, 1.0), layout);
+                    let tiles = Tiles::of(look, count, vec2(1.0, 1.0), layout, 2);
                     let size = tiles.size(count);
                     assert!(size.x >= 0.0 && size.y >= 0.0);
                     assert!(tiles.columns > 0 && tiles.lines > 0);

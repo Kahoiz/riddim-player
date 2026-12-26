@@ -11,6 +11,8 @@ const PACE: f32 = 0.25;
 const SAME_PLACE: f32 = 0.5;
 /// Two things happen one after the other.
 const LEAVING_PACE: f32 = 1.8;
+/// Up, across and down again.
+const SWING_PACE: f32 = 1.4;
 /// How far a page slides.
 const SLIDE: f32 = 48.0;
 
@@ -32,6 +34,16 @@ pub fn is_animated(context: &Context) -> bool {
 /// From 0 to 1, for a row that began to leave its list `age` seconds ago.
 pub fn leaving(context: &Context, age: f64) -> f32 {
     progress(age as f32, pace(context) * LEAVING_PACE)
+}
+
+/// From 0 to 1, for a pickup that was lifted at `since`.
+pub fn swing(context: &Context, since: f64) -> f32 {
+    let age = context.input(|input| input.time) - since;
+    let progress = progress(age as f32, pace(context) * SWING_PACE);
+    if progress < 1.0 {
+        context.request_repaint();
+    }
+    progress
 }
 
 /// From 0 to 1.

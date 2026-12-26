@@ -14,7 +14,7 @@ use crate::{
     icons,
     model::{Found, LIKED_SONGS, Track},
     ui::TYPING_PAUSE,
-    widgets::{accent, paint_row, two_lines},
+    widgets::{accent, paint_row, title_line, two_lines},
     worker::Request,
 };
 
@@ -196,7 +196,11 @@ impl App {
             pos2(picture.right() + 10.0, inside.top()),
             pos2(sign.left() - PADDING, inside.bottom()),
         );
-        two_lines(ui, text, item.name(), item.below());
+        if item.below().is_empty() {
+            title_line(ui, text, item.name(), false);
+        } else {
+            two_lines(ui, text, item.name(), item.below());
+        }
         let (icon, color) = if is_in {
             (Icon::Remove, accent(ui))
         } else {

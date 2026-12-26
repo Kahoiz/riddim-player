@@ -22,13 +22,15 @@ way of that are left out.
 - **Home**: your own page of albums, artists, songs, playlists, podcasts and recents
 - **Star ratings**: half stars, sortable
 - **Playlists**: create, delete, drag songs in
-- **Folders** for playlists, brought over from Spotify
+- **Folders** for playlists
 - **Favourites**: songs, albums and podcasts
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts
 
-Folders come over from Spotify once. What you change in them stays on your computer,
-as do Home and ratings.
+**Synced with Spotify**: playlists, liked songs, albums and podcasts.
+
+**Copied from Spotify once**: folders. After that they stay on your computer, as do Home
+and ratings.
 
 ### Playback
 
@@ -37,12 +39,13 @@ as do Home and ratings.
 - **Queue**
 - **Shuffle**: truly random
 - **Lyrics**
+- **Discord status**: the song, its cover and the time
 
 ### Look
 
-- **Themes**: dark, light, Catppuccin, any accent colour
+- **Themes**: ten, among them Catppuccin, Dracula and Nord, with any accent colour
 - **Layout**: shelves or a board for Home, compact list, folding side panel
-- **Vinyl**: spins with the song, any colour, four finishes
+- **Vinyl**: spins with the song, any colours, 16 finishes from marble to splatter, a pickup that follows the song
 
 ## Numbers
 
@@ -134,6 +137,7 @@ analytics.
 - **On your computer**: Home, Recents, ratings, folders, settings, API key and sign-in
 - **Spotify**: gets what you play, search for and change, as with its own app. Its
   [privacy policy](https://www.spotify.com/legal/privacy-policy/) applies
+- **Discord**: gets what you play, only if you turn that on under Options
 - **GitHub**: asked for updates, told nothing about you beyond what any download does
 
 You sign in on Spotify's own page. Riddim never sees your password.

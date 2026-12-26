@@ -1,0 +1,134 @@
+//! The arm that follows the song across the record, from the edge to the label.
+
+mod arm;
+
+use std::f32::consts::PI;
+
+use eframe::egui::{Rect, Ui, emath::easing, lerp};
+
+use crate::motion;
+
+/// Of the song. The pickup is lifted for any further way.
+const JUMP: f32 = 0.02;
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Pickup {
+    song: Option<String>,
+    /// Of the song, from 0 to 1.
+    progress: f32,
+    needle: Option<Needle>,
+    swing: Option<Swing>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Needle {
+    /// From 0 at the edge to 1 at the label.
+    place: f32,
+    /// From 0 on the record to 1.
+    height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Swing {
+    from: Needle,
+    since: f64,
+}
+
+impl Pickup {
+    /// `area` is that of the record.
+    pub fn show(&mut self, ui: &Ui, area: Rect, song: Option<&str>, progress: f32) {
+        let needle = self.follow(ui, song, progress.clamp(0.0, 1.0));
+        let radius = area.size().min_elem() / 2.0;
+        arm::paint(ui, area.center(), radius, needle.place, needle.height);
+    }
+
+    /// Another swing starts from wherever the last one has come to.
+    fn follow(&mut self, ui: &Ui, song: Option<&str>, progress: f32) -> Needle {
+        let is_far = (progress - self.progress).abs() > JUMP;
+        if let Some(from) = self.needle
+            && (is_far || self.song.as_deref() != song)
+        {
+            let since = ui.input(|input| input.time);
+            self.swing = Some(Swing { from, since });
+        }
+        if self.song.as_deref() != song {
+            self.song = song.map(str::to_owned);
+        }
+        self.progress = progress;
+        let mut needle = Needle {
+            place: progress,
+            height: 0.0,
+        };
+        if let Some(Swing { from, since }) = self.swing {
+            let done = motion::swing(ui.ctx(), since);
+            if done < 1.0 {
+                needle.place = lerp(from.place..=progress, easing::cubic_in_out(done));
+                needle.height = lerp(from.height..=(PI * done).sin(), done.sqrt());
+            } else {
+                self.swing = None;
+            }
+        }
+        self.needle = Some(needle);
+        needle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Context, RawInput};
+
+    use super::*;
+
+    fn follow(
+        pickup: &mut Pickup,
+        context: &Context,
+        time: f64,
+        song: &str,
+        progress: f32,
+    ) -> Needle {
+        let input = RawInput {
+            time: Some(time),
+            ..RawInput::default()
+        };
+        let mut needle = None;
+        let mut output = context.run_ui(input, |ui| {
+            needle = Some(pickup.follow(ui, Some(song), progress));
+        });
+        output.textures_delta.clear();
+        needle.unwrap()
+    }
+
+    fn on_record(place: f32) -> Needle {
+        Needle { place, height: 0.0 }
+    }
+
+    #[test]
+    fn it_follows_a_song_and_swings_to_the_next() {
+        let context = Context::default();
+        motion::set_pace(&context, true);
+        let mut pickup = Pickup::default();
+        let mut at = |time, song, progress| follow(&mut pickup, &context, time, song, progress);
+        assert_eq!(at(0.0, "a", 0.8), on_record(0.8), "it starts in place");
+        assert_eq!(at(1.0, "a", 0.81), on_record(0.81));
+        assert_eq!(at(2.0, "b", 0.0), on_record(0.81));
+        let halfway = at(2.15, "b", 0.0);
+        assert!(0.0 < halfway.place && halfway.place < 0.81 && halfway.height > 0.5);
+
+        let skipped = at(2.15, "c", 0.0);
+        assert_eq!(skipped, halfway, "it goes on from where it is");
+        assert_eq!(at(3.0, "c", 0.01), on_record(0.01));
+
+        assert_eq!(at(4.0, "c", 0.5), on_record(0.01));
+        assert!(at(4.15, "c", 0.5).height > 0.5, "also within a song");
+        assert_eq!(at(5.0, "c", 0.5), on_record(0.5));
+    }
+
+    #[test]
+    fn it_is_there_at_once_without_animations() {
+        let context = Context::default();
+        motion::set_pace(&context, false);
+        let mut pickup = Pickup::default();
+        follow(&mut pickup, &context, 0.0, "a", 0.8);
+        assert_eq!(follow(&mut pickup, &context, 1.0, "b", 0.0), on_record(0.0));
+    }
+}

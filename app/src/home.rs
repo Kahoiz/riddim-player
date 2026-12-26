@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use board::{Block, COLUMNS, place, settle};
 pub use preset::Preset;
 pub use recents::Recents;
-pub use tiles::{ROW_HEIGHT, Tiles};
+pub use tiles::{LINE_HEIGHT, ROW_HEIGHT, Tiles};
 
 use crate::{
     model::{Album, Artist, LIKED_SONGS, List, Playlist, Show, Track},
@@ -142,7 +142,7 @@ impl Item {
     pub fn liked_songs() -> Self {
         Self::List(Shortcut {
             list: List::liked_songs(),
-            below: "Playlist".to_owned(),
+            below: String::new(),
             covers: Vec::new(),
         })
     }
@@ -161,8 +161,11 @@ impl Item {
         }
     }
 
+    /// Nothing if there is no more to tell than the module does.
     pub fn below(&self) -> &str {
         match self {
+            // Saved that way until 1.2.3.
+            Self::List(shortcut) if matches!(shortcut.below.as_str(), "Artist" | "Playlist") => "",
             Self::List(shortcut) => &shortcut.below,
             Self::Song(song) => &song.artists,
         }
@@ -215,13 +218,13 @@ impl From<&Album> for Item {
 
 impl From<&Artist> for Item {
     fn from(artist: &Artist) -> Self {
-        shortcut(&artist.uri, &artist.name, "Artist", artist.cover.as_slice())
+        shortcut(&artist.uri, &artist.name, "", artist.cover.as_slice())
     }
 }
 
 impl From<&Playlist> for Item {
     fn from(playlist: &Playlist) -> Self {
-        let below = playlist.owner.as_deref().unwrap_or("Playlist");
+        let below = playlist.owner.as_deref().unwrap_or_default();
         shortcut(&playlist.uri, &playlist.name, below, &playlist.covers)
     }
 }
@@ -438,6 +441,27 @@ mod tests {
         assert_eq!(home, before);
         assert!(home.remove(99).is_none());
         assert_eq!(home.create(Kind::Songs), 7, "ids are not used again");
+    }
+
+    #[test]
+    fn what_a_module_tells_is_not_said_again_below_its_items() {
+        let artist = Item::from(&Artist {
+            name: "Ella".into(),
+            ..Artist::default()
+        });
+        let own = Playlist::default();
+        let of_another = Playlist {
+            owner: Some("Nina".into()),
+            ..own.clone()
+        };
+        for item in [artist, Item::from(&own), Item::liked_songs()] {
+            assert_eq!(item.below(), "");
+        }
+        assert_eq!(Item::from(&of_another).below(), "Nina");
+        assert_eq!(
+            shortcut("spotify:artist:a", "Ella", "Artist", &[]).below(),
+            ""
+        );
     }
 
     #[test]

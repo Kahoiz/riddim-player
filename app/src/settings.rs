@@ -34,12 +34,18 @@ pub struct Settings {
     pub label: LabelPicture,
     /// Another look for each album or playlist, instead of the one above.
     pub random_vinyl: bool,
+    /// On the record, following the song.
+    pub shows_pickup: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
     /// second click.
     pub double_click_plays_lists: bool,
     /// Beside the timeline, instead of the length of the song.
     pub shows_time_left: bool,
     pub is_sidebar_folded: bool,
+    /// What plays, to others.
+    pub shows_in_discord: bool,
+    /// When the user signs in to the computer.
+    pub opens_at_startup: bool,
     pub home: HomeOptions,
     pub sound: Sound,
     pub tone: Tone,
@@ -60,9 +66,12 @@ impl Default for Settings {
             vinyl: Look::default(),
             label: LabelPicture::default(),
             random_vinyl: false,
+            shows_pickup: false,
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,
+            shows_in_discord: false,
+            opens_at_startup: false,
             home: HomeOptions::default(),
             sound: Sound::default(),
             tone: Tone::default(),

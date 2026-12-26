@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod add_to_home;
+#[cfg_attr(unix, path = "autostart_unix.rs")]
+mod autostart;
 mod banner;
 mod collection;
 mod color_picker;
 mod covers;
+mod discord;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
     path = "equalizer/elsewhere.rs"
@@ -55,6 +58,7 @@ mod unfolding;
 mod updates;
 mod vinyl;
 mod widgets;
+mod window_size;
 mod worker;
 
 use std::{env, fs::File, path::PathBuf, time::Instant};
@@ -64,7 +68,8 @@ use eframe::{egui::ViewportBuilder, icon_data::from_png_bytes};
 
 use crate::{
     store::Store,
-    ui::{App, SMALLEST_WINDOW},
+    ui::{App, SMALLEST_WINDOW, replace_title_bar},
+    window_size::WindowSize,
 };
 
 fn main() -> Result<()> {
@@ -80,11 +85,13 @@ fn main() -> Result<()> {
         return smoothness::run(&drawing, store);
     }
 
+    let window = WindowSize::saved_in(&store);
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
+        viewport: replace_title_bar(ViewportBuilder::default())
             .with_title("Riddim")
             .with_icon(from_png_bytes(include_bytes!("../assets/riddim.png"))?)
-            .with_inner_size([1100.0, 720.0])
+            .with_inner_size(window.size())
+            .with_maximized(window.is_maximized)
             .with_min_inner_size(SMALLEST_WINDOW),
         ..Default::default()
     };

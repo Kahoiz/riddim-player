@@ -3,6 +3,7 @@
 
 use std::{
     env, fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -28,8 +29,14 @@ const PACKAGE: Option<(&str, &str)> = if cfg!(debug_assertions) {
 } else {
     None
 };
-/// Beside the program, as only there it can be swapped in one step.
-const FOLDER: &str = "riddim-update";
+/// Among the data of Riddim, where nobody comes across it.
+const FOLDER: &str = "update";
+/// Beside a program that is on another drive than the data, as only on the same
+/// one it can be swapped in one step. Riddim 1.2.2 and older always used it.
+const FOLDER_BESIDE: &str = "riddim-update";
+/// The Riddim before this one may still be closing.
+const CLEAN_UPS: usize = 10;
+const BETWEEN_CLEAN_UPS: Duration = Duration::from_secs(3);
 
 pub struct Updates {
     latest: String,
@@ -38,6 +45,8 @@ pub struct Updates {
     running: PathBuf,
     /// The program itself, or on a Mac the app it is in.
     installed: PathBuf,
+    folder: PathBuf,
+    folder_beside: PathBuf,
 }
 
 /// What runs from the next start on.
@@ -62,7 +71,7 @@ struct Asset {
 impl Updates {
     /// `None` when there are no releases for this kind of computer, and for a
     /// Riddim that is still being worked on.
-    pub fn new() -> Result<Option<Self>> {
+    pub fn new(data: &Path) -> Result<Option<Self>> {
         let Some((archive, program)) = PACKAGE else {
             return Ok(None);
         };
@@ -80,13 +89,26 @@ impl Updates {
             archive,
             program,
             running,
+            folder: data.join(FOLDER),
+            folder_beside: installed.with_file_name(FOLDER_BESIDE),
             installed,
         }))
     }
 
     /// What an earlier update left behind, as a program cannot remove itself.
-    pub fn clean_up(&self) -> Result<()> {
-        remove_folder(&self.folder())
+    pub async fn clean_up(&self) -> Result<()> {
+        for _ in 1..CLEAN_UPS {
+            if self.remove_folders().is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(BETWEEN_CLEAN_UPS).await;
+        }
+        self.remove_folders()
+    }
+
+    fn remove_folders(&self) -> Result<()> {
+        remove_folder(&self.folder)?;
+        remove_folder(&self.folder_beside)
     }
 
     pub async fn install_newer(&self, than: &str) -> Result<Option<Installed>> {
@@ -101,9 +123,21 @@ impl Updates {
         }
         let asset = release.assets.iter().find(|it| it.name == self.archive);
         let asset = asset.with_context(|| format!("{tag} has no {}", self.archive))?;
+        match self.install(asset, &self.folder).await {
+            Err(error) if is_on_another_drive(&error) => {
+                remove_folder(&self.folder)?;
+                self.install(asset, &self.folder_beside).await?;
+            }
+            result => result?,
+        }
+        Ok(Some(Installed {
+            version: tag.trim_start_matches('v').to_owned(),
+            program: self.running.clone(),
+        }))
+    }
 
-        let folder = self.folder();
-        remove_folder(&folder)?;
+    async fn install(&self, asset: &Asset, folder: &Path) -> Result<()> {
+        remove_folder(folder)?;
         let files = folder.join("files");
         fs::create_dir_all(&files).with_context(|| format!("creating {}", files.display()))?;
         let archive = folder.join(self.archive);
@@ -113,11 +147,7 @@ impl Updates {
             .await
             .with_context(|| format!("writing {}", archive.display()))?;
         unpack(&archive, &files).await?;
-        self.switch_to(&files.join(self.program))?;
-        Ok(Some(Installed {
-            version: tag.trim_start_matches('v').to_owned(),
-            program: self.running.clone(),
-        }))
+        self.switch_to(&files.join(self.program), &folder.join("old"))
     }
 
     /// `None` when nothing has been released.
@@ -142,23 +172,23 @@ impl Updates {
     }
 
     /// A program that runs can be moved, but not overwritten.
-    fn switch_to(&self, new: &Path) -> Result<()> {
+    fn switch_to(&self, new: &Path, old: &Path) -> Result<()> {
         if !new.exists() {
             bail!("there is no {} in the release", self.program);
         }
-        let old = self.folder().join("old");
-        fs::rename(&self.installed, &old)
+        fs::rename(&self.installed, old)
             .with_context(|| format!("moving {} away", self.installed.display()))?;
         if let Err(error) = fs::rename(new, &self.installed) {
-            fs::rename(&old, &self.installed).context("putting the old Riddim back")?;
+            fs::rename(old, &self.installed).context("putting the old Riddim back")?;
             return Err(error).context("putting the new Riddim in place");
         }
         Ok(())
     }
+}
 
-    fn folder(&self) -> PathBuf {
-        self.installed.with_file_name(FOLDER)
-    }
+fn is_on_another_drive(error: &anyhow::Error) -> bool {
+    let cause = error.downcast_ref::<io::Error>();
+    cause.is_some_and(|cause| cause.kind() == ErrorKind::CrossesDevices)
 }
 
 /// Of a tag such as v1.2.3.
@@ -232,6 +262,8 @@ mod tests {
             program: "riddim",
             running: directory.join("riddim"),
             installed: directory.join("riddim"),
+            folder: directory.join("data/update"),
+            folder_beside: directory.join("riddim-update"),
         }
     }
 
@@ -250,13 +282,60 @@ mod tests {
         assert_eq!(ready.version, "0.10.0");
         assert_eq!(ready.program, updates.installed);
         assert_eq!(installed(&updates), "new");
-        let old = updates.folder().join("old");
+        let old = updates.folder.join("old");
         assert_eq!(fs::read_to_string(old).unwrap(), "old", "it still runs");
+        assert!(!updates.folder_beside.exists(), "nothing is in the way");
 
-        updates.clean_up().unwrap();
-        assert!(!updates.folder().exists());
+        updates.clean_up().await.unwrap();
+        assert!(!updates.folder.exists());
         assert_eq!(installed(&updates), "new");
-        updates.clean_up().unwrap();
+        updates.clean_up().await.unwrap();
+        remove(&updates);
+    }
+
+    #[tokio::test]
+    async fn the_folder_an_older_riddim_left_beside_the_program_goes() {
+        let updates = github("left", "v0.9.1", "riddim").await;
+        fs::create_dir_all(updates.folder_beside.join("files")).unwrap();
+        fs::write(updates.folder_beside.join("old"), "older").unwrap();
+        updates.clean_up().await.unwrap();
+        assert!(!updates.folder_beside.exists());
+        assert_eq!(installed(&updates), "old");
+        remove(&updates);
+    }
+
+    /// As one that is still closing on Windows.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn what_cannot_be_removed_yet_is_tried_again() {
+        let updates = github("closing", "v0.9.1", "riddim").await;
+        // Nothing can be removed from within a file.
+        let in_the_way = updates.folder.parent().unwrap().to_owned();
+        fs::write(&in_the_way, "").unwrap();
+        assert!(updates.remove_folders().is_err());
+        let closing = tokio::spawn(async move {
+            tokio::time::sleep(2 * BETWEEN_CLEAN_UPS).await;
+            fs::remove_file(in_the_way).unwrap();
+        });
+        updates.clean_up().await.unwrap();
+        closing.await.unwrap();
+        remove(&updates);
+    }
+
+    /// The shared memory of Linux counts as another drive.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_program_on_another_drive_is_replaced_from_beside_it() {
+        let mut updates = github("drive", "v2.0.0", "riddim").await;
+        let elsewhere = PathBuf::from(format!("/dev/shm/riddim-updates-{}", process::id()));
+        updates.folder = elsewhere.join("update");
+        updates.install_newer("0.1.0").await.unwrap().unwrap();
+        assert_eq!(installed(&updates), "new");
+        assert!(!updates.folder.exists());
+        assert!(updates.folder_beside.join("old").exists());
+        updates.clean_up().await.unwrap();
+        assert!(!updates.folder_beside.exists());
+        fs::remove_dir_all(elsewhere).unwrap();
         remove(&updates);
     }
 
@@ -267,7 +346,7 @@ mod tests {
             assert_eq!(updates.install_newer(own).await.unwrap(), None, "{own}");
         }
         assert_eq!(installed(&updates), "old");
-        assert!(!updates.folder().exists());
+        assert!(!updates.folder.exists());
         remove(&updates);
     }
 

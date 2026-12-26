@@ -38,12 +38,15 @@ pub enum Icon {
     Home,
     /// Can be dragged by it.
     Grip,
-    /// How things are shown.
-    Look,
+    /// What else can be done.
+    More,
     /// Open, or folded away.
     Sidebar(bool),
     /// Filled, or only its outline.
     Heart(bool),
+    Minimize,
+    /// To make the window as large as the screen, or as it was before.
+    Window(bool),
 }
 
 /// Draws `icon` in the middle of `area`, `size` points high.
@@ -125,6 +128,29 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
             canvas.line(&[(-0.75, -0.75), (0.75, 0.75)]);
             canvas.line(&[(-0.75, 0.75), (0.75, -0.75)]);
         }
+        Icon::Minimize => canvas.line(&[(-0.85, 0.0), (0.85, 0.0)]),
+        Icon::Window(is_maximized) => {
+            let (left, top) = if is_maximized {
+                (-0.85, -0.45)
+            } else {
+                (-0.8, -0.8)
+            };
+            let (right, bottom) = if is_maximized {
+                (0.45, 0.85)
+            } else {
+                (0.8, 0.8)
+            };
+            canvas.line(&[
+                (left, top),
+                (right, top),
+                (right, bottom),
+                (left, bottom),
+                (left, top - 0.1),
+            ]);
+            if is_maximized {
+                canvas.line(&[(-0.45, -0.85), (0.85, -0.85), (0.85, 0.45)]);
+            }
+        }
         Icon::Star => canvas.star(),
         Icon::Gear => canvas.gear(),
         Icon::Microphone => canvas.microphone(),
@@ -142,19 +168,10 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
                 canvas.dot((x, y), 0.17);
             }
         }
-        Icon::Look => {
-            for left in [-0.9, 0.15] {
-                let (right, top, bottom) = (left + 0.75, -0.9, -0.05);
-                canvas.line(&[
-                    (left, top),
-                    (right, top),
-                    (right, bottom),
-                    (left, bottom),
-                    (left, top - 0.1),
-                ]);
+        Icon::More => {
+            for x in [-0.75, 0.0, 0.75] {
+                canvas.dot((x, 0.0), 0.2);
             }
-            canvas.line(&[(-0.95, 0.4), (0.95, 0.4)]);
-            canvas.line(&[(-0.95, 0.85), (0.95, 0.85)]);
         }
         Icon::Playlists => canvas.note_beside_lines(),
         Icon::Albums => {

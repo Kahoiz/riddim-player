@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     fmt, fs,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -27,12 +28,14 @@ use tokio::{
 };
 
 use crate::{
+    autostart,
     covers::glow_of,
+    discord::{self, Listening},
     folders::SpotifyFolder,
     installation::Installation,
     lyrics::Lyrics,
     media_keys::MediaKeys,
-    model::{Account, Album, Found, LIKED_SONGS, LibraryItem, Playlist, Show, Track},
+    model::{Account, Album, Artist, Found, LIKED_SONGS, LibraryItem, Playlist, Show, Track},
     player::{self, LastTime, Playback, UpNext},
     queue::Options,
     soloist::{self, Wanted},
@@ -71,11 +74,15 @@ pub enum Request {
     Cover(String),
     /// A picture for an artist's page.
     Banner(String),
+    /// Of an artist who is only known by name.
+    Portrait(String),
     /// The words of a song.
     Lyrics(String),
     /// The account, and the version of Soloist.
     About,
     SoundDevices,
+    /// Whether the computer is to open Riddim.
+    OpenAtStartup(bool),
     CreatePlaylist {
         name: String,
         songs: Vec<String>,
@@ -142,6 +149,8 @@ pub enum Event {
         artist: String,
         picture: String,
     },
+    /// An artist, with the portrait that was asked for.
+    Portrait(Artist),
     SoloistVersion(String),
     /// Whether Soloist has one.
     ApiKey(bool),
@@ -191,6 +200,8 @@ pub struct Worker {
     pub soloist: watch::Sender<Wanted>,
     /// Changing it is heard at once.
     pub tone: watch::Sender<Tone>,
+    /// What Discord shows.
+    pub discord: watch::Sender<Option<Listening>>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -211,6 +222,7 @@ impl Worker {
         let (player, player_receiver) = unbounded_channel();
         let (soloist, wanted) = watch::channel(wanted);
         let (tone, tones) = watch::channel(tone);
+        let (discord, listening) = watch::channel(None);
         let media_keys = match MediaKeys::attach(window_handle, &player) {
             Ok(media_keys) => Some(media_keys),
             Err(error) => {
@@ -234,7 +246,8 @@ impl Worker {
             .name("worker".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    tokio::spawn(keep_updated(sender.clone()));
+                    tokio::spawn(keep_updated(store.root().to_owned(), sender.clone()));
+                    tokio::spawn(discord::keep_told(listening));
                     let playing = player::run(
                         Installation::new(store.root().join(SOLOIST)),
                         player_receiver,
@@ -269,6 +282,7 @@ impl Worker {
                 player,
                 soloist,
                 tone,
+                discord,
                 events,
             },
             thread,
@@ -276,13 +290,13 @@ impl Worker {
     }
 }
 
-async fn keep_updated(events: Events) {
-    let updates = match Updates::new() {
+async fn keep_updated(data: PathBuf, events: Events) {
+    let updates = match Updates::new(&data) {
         Ok(Some(updates)) => updates,
         Ok(None) => return,
         Err(error) => return log::warn!("no updates: {error:#}"),
     };
-    if let Err(error) = updates.clean_up() {
+    if let Err(error) = updates.clean_up().await {
         log::warn!("after the last update: {error:#}");
     }
     loop {
@@ -366,6 +380,13 @@ impl Library {
                 }
                 return;
             }
+            Request::Portrait(artist) => {
+                match self.spotify.portrayed(artist).await {
+                    Ok(artist) => self.events.send(Event::Portrait(artist)),
+                    Err(error) => log::warn!("portrait of {artist}: {error:#}"),
+                }
+                return;
+            }
             Request::Lyrics(song) => {
                 self.events.send(Event::Lyrics {
                     song: song.clone(),
@@ -378,6 +399,14 @@ impl Library {
                 match self.sound_devices().await {
                     Ok(devices) => self.events.send(Event::SoundDevices(devices)),
                     Err(error) => log::warn!("{error:#}"),
+                }
+                return;
+            }
+            Request::OpenAtStartup(is_wanted) => {
+                if let Err(error) = autostart::set(*is_wanted) {
+                    log::error!("startup: {error:#}");
+                    let problem = format!("Open at startup was not changed: {error:#}");
+                    self.events.send(Event::LibraryProblem(Some(problem)));
                 }
                 return;
             }
@@ -854,11 +883,13 @@ fn decode_banner(bytes: &[u8]) -> Result<Banner> {
     })
 }
 
-/// Music videos have a wide picture instead of a cover, many times as large.
+/// Always a square, cut from the middle: portraits come in any shape, and music
+/// videos have a wide picture instead of a cover, many times as large.
 pub fn decode(bytes: &[u8]) -> Result<ColorImage> {
     let mut image = image::load_from_memory(bytes).context("decoding a cover")?;
-    if image.width() > LARGEST_COVER {
-        image = image.resize_to_fill(LARGEST_COVER, LARGEST_COVER, FilterType::Triangle);
+    let side = image.width().min(image.height()).min(LARGEST_COVER);
+    if (image.width(), image.height()) != (side, side) {
+        image = image.resize_to_fill(side, side, FilterType::Triangle);
     }
     Ok(texture(image))
 }
@@ -918,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_of_a_music_video_becomes_a_square_cover() {
+    fn every_cover_is_a_square_that_is_cut_and_not_squeezed() {
         let png = |width, height| {
             let mut bytes = std::io::Cursor::new(Vec::new());
             image::DynamicImage::new_rgb8(width, height)
@@ -932,6 +963,26 @@ mod tests {
         };
         assert_eq!(size(&png(1280, 720)), (300, 300));
         assert_eq!(size(&png(64, 64)), (64, 64));
+        assert_eq!(size(&png(160, 107)), (107, 107));
+        assert_eq!(size(&png(107, 160)), (107, 107));
+        assert_eq!(size(&png(200, 900)), (200, 200));
+
+        // A white band on the left and right, which the cut takes away.
+        let wide = image::RgbImage::from_fn(200, 100, |x, _| {
+            image::Rgb(if (50..150).contains(&x) {
+                [0; 3]
+            } else {
+                [255; 3]
+            })
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        wide.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let cut = decode(bytes.get_ref()).unwrap();
+        assert!(
+            cut.pixels()
+                .iter()
+                .all(|pixel| *pixel == egui::Color32::BLACK)
+        );
     }
 
     #[test]

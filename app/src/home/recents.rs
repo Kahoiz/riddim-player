@@ -1,6 +1,7 @@
 //! What was played last, of each kind.
 
 use super::{Item, Kind};
+use crate::{search::is_search, spotify::is_episode};
 
 const MOST: usize = 40;
 
@@ -19,8 +20,14 @@ impl Recents {
     ];
 
     pub fn read(saved: impl Fn(&str) -> Option<Vec<Item>>) -> Self {
+        let list = |kind| {
+            let mut list = saved(&Self::file(kind)).unwrap_or_default();
+            // They got in until 1.2.3.
+            list.retain(|item| !is_episode(item.uri()) && !is_search(item.uri()));
+            list
+        };
         Self {
-            lists: Self::KINDS.map(|kind| saved(&Self::file(kind)).unwrap_or_default()),
+            lists: Self::KINDS.map(list),
         }
     }
 
@@ -37,7 +44,11 @@ impl Recents {
     }
 
     /// The last one played comes first. Tells whether that changed anything.
+    /// Of an episode, only its podcast is remembered.
     pub fn remember(&mut self, played: Item) -> bool {
+        if is_episode(played.uri()) {
+            return false;
+        }
         let Some(index) = Self::index(played.kind()) else {
             return false;
         };
@@ -59,7 +70,7 @@ impl Recents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Album, Track};
+    use crate::model::{Album, Playlist, Track};
 
     fn album(name: &str) -> Item {
         Item::from(&Album {
@@ -86,6 +97,34 @@ mod tests {
         }
         assert_eq!(recents.of(Kind::Albums).len(), MOST);
         assert!(!albums(&recents).contains('a'));
+    }
+
+    #[test]
+    fn episodes_are_not_songs() {
+        let song = |uri: &str| {
+            Item::Song(Track {
+                uri: uri.into(),
+                ..Track::default()
+            })
+        };
+        let saved = vec![song("spotify:episode:a"), song("spotify:track:b")];
+        let mut recents = Recents::read(|file| (file == "recent-songs").then(|| saved.clone()));
+        assert_eq!(recents.of(Kind::Songs), [song("spotify:track:b")]);
+        assert!(!recents.remember(song("spotify:episode:c")));
+        assert_eq!(recents.of(Kind::Songs).len(), 1);
+    }
+
+    #[test]
+    fn searches_saved_as_playlists_are_left_out() {
+        let list = |uri: &str| {
+            Item::from(&Playlist {
+                uri: uri.into(),
+                ..Playlist::default()
+            })
+        };
+        let saved = vec![list("search:Soma"), list("spotify:playlist:a")];
+        let recents = Recents::read(|file| (file == "recent-playlists").then(|| saved.clone()));
+        assert_eq!(recents.of(Kind::Playlists), [list("spotify:playlist:a")]);
     }
 
     #[test]
