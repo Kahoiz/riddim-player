@@ -15,6 +15,7 @@ use crate::{
 
 pub(super) const NAMES_HEIGHT: f32 = 26.0;
 const NAME_SIZE: f32 = 12.0;
+const SORT_BY_RATING: &str = "Sort by rating";
 const GAP: f32 = 10.0;
 const DURATION_WIDTH: f32 = 50.0;
 pub(super) const HEART_WIDTH: f32 = 22.0;
@@ -120,9 +121,10 @@ impl App {
         if can_be_sorted {
             let response = ui
                 .interact(columns.stars, Id::unique("sort by rating"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(SORT_BY_RATING);
             response.widget_info(|| {
-                WidgetInfo::selected(Role::Button, true, is_sorted, "Sort by rating")
+                WidgetInfo::selected(Role::Button, true, is_sorted, SORT_BY_RATING)
             });
             if response.hovered() && !is_sorted {
                 color = ui.visuals().strong_text_color();

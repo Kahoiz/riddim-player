@@ -49,6 +49,18 @@ const SIZES: [(f32, &str); 6] = [
     (1.25, "125%"),
     (1.5, "150%"),
 ];
+/// What a name does not tell, for the pointer on it.
+const EXPLAINED: [(&str, &str); 9] = [
+    ("Accent", "Color of what is on or playing"),
+    ("Song list", "Compact leaves out the covers"),
+    ("Picture", "In the middle of the record"),
+    ("Random per album", "Another record for each album"),
+    ("Random per playlist", "Another record for each playlist"),
+    ("Background", "Behind each module"),
+    ("Even out volume", "Songs play about equally loud"),
+    ("Exclusive sound", "Only Riddim uses the sound device"),
+    ("Song cache", "Played songs kept on this computer"),
+];
 
 /// The API key of Soloist, until it is saved.
 #[derive(Default)]
@@ -540,7 +552,10 @@ fn row<Answer>(
         let name_size = vec2(NAME_WIDTH, height);
         ui.allocate_ui_with_layout(name_size, Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(NAME_WIDTH);
-            ui.label(name);
+            let label = ui.label(name);
+            if let Some((_, explanation)) = EXPLAINED.iter().find(|(known, _)| *known == name) {
+                label.on_hover_text(*explanation);
+            }
         });
         content(ui)
     })

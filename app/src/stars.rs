@@ -27,12 +27,15 @@ pub fn show(ui: &Ui, id: Id, area: Rect, rating: Option<Rating>, inviting: bool)
     if pointed.is_some() || rating.is_some() || inviting {
         paint(ui, area, pointed.or(rating));
     }
-    let chosen = pointed.filter(|_| response.clicked())?;
-    Some(if rating == Some(chosen) {
-        Click::Remove
+    let pointed = pointed?;
+    let is_clicked = response.clicked();
+    let (click, told) = if rating == Some(pointed) {
+        (Click::Remove, "Remove rating".to_owned())
     } else {
-        Click::Rate(chosen)
-    })
+        (Click::Rate(pointed), format!("Rate {}", pointed.stars()))
+    };
+    response.on_hover_text(told);
+    is_clicked.then_some(click)
 }
 
 /// The left half of a star is half a star.

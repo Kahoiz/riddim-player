@@ -1947,9 +1947,19 @@ mod tests {
         }
 
         fn click_star_in(&mut self, height: f32, row: usize, star: f32) {
+            let place = self.place_of_star(height, row, star);
+            self.click(place);
+        }
+
+        fn point_at_star(&mut self, row: usize, star: f32) {
+            let place = self.place_of_star(COVER_SIZE, row, star);
+            self.draw(vec![Input::PointerMoved(place)]);
+        }
+
+        fn place_of_star(&self, height: f32, row: usize, star: f32) -> Pos2 {
             let stars = self.drawn(vec2(stars::WIDTH, height))[row];
             let x = stars.left() + stars::WIDTH * (star - 0.25) / f32::from(STARS);
-            self.click(pos2(x, stars.center().y));
+            pos2(x, stars.center().y)
         }
 
         fn click_sort(&mut self) {
@@ -4757,6 +4767,44 @@ mod tests {
         window.settle();
         let last = window.find("Delete").expect("the end of the menu is seen");
         assert!(last.y < 700.0, "{last}");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_pointer_tells_what_is_cut_off_or_unclear() {
+        let (store, mut window) = with_playlists("tooltips");
+        let name = "A playlist whose name is much too long for the sidebar it is in";
+        window.app.collection.set_playlists(vec![Playlist {
+            uri: "long".into(),
+            name: name.into(),
+            ..Playlist::default()
+        }]);
+        window.settle();
+        let shown = |window: &Window, text: &str| {
+            let texts = window.texts.iter();
+            texts.filter(|(shown, _)| shown == text).count()
+        };
+        let before = shown(&window, name);
+        let row = window.find(name).unwrap();
+        window.draw(vec![Input::PointerMoved(row)]);
+        window.settle();
+        assert_eq!(shown(&window, name), before + 1);
+
+        window.click_star(0, 3.5);
+        window.draw(vec![Input::PointerMoved(row)]);
+        window.point_at_star(0, 3.5);
+        window.settle();
+        assert!(window.find("Remove rating").is_some());
+        window.point_at_star(0, 4.0);
+        window.settle();
+        assert!(window.find("Rate 4").is_some());
+
+        window.app.open(Page::Options);
+        window.settle();
+        let option = window.find("Song list").unwrap();
+        window.draw(vec![Input::PointerMoved(option)]);
+        window.settle();
+        assert!(window.find("Compact leaves out the covers").is_some());
         fs::remove_dir_all(store.root()).unwrap();
     }
 
