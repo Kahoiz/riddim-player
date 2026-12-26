@@ -20,6 +20,7 @@ use crate::{
     home::{Item, Kind},
     model::{Album, Artist, List, Release},
     motion::{self, Entrance, Way},
+    spotify::is_artist,
     widgets::{accent, one_line, pressed, tab},
     worker::Request,
 };
@@ -139,7 +140,7 @@ impl App {
         let banner = self.artist_pages.banners.get(uri);
         let portrait = banner.and_then(|id| small_portrait(id));
         let of_song = || self.tracks.first()?.cover.clone();
-        (artist.uri == uri).then(|| {
+        (artist.uri == uri && is_artist(uri)).then(|| {
             Item::from(&Artist {
                 uri: uri.to_owned(),
                 name: artist.name.clone(),

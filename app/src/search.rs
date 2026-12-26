@@ -12,11 +12,17 @@ use serde_json::{Value, json};
 use crate::model::{Album, Artist, Found, Playlist, Show};
 
 pub const ADDRESS: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+/// Starts the name of a list of search results.
+pub const SEARCH: &str = "search:";
 const STORED_QUERY: &str = "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc";
 /// Of a cover id, in hexadecimal digits.
 const COVER_ID_LENGTH: usize = 40;
 const SMALL: u32 = 64;
 const LARGE: u32 = 300;
+
+pub fn is_search(list: &str) -> bool {
+    list.starts_with(SEARCH)
+}
 
 pub fn request(text: &str, of_each: usize) -> Value {
     json!({

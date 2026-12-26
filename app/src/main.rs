@@ -5,6 +5,7 @@ mod banner;
 mod collection;
 mod color_picker;
 mod covers;
+mod discord;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
     path = "equalizer/elsewhere.rs"
@@ -64,7 +65,7 @@ use eframe::{egui::ViewportBuilder, icon_data::from_png_bytes};
 
 use crate::{
     store::Store,
-    ui::{App, SMALLEST_WINDOW},
+    ui::{App, SMALLEST_WINDOW, replace_title_bar},
 };
 
 fn main() -> Result<()> {
@@ -81,10 +82,10 @@ fn main() -> Result<()> {
     }
 
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
+        viewport: replace_title_bar(ViewportBuilder::default())
             .with_title("Riddim")
             .with_icon(from_png_bytes(include_bytes!("../assets/riddim.png"))?)
-            .with_inner_size([1100.0, 720.0])
+            .with_inner_size([1100.0, 752.0])
             .with_min_inner_size(SMALLEST_WINDOW),
         ..Default::default()
     };

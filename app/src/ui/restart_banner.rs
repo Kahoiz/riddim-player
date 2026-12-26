@@ -7,7 +7,7 @@ use eframe::egui::{
     ViewportCommand, emath::easing, vec2,
 };
 
-use super::App;
+use super::{App, title_bar};
 use crate::{
     icons::{self, Icon},
     song_cache::SongCache,
@@ -17,9 +17,9 @@ use crate::{
 
 /// Of the button with the x, the tallest in it.
 const HEIGHT: f32 = 28.0;
-const BELOW_TOP: f32 = 10.0;
+const BELOW_TOP: f32 = title_bar::HEIGHT + 10.0;
 /// Puts it out of sight, with its shadow.
-const SLIDE: f32 = 80.0;
+const SLIDE: f32 = title_bar::HEIGHT + 80.0;
 /// How much of the accent is in the color of the theme.
 const TINT: f32 = 0.18;
 
@@ -46,7 +46,7 @@ impl Restart {
 }
 
 impl App {
-    /// Slides in over the top of the window, and moves nothing.
+    /// Slides in over the top of the page, and moves nothing.
     pub(super) fn restart_banner(&mut self, context: &Context) {
         let reason = self.reason_to_restart();
         let id = Id::unique("restart banner");

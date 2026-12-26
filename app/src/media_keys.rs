@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::player::{Command, Playback};
 
-const COVER_ADDRESS: &str = "https://i.scdn.co/image/";
+pub const COVER_ADDRESS: &str = "https://i.scdn.co/image/";
 
 pub struct MediaKeys {
     controls: MediaControls,

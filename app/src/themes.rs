@@ -1,18 +1,31 @@
 //! The colours of the window. Another theme only takes another set of them.
 
+mod palettes;
+
 use eframe::egui::{
     self, Color32, Context, Stroke, ThemePreference, Visuals, style::WidgetVisuals,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::rgb::{Rgb, legible};
+use palettes::{
+    BLACK, CATPPUCCIN, CATPPUCCIN_LATTE, Colors, DARK, DRACULA, GRUVBOX, LIGHT, NORD, ROSE_PINE,
+    TOKYO_NIGHT,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
     Dark,
     Light,
+    Black,
     Catppuccin,
+    CatppuccinLatte,
+    Dracula,
+    Gruvbox,
+    Nord,
+    RosePine,
+    TokyoNight,
     /// Dark or light, whichever the system is.
     System,
 }
@@ -80,112 +93,60 @@ impl Accent {
     }
 }
 
-struct Colors {
-    is_dark: bool,
-    background: Color32,
-    /// Behind text that is typed.
-    field: Color32,
-    /// Where a cover is missing.
-    placeholder: Color32,
-    button: Color32,
-    /// What a slider runs along.
-    slider: Color32,
-    hovered: Color32,
-    selected: Color32,
-    line: Color32,
-    text: Color32,
-    /// Artists, albums and everything else beside the point.
-    weak: Color32,
-    button_text: Color32,
-    /// Titles, and what the pointer is on.
-    strong: Color32,
-    accent: Color32,
-    /// Behind the choice that is made, and the text on it.
-    chosen: Color32,
-    chosen_text: Color32,
-    problem: Color32,
-}
-
-const DARK: Colors = Colors {
-    is_dark: true,
-    background: Color32::from_gray(27),
-    field: Color32::from_gray(10),
-    placeholder: Color32::from_gray(32),
-    button: Color32::from_gray(50),
-    slider: Color32::from_gray(60),
-    hovered: Color32::from_gray(56),
-    selected: Color32::from_gray(40),
-    line: Color32::from_gray(60),
-    text: Color32::from_gray(165),
-    weak: Color32::from_gray(132),
-    button_text: Color32::from_gray(215),
-    strong: Color32::WHITE,
-    accent: Color32::from_rgb(64, 160, 255),
-    chosen: Color32::from_rgb(0, 92, 128),
-    chosen_text: Color32::from_rgb(192, 222, 255),
-    problem: Color32::from_rgb(255, 170, 80),
-};
-
-const LIGHT: Colors = Colors {
-    is_dark: false,
-    background: Color32::from_gray(250),
-    field: Color32::from_gray(234),
-    placeholder: Color32::from_gray(228),
-    button: Color32::from_gray(226),
-    slider: Color32::from_gray(214),
-    hovered: Color32::from_gray(236),
-    selected: Color32::from_gray(224),
-    line: Color32::from_gray(208),
-    text: Color32::from_gray(70),
-    weak: Color32::from_gray(110),
-    button_text: Color32::from_gray(60),
-    strong: Color32::from_gray(15),
-    accent: Color32::from_rgb(0, 102, 214),
-    chosen: Color32::from_rgb(184, 216, 255),
-    chosen_text: Color32::from_rgb(0, 62, 140),
-    problem: Color32::from_rgb(176, 80, 0),
-};
-
-/// Mocha, from <https://catppuccin.com/palette>.
-const CATPPUCCIN: Colors = Colors {
-    is_dark: true,
-    background: Color32::from_rgb(30, 30, 46),
-    field: Color32::from_rgb(17, 17, 27),
-    placeholder: Color32::from_rgb(49, 50, 68),
-    button: Color32::from_rgb(49, 50, 68),
-    slider: Color32::from_rgb(69, 71, 90),
-    hovered: Color32::from_rgb(69, 71, 90),
-    selected: Color32::from_rgb(49, 50, 68),
-    line: Color32::from_rgb(69, 71, 90),
-    text: Color32::from_rgb(166, 173, 200),
-    weak: Color32::from_rgb(147, 153, 178),
-    button_text: Color32::from_rgb(186, 194, 222),
-    strong: Color32::from_rgb(205, 214, 244),
-    accent: Color32::from_rgb(203, 166, 247),
-    chosen: Color32::from_rgb(88, 91, 112),
-    chosen_text: Color32::from_rgb(205, 214, 244),
-    problem: Color32::from_rgb(250, 179, 135),
-};
-
 impl Theme {
-    pub const ALL: [Self; 4] = [Self::Dark, Self::Light, Self::Catppuccin, Self::System];
+    pub const ALL: [Self; 11] = [
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::Black,
+        Self::Catppuccin,
+        Self::CatppuccinLatte,
+        Self::Dracula,
+        Self::Gruvbox,
+        Self::Nord,
+        Self::RosePine,
+        Self::TokyoNight,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Dark => "Dark",
             Self::Light => "Light",
+            Self::Black => "Black",
             Self::Catppuccin => "Catppuccin",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::Dracula => "Dracula",
+            Self::Gruvbox => "Gruvbox",
+            Self::Nord => "Nord",
+            Self::RosePine => "Rosé Pine",
+            Self::TokyoNight => "Tokyo Night",
             Self::System => "Match system",
         }
     }
 
-    /// Also changes the title bar of the window.
+    /// For a dark system and for a light one, if that matters.
+    fn colors(self) -> &'static [&'static Colors] {
+        match self {
+            Self::Dark => &[&DARK],
+            Self::Light => &[&LIGHT],
+            Self::Black => &[&BLACK],
+            Self::Catppuccin => &[&CATPPUCCIN],
+            Self::CatppuccinLatte => &[&CATPPUCCIN_LATTE],
+            Self::Dracula => &[&DRACULA],
+            Self::Gruvbox => &[&GRUVBOX],
+            Self::Nord => &[&NORD],
+            Self::RosePine => &[&ROSE_PINE],
+            Self::TokyoNight => &[&TOKYO_NIGHT],
+            Self::System => &[&DARK, &LIGHT],
+        }
+    }
+
     pub fn apply(self, accent: Accent, context: &Context) {
-        let (sets, preference): (&[&Colors], _) = match self {
-            Self::Dark => (&[&DARK], ThemePreference::Dark),
-            Self::Light => (&[&LIGHT], ThemePreference::Light),
-            Self::Catppuccin => (&[&CATPPUCCIN], ThemePreference::Dark),
-            Self::System => (&[&DARK, &LIGHT], ThemePreference::System),
+        let sets = self.colors();
+        let preference = match sets {
+            [only] if only.is_dark => ThemePreference::Dark,
+            [_] => ThemePreference::Light,
+            _ => ThemePreference::System,
         };
         for colors in sets {
             let kind = if colors.is_dark {
@@ -294,17 +255,14 @@ mod tests {
 
     #[test]
     fn everything_can_be_read_in_every_theme() {
-        let sets = [
-            ("dark", &DARK),
-            ("light", &LIGHT),
-            ("catppuccin", &CATPPUCCIN),
-        ];
+        let sets = Theme::ALL.into_iter().flat_map(|theme| {
+            let sets = theme.colors().iter();
+            sets.map(move |colors| (theme.name(), *colors))
+        });
         let own = [[0, 0, 0], [255, 255, 255], [255, 255, 0], [0, 0, 255]];
         let own = own.map(|color| Accent::Own(Rgb(color)));
         let accents: Vec<Accent> = Accent::ALL.into_iter().chain(own).collect();
-        let looks = sets
-            .iter()
-            .flat_map(|set| accents.iter().map(|accent| (set.0, set.1, *accent)));
+        let looks = sets.flat_map(|set| accents.iter().map(move |accent| (set.0, set.1, *accent)));
         for (theme, colors, accent) in looks {
             let visuals = visuals(colors, accent);
             let behind = visuals.panel_fill;
@@ -359,7 +317,7 @@ mod tests {
             Color32::from_rgb(0, 0, 255),
             Color32::from_rgb(200, 60, 60),
         ] {
-            for colors in [&DARK, &LIGHT, &CATPPUCCIN] {
+            for colors in Theme::ALL.iter().flat_map(|theme| theme.colors()) {
                 let mut visuals = visuals(colors, Accent::OfTheme);
                 adapt(&mut visuals, background);
                 for front in [

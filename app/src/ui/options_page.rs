@@ -8,7 +8,7 @@ use eframe::egui::{
 
 use super::{App, Page, SMALLEST_WINDOW, header};
 use crate::{
-    color_picker::{own_swatch, swatch},
+    color_picker::{self, own_swatch, swatch},
     home::{self, Background, HomeOptions},
     icons::{self, Icon},
     settings::{self, Settings},
@@ -19,7 +19,7 @@ use crate::{
     themes::{Accent, Theme},
     tone::{self, Tone},
     tone_graph,
-    vinyl::{Finish, LabelPicture, Place, VinylColor},
+    vinyl::{self, Finish, LabelPicture, Look, Place, VinylColor},
     widgets::{accent, pressed},
     worker::Request,
 };
@@ -31,6 +31,10 @@ const SECTION_GAP: f32 = 18.0;
 const FACT_HEIGHT: f32 = 24.0;
 const DEVICE_WIDTH: f32 = 320.0;
 const PRESET_WIDTH: f32 = 160.0;
+/// All of them, without scrolling.
+const THEMES_HEIGHT: f32 = 400.0;
+/// Two rows of them, if there is room.
+const SAMPLES_IN_ROW: usize = 8;
 pub(super) const RECORDING_SETTINGS: &str =
     "System Settings > Privacy & Security > Screen & System Audio Recording.";
 /// Between the equalizer and the next option.
@@ -50,12 +54,14 @@ const SIZES: [(f32, &str); 6] = [
     (1.5, "150%"),
 ];
 /// What a name does not tell, for the pointer on it.
-const EXPLAINED: [(&str, &str); 9] = [
+const EXPLAINED: [(&str, &str); 11] = [
     ("Accent", "Color of what is on or playing"),
     ("Song list", "Compact leaves out the covers"),
     ("Picture", "In the middle of the record"),
+    ("Pickup", "Follows the song across the record"),
     ("Random per album", "Another record for each album"),
     ("Random per playlist", "Another record for each playlist"),
+    ("Discord status", "Shows others what you play"),
     ("Background", "Behind each module"),
     ("Even out volume", "Songs play about equally loud"),
     ("Exclusive sound", "Only Riddim uses the sound device"),
@@ -135,6 +141,7 @@ impl App {
         if chosen != self.settings {
             self.settings = chosen;
             self.settings.apply(ui.ctx());
+            self.tell_discord();
             self.settings_are_unsaved = true;
         }
         // Once, and not all along a drag.
@@ -338,8 +345,17 @@ fn section(ui: &mut Ui, name: &str) {
 }
 
 fn visuals(ui: &mut Ui, chosen: &mut Settings) {
-    let themes = Theme::ALL.map(|theme| (theme, theme.name()));
-    choice(ui, "Theme", &mut chosen.theme, &themes);
+    row(ui, OPTION_HEIGHT, "Theme", |ui| {
+        ComboBox::from_id_salt("theme")
+            .selected_text(chosen.theme.name())
+            .width(PRESET_WIDTH)
+            .height(THEMES_HEIGHT)
+            .show_ui(ui, |ui| {
+                for theme in Theme::ALL {
+                    ui.selectable_value(&mut chosen.theme, theme, theme.name());
+                }
+            });
+    });
     row(ui, OPTION_HEIGHT, "Accent", |ui| {
         accents(ui, &mut chosen.accent);
     });
@@ -390,6 +406,7 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
         (LabelPicture::Playlist, "Playlist"),
     ];
     choice(ui, "Picture", &mut chosen.label, &pictures);
+    on_or_off(ui, "Pickup", &mut chosen.shows_pickup);
     let random = match chosen.label {
         LabelPicture::Album => "Random per album",
         LabelPicture::Playlist => "Random per playlist",
@@ -398,24 +415,50 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
     if chosen.random_vinyl {
         return;
     }
-    row(ui, OPTION_HEIGHT, "Color", |ui| {
+    finishes(ui, &mut chosen.vinyl);
+    vinyl_color(ui, "Color", &mut chosen.vinyl.color);
+    if chosen.vinyl.finish.has_two_colors() {
+        vinyl_color(ui, "Second color", &mut chosen.vinyl.second);
+    }
+}
+
+fn finishes(ui: &mut Ui, look: &mut Look) {
+    let samples = vinyl::samples(ui.ctx(), *look).id();
+    let room = ui.available_width() - NAME_WIDTH;
+    let in_row = ((room / color_picker::SAMPLE_SIZE) as usize).clamp(1, SAMPLES_IN_ROW);
+    let share = |index: usize| index as f32 / Finish::ALL.len() as f32;
+    let all: Vec<(usize, Finish)> = Finish::ALL.into_iter().enumerate().collect();
+    for (number, finishes) in all.chunks(in_row).enumerate() {
+        let name = if number == 0 { "Finish" } else { "" };
+        row(ui, color_picker::SAMPLE_SIZE, name, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (index, finish) in finishes {
+                let part = share(*index)..=share(index + 1);
+                let is_chosen = look.finish == *finish;
+                if color_picker::sample(ui, finish.name(), samples, part, is_chosen) {
+                    look.finish = *finish;
+                }
+            }
+        });
+    }
+}
+
+fn vinyl_color(ui: &mut Ui, name: &str, chosen: &mut VinylColor) {
+    row(ui, OPTION_HEIGHT, name, |ui| {
         ui.add_space(ui.spacing().button_padding.x);
         for color in VinylColor::ALL {
-            let is_chosen = chosen.vinyl.color == color;
-            if swatch(ui, color.name(), color.color(), is_chosen) {
-                chosen.vinyl.color = color;
+            if swatch(ui, color.name(), color.color(), *chosen == color) {
+                *chosen = color;
             }
         }
-        let own = match chosen.vinyl.color {
+        let own = match *chosen {
             VinylColor::Own(own) => Some(own),
             _ => None,
         };
-        if let Some(own) = own_swatch(ui, "vinyl", own, chosen.vinyl.color.color()) {
-            chosen.vinyl.color = VinylColor::Own(own);
+        if let Some(own) = own_swatch(ui, name, own, chosen.color()) {
+            *chosen = VinylColor::Own(own);
         }
     });
-    let finishes = Finish::ALL.map(|finish| (finish, finish.name()));
-    choice(ui, "Finish", &mut chosen.vinyl.finish, &finishes);
 }
 
 fn usability(ui: &mut Ui, chosen: &mut Settings) {
@@ -436,6 +479,7 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
             "Lists open a moment later, as a second click may follow.",
         );
     }
+    on_or_off(ui, "Discord status", &mut chosen.shows_in_discord);
 }
 
 /// Heard at once, unlike the other choices about the sound.

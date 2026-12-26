@@ -2,19 +2,22 @@
 //! label.
 
 mod heart;
+mod pattern;
+mod pickup;
 mod surface;
 
 use std::{f32::consts::TAU, ops::Range, time::Duration};
 
 use eframe::egui::{
-    Color32, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureFilter, TextureHandle, TextureId,
-    TextureOptions, Ui, Vec2, epaint::Vertex, pos2,
+    Color32, Context, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureFilter, TextureHandle,
+    TextureId, TextureOptions, Ui, Vec2, epaint::Vertex, pos2,
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{model::Track, widgets::accent};
 
+pub use pickup::Pickup;
 pub use surface::{Finish, Look, VinylColor};
 
 /// Slower than a real one, so the cover can still be seen.
@@ -44,6 +47,23 @@ const SURFACE: TextureOptions = TextureOptions {
     mipmap_mode: Some(TextureFilter::Linear),
     ..TextureOptions::LINEAR
 };
+
+/// In pixels, each way.
+const SAMPLE_SIZE: usize = 64;
+
+/// Every finish in the colors of `look`, beside each other.
+pub fn samples(context: &Context, look: Look) -> TextureHandle {
+    type Samples = ((VinylColor, VinylColor), TextureHandle);
+    let id = Id::unique("vinyl samples");
+    let colors = (look.color, look.second);
+    let kept: Option<Samples> = context.data(|data| data.get_temp(id));
+    if let Some((_, samples)) = kept.filter(|(made_for, _)| *made_for == colors) {
+        return samples;
+    }
+    let samples = context.load_texture("vinyl samples", look.samples(SAMPLE_SIZE), SURFACE);
+    context.data_mut(|data| data.insert_temp::<Samples>(id, (colors, samples.clone())));
+    samples
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Place {
@@ -81,6 +101,7 @@ pub struct Vinyl {
     /// In the colour it was made for.
     heart: Option<(Color32, TextureHandle)>,
     rolled: Option<Rolled>,
+    pub pickup: Pickup,
 }
 
 /// A random look, and what it was first for.
@@ -288,7 +309,7 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Context, RawInput, epaint::Primitive, vec2};
+    use eframe::egui::{RawInput, epaint::Primitive, vec2};
 
     use super::*;
     use crate::model::{Links, List};

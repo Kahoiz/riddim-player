@@ -1,12 +1,12 @@
 //! A swatch that opens a square of shades, a strip of hues and a field for the
 //! code of any colour.
 
-use std::f32::consts::TAU;
+use std::{f32::consts::TAU, ops::RangeInclusive};
 
 use eframe::egui::{
     Color32, CursorIcon, EventFilter, Id, Key, Mesh, Painter, Popup, PopupCloseBehavior, Pos2,
-    Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo,
-    emath::remap_clamp, pos2, vec2,
+    Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui, Vec2,
+    WidgetInfo, emath::remap_clamp, epaint::RectShape, pos2, vec2,
 };
 
 use crate::{
@@ -26,13 +26,34 @@ const HUES: usize = 6;
 const WHEEL_STEPS: usize = 36;
 const SWATCH_SIZE: f32 = 26.0;
 const SWATCH_RADIUS: f32 = 8.0;
+pub const SAMPLE_SIZE: f32 = 40.0;
+const SAMPLE_RADIUS: f32 = 15.0;
 
 /// Whether it was chosen just now.
 pub fn swatch(ui: &mut Ui, name: &str, color: Color32, is_chosen: bool) -> bool {
-    let response = swatch_area(ui, name, is_chosen);
+    let response = swatch_area(ui, SWATCH_SIZE, name, is_chosen);
     let center = response.rect.center();
     ui.painter().circle_filled(center, SWATCH_RADIUS, color);
-    paint_swatch_edge(ui, &response, is_chosen);
+    paint_swatch_edge(ui, SWATCH_RADIUS, &response, is_chosen);
+    let is_pressed = pressed(ui, &response);
+    response.on_hover_text(name);
+    is_pressed
+}
+
+/// The part of `picture` between two shares of its width, as a larger swatch.
+pub fn sample(
+    ui: &mut Ui,
+    name: &str,
+    picture: TextureId,
+    part: RangeInclusive<f32>,
+    is_chosen: bool,
+) -> bool {
+    let response = swatch_area(ui, SAMPLE_SIZE, name, is_chosen);
+    let area = Rect::from_center_size(response.rect.center(), Vec2::splat(2.0 * SAMPLE_RADIUS));
+    let part = Rect::from_x_y_ranges(part, 0.0..=1.0);
+    let disc = RectShape::filled(area, SAMPLE_RADIUS, Color32::WHITE);
+    ui.painter().add(disc.with_texture(picture, part));
+    paint_swatch_edge(ui, SAMPLE_RADIUS, &response, is_chosen);
     let is_pressed = pressed(ui, &response);
     response.on_hover_text(name);
     is_pressed
@@ -41,7 +62,7 @@ pub fn swatch(ui: &mut Ui, name: &str, color: Color32, is_chosen: bool) -> bool 
 /// Opens the picker, which starts at `shown`. `own` is what was picked in it
 /// before, if that is the choice.
 pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> Option<Rgb> {
-    let response = swatch_area(ui, "Any color", own.is_some());
+    let response = swatch_area(ui, SWATCH_SIZE, "Any color", own.is_some());
     let id = Id::unique(("color", name));
     let center = response.rect.center();
     match own {
@@ -51,7 +72,7 @@ pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> 
         }
         None => paint_wheel(ui.painter(), center),
     }
-    paint_swatch_edge(ui, &response, own.is_some());
+    paint_swatch_edge(ui, SWATCH_RADIUS, &response, own.is_some());
     let before = own.unwrap_or_else(|| shown.into());
     let mut picked = before;
     Popup::menu(&response)
@@ -62,18 +83,18 @@ pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> 
     (picked != before).then_some(picked)
 }
 
-fn swatch_area(ui: &mut Ui, name: &str, is_chosen: bool) -> Response {
-    let (_, response) = ui.allocate_exact_size(Vec2::splat(SWATCH_SIZE), Sense::click());
+fn swatch_area(ui: &mut Ui, size: f32, name: &str, is_chosen: bool) -> Response {
+    let (_, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, name));
     response
 }
 
-fn paint_swatch_edge(ui: &Ui, response: &Response, is_chosen: bool) {
+fn paint_swatch_edge(ui: &Ui, radius: f32, response: &Response, is_chosen: bool) {
     let center = response.rect.center();
     let painter = ui.painter();
     // Some are close to the color behind them.
     let outline = ui.visuals().widgets.noninteractive.bg_stroke;
-    painter.circle_stroke(center, SWATCH_RADIUS, outline);
+    painter.circle_stroke(center, radius, outline);
     paint_focus(ui, response);
     if is_chosen || response.hovered() {
         let ring = if is_chosen {
@@ -81,7 +102,7 @@ fn paint_swatch_edge(ui: &Ui, response: &Response, is_chosen: bool) {
         } else {
             ui.visuals().weak_text_color()
         };
-        painter.circle_stroke(center, SWATCH_RADIUS + 3.0, Stroke::new(1.5, ring));
+        painter.circle_stroke(center, radius + 3.0, Stroke::new(1.5, ring));
     }
 }
 

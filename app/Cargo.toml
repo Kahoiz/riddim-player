@@ -1,6 +1,6 @@
 [package]
 name = "riddim"
-version = "1.2.2"
+version = "1.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -57,6 +57,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # Only for the smoothness test.
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 winresource = "0.1"

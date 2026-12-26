@@ -16,6 +16,7 @@ mod options_page;
 mod queue_page;
 mod restart_banner;
 mod side_panel;
+mod title_bar;
 mod undo;
 
 use std::{
@@ -24,7 +25,7 @@ use std::{
     ops::Range,
     sync::Arc,
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use eframe::egui::{
@@ -53,6 +54,7 @@ use crate::{
     add_to_home,
     collection::{Collection, DraggedSong, Opened, QUEUE, paint_dragged},
     covers::{self, Covers},
+    discord::{self, Listening},
     folder_page, found,
     home::{HOME, Home, Item, Kind, Recents},
     icons::{self, Icon},
@@ -64,6 +66,7 @@ use crate::{
     player::{Clock, Command, Playback, UpNext},
     queue::{Options, Repeat},
     ratings::{Rating, Ratings},
+    search::{SEARCH, is_search},
     settings::Settings,
     sidebar, slider,
     soloist::Wanted,
@@ -86,7 +89,9 @@ const OPTIONS: &str = "playback-options";
 const RATINGS: &str = "ratings";
 const VOLUME: &str = "volume";
 const PLAYER_HEIGHT: f32 = 76.0;
-pub const SMALLEST_WINDOW: Vec2 = vec2(820.0, 420.0);
+pub use title_bar::replace_title_bar;
+
+pub const SMALLEST_WINDOW: Vec2 = vec2(820.0, 452.0);
 const SONG_HEIGHT: f32 = 48.0;
 const COMPACT_SONG_HEIGHT: f32 = 28.0;
 const COVER_SIZE: f32 = 38.0;
@@ -109,8 +114,6 @@ const CLOCK_REFRESH: Duration = Duration::from_millis(250);
 const CLICK_WINS_FOR: Duration = Duration::from_secs(4);
 /// How long typing has to pause before a search starts.
 const TYPING_PAUSE: Duration = Duration::from_millis(200);
-/// Starts the name of a list of search results.
-const SEARCH: &str = "search:";
 const SLOW_FRAME: Duration = Duration::from_millis(16);
 
 pub struct App {
@@ -631,6 +634,7 @@ impl App {
                 Event::Banner { artist, picture } => {
                     self.artist_pages.set_banner(artist, picture);
                 }
+                Event::Portrait(artist) => self.show_portrait(&artist),
                 Event::Refused(playlist) => self.collection.refuse(playlist),
                 Event::Cover { id, image } => self.covers.loaded(context, id, image),
                 Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
@@ -687,6 +691,17 @@ impl App {
         }
         self.playback = Some(playback);
         self.remember_played();
+        self.tell_discord();
+    }
+
+    fn tell_discord(&self) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let shown = self.playback.as_ref();
+        let shown = shown.filter(|_| self.settings.shows_in_discord);
+        let listening = shown.and_then(|it| Listening::to(it, SystemTime::now()));
+        discord::tell(&worker.discord, listening);
     }
 
     fn keys(&mut self, context: &egui::Context) {
@@ -758,6 +773,15 @@ impl App {
             _ => self.settings.vinyl,
         };
         self.vinyl.show(ui, area, look, &label, is_playing);
+        if self.settings.shows_pickup {
+            let song = playback.map(|playback| playback.track.uri.as_str());
+            let progress = playback.map_or(0.0, |playback| {
+                let position = playback.clock.now().as_secs_f32();
+                let position = self.seeking.unwrap_or(position);
+                position / playback.duration().as_secs_f32().max(1.0)
+            });
+            self.vinyl.pickup.show(ui, area, song, progress);
+        }
     }
 
     /// The one the song is from, if its picture is wanted and there is one.
@@ -1398,6 +1422,7 @@ impl eframe::App for App {
         self.keys(&context);
         self.follow_size(&context);
 
+        title_bar::show(ui);
         egui::Panel::bottom("player")
             .exact_size(PLAYER_HEIGHT)
             .show(ui, |ui| self.player(ui));
@@ -1409,6 +1434,7 @@ impl eframe::App for App {
         self.offer_undo(&context);
         self.restart_banner(&context);
         paint_dragged(&context);
+        title_bar::resize_edges(ui);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -1666,10 +1692,6 @@ fn saved_volume(store: &Store) -> Option<u8> {
     store.read(VOLUME).filter(|volume| *volume <= 100)
 }
 
-fn is_search(list: &str) -> bool {
-    list.starts_with(SEARCH)
-}
-
 fn uris_of(songs: &[Track]) -> HashSet<String> {
     songs.iter().map(|song| song.uri.clone()).collect()
 }
@@ -1733,7 +1755,7 @@ mod tests {
         themes::{Accent, Theme},
         tone::Tone,
         updates::Installed,
-        vinyl::{Finish, VinylColor},
+        vinyl::{Finish, Pickup, VinylColor},
     };
 
     /// What is below the equalizer on the options page is that much further down.
@@ -1779,7 +1801,7 @@ mod tests {
 
         fn draw(&mut self, events: Vec<Input>) {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 732.0))),
                 events,
                 ..RawInput::default()
             };
@@ -1791,6 +1813,7 @@ mod tests {
                 if hears_keys {
                     app.keys(&ui.ctx().clone());
                 }
+                title_bar::show(ui);
                 egui::Panel::bottom("player")
                     .exact_size(PLAYER_HEIGHT)
                     .show(ui, |ui| app.player(ui));
@@ -1801,6 +1824,7 @@ mod tests {
                 app.add_to_home(&ui.ctx().clone());
                 app.offer_undo(&ui.ctx().clone());
                 app.restart_banner(&ui.ctx().clone());
+                title_bar::resize_edges(ui);
             });
             output.textures_delta.clear();
             self.texts.clear();
@@ -2072,7 +2096,7 @@ mod tests {
             field.filter(|field| field.has_focus()).map(|it| it.rect)
         };
         let buttons = window.drawn(Vec2::splat(34.0));
-        let in_header = |button: &Rect| button.top() < 40.0 && button.left() > SIDEBAR_WIDTH;
+        let in_header = |button: &Rect| button.top() < 72.0 && button.left() > SIDEBAR_WIDTH;
         let mut buttons: Vec<Rect> = buttons.into_iter().filter(in_header).collect();
         buttons.sort_by(|one, other| one.left().total_cmp(&other.left()));
         let glass = buttons[0].center();
@@ -2269,6 +2293,7 @@ mod tests {
             player,
             soloist: watch::channel(Wanted::default()).0,
             tone: watch::channel(Tone::default()).0,
+            discord: watch::channel(None).0,
             events,
         });
         (asked, commands, sender)
@@ -2785,7 +2810,7 @@ mod tests {
         let mut window = Window::open(&store);
         let (mut asked, events) = listen(&mut window.app);
         let buttons = window.drawn(Vec2::splat(34.0));
-        let in_header = |area: &&Rect| area.top() < 40.0 && area.left() > SIDEBAR_WIDTH;
+        let in_header = |area: &&Rect| area.top() < 72.0 && area.left() > SIDEBAR_WIDTH;
         let gear = buttons.iter().find(in_header).unwrap();
         let gear = gear.center();
         window.click(gear);
@@ -2810,8 +2835,9 @@ mod tests {
 
         let is_dark = |window: &Window| window.context.global_style().visuals.dark_mode;
         assert!(is_dark(&window));
-        let light = window.find("Light").unwrap();
-        window.click(light);
+        window.click(window.find("Dark").unwrap());
+        window.settle();
+        window.click(window.find("Light").unwrap());
         window.draw(Vec::new());
         assert!(!is_dark(&window));
         assert_eq!(Window::open(&store).app.settings.theme, Theme::Light);
@@ -2840,6 +2866,7 @@ mod tests {
 
         window.app.open_from_here(Page::Options);
         window.settle();
+        window.scroll(-100.0);
         window.flip("Animations");
         for choice in ["Compact", "125%"] {
             let place = window.find(choice).unwrap();
@@ -2884,7 +2911,7 @@ mod tests {
         let restarts = worker.soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-525.0);
+        window.scroll(-563.0);
         for choice in ["Flat", "Voice"] {
             let place = window.find(choice).unwrap();
             window.click(place);
@@ -2940,7 +2967,7 @@ mod tests {
             .unwrap();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-375.0 - EQUALIZER_HEIGHT);
+        window.scroll(-459.0 - EQUALIZER_HEIGHT);
         assert!(window.find("Apply").is_none(), "nothing has changed");
 
         for choice in ["Loud", "System default", "Speakers"] {
@@ -2973,7 +3000,7 @@ mod tests {
         let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-725.0 - EQUALIZER_HEIGHT);
+        window.scroll(-809.0 - EQUALIZER_HEIGHT);
         let limit = |window: &Window| window.app.settings.song_cache.limit.gigabytes();
         assert_eq!(limit(&window), 2);
 
@@ -3031,7 +3058,7 @@ mod tests {
         let shades = vec2(200.0, 140.0);
         let hues = vec2(200.0, 14.0);
         let swatches = window.drawn(Vec2::splat(26.0));
-        let [of_accent, of_vinyl] = [swatches[5], swatches[14]];
+        let [of_accent, of_vinyl] = [swatches[5], swatches[17]];
 
         window.click(of_accent.center());
         window.settle();
@@ -3087,9 +3114,8 @@ mod tests {
 
     /// The part of the page a module fills.
     fn module_area(window: &Window, id: u64) -> Rect {
-        let id = Id::unique(("module", id));
-        let part = |part: &str| window.context.read_response(id.with(part)).unwrap().rect;
-        part("heading").union(part("corner"))
+        let area = Id::unique(("module", id)).with("area");
+        window.context.read_response(area).unwrap().rect
     }
 
     fn tile(window: &Window, module: u64, uri: &str) -> Rect {
@@ -3266,15 +3292,30 @@ mod tests {
         (store, window)
     }
 
+    /// It is there while the pointer is on the module.
+    fn grip_of(window: &mut Window, module: u64) -> Pos2 {
+        let area = module_area(window, module);
+        window.draw(vec![Input::PointerMoved(area.center())]);
+        window.settle();
+        let grip = Id::unique(("module", module)).with("grip");
+        window.context.read_response(grip).unwrap().rect.center()
+    }
+
     #[test]
     fn modules_are_moved_and_resized_on_the_grid() {
         let (store, mut window) = with_modules("home-board");
         let [first, second] = [1, 2].map(|id| module_area(&window, id));
         assert_eq!(first.top(), second.top());
         assert_eq!(first.size(), second.size());
-        let grip = |area: Rect| area.left_top() + vec2(40.0, 16.0);
+        let before = window.app.home.clone();
+        let heading = first.left_top() + vec2(40.0, 16.0);
+        let to = window.drag_from(heading, heading + vec2(500.0, 0.0));
+        window.press(to, false);
+        window.settle();
+        assert_eq!(window.app.home, before, "only its grip moves it");
 
-        let to = window.drag_from(grip(first), grip(second) + vec2(9.0, -7.0));
+        let grip = grip_of(&mut window, 1);
+        let to = window.drag_from(grip, grip + (second.min - first.min) + vec2(9.0, -7.0));
         window.settle();
         assert_eq!(
             Window::open(&store).app.home.modules[0].block.column,
@@ -3303,9 +3344,9 @@ mod tests {
 
         window.app.settings.home.layout = home::Layout::Shelves;
         window.settle();
-        let shelf = module_area(&window, 1);
-        assert!(shelf.width() > 800.0);
-        let to = window.drag_from(grip(shelf), grip(shelf) + vec2(0.0, 250.0));
+        assert!(module_area(&window, 1).width() > 800.0);
+        let grip = grip_of(&mut window, 1);
+        let to = window.drag_from(grip, grip + vec2(0.0, 250.0));
         window.settle();
         window.press(to, false);
         window.settle();
@@ -3359,14 +3400,42 @@ mod tests {
         fs::remove_dir_all(store.root()).unwrap();
     }
 
+    fn open_module_menu(window: &mut Window, module: u64) {
+        let area = module_area(window, module);
+        window.draw(vec![Input::PointerMoved(area.center())]);
+        window.settle();
+        let tools = window.drawn(Vec2::splat(31.0)).into_iter();
+        let tools = tools.filter(|tool| area.contains(tool.center()));
+        let more = tools.max_by(|one, other| one.left().total_cmp(&other.left()));
+        window.click(more.unwrap().center());
+        window.settle();
+    }
+
+    #[test]
+    fn what_recents_show_is_chosen_in_their_menu() {
+        let (store, mut window) = with_playlists("recents-menu");
+        let mut home = Home::default();
+        let id = home.create(Kind::Recents);
+        window.app.home = Arc::new(home);
+        window.app.open(Page::Home);
+        window.settle();
+        open_module_menu(&mut window, id);
+        assert_eq!(window.find("Artists"), None, "folded away");
+        window.click(window.find("Show").unwrap());
+        window.settle();
+        window.click(window.find("Artists").unwrap());
+        window.settle();
+        assert_eq!(window.app.home.modules[0].recent, Kind::Artists);
+        assert!(window.find("Recent artists").is_some());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
     #[test]
     fn a_removed_module_is_put_back() {
         let (store, mut window) = with_modules("home-undo");
         let before = window.app.home.clone();
-        window.draw(vec![Input::PointerMoved(module_area(&window, 1).center())]);
-        window.settle();
-        let cross = window.drawn(Vec2::splat(29.0))[0].center();
-        window.click(cross);
+        open_module_menu(&mut window, 1);
+        window.click(window.find("Remove").unwrap());
         window.draw(Vec::new());
         assert_eq!(window.app.home.modules.len(), 3);
         assert_eq!(Window::open(&store).app.home.modules.len(), 3);
@@ -3414,6 +3483,217 @@ mod tests {
     }
 
     #[test]
+    fn the_artist_of_every_song_played_is_a_recent_one() {
+        let (store, mut window) = with_playlists("recent-artists");
+        let (mut asked, _commands, events) = listen_to_all(&mut window.app);
+        let mut portraits = move || -> Vec<String> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Portrait(artist) => Some(artist),
+                    _ => None,
+                })
+                .collect()
+        };
+        let artist = |name: &str| format!("spotify:artist:{name}");
+        let by = |song: &str, artists: &[&str]| Track {
+            links: Some(Links {
+                artists: artists
+                    .iter()
+                    .map(|name| List {
+                        uri: artist(name),
+                        name: (*name).into(),
+                    })
+                    .collect(),
+                album: List::default(),
+            }),
+            ..named(song)
+        };
+        let recents = |window: &Window| -> String {
+            let artists = window.app.recents.of(Kind::Artists).iter();
+            artists.map(Item::name).collect()
+        };
+        window
+            .app
+            .play_songs("one", vec![by("s", &["Ella", "Louis"])], 0);
+        window.app.play_songs("one", vec![by("t", &["Nina"])], 0);
+        assert_eq!(recents(&window), "NinaElla", "guests do not count");
+        assert_eq!(portraits(), [artist("Ella"), artist("Nina")]);
+
+        let found = Artist {
+            uri: artist("Ella"),
+            name: "Ella".into(),
+            cover: Some("face".into()),
+        };
+        events.send(Event::Portrait(found)).unwrap();
+        window.draw(Vec::new());
+        window.app.play_songs("one", vec![by("u", &["Ella"])], 0);
+        assert_eq!(recents(&window), "EllaNina");
+        assert_eq!(window.app.recents.of(Kind::Artists)[0].covers(), ["face"]);
+        assert!(portraits().is_empty(), "it is known");
+
+        let page = artist("Nina");
+        window
+            .app
+            .play_songs(&page, vec![by("v", &["Ella", "Nina"])], 0);
+        assert_eq!(recents(&window), "NinaElla", "played from their page");
+        let playback = window.app.playback.clone().unwrap();
+        portraits();
+        events.send(Event::Playback(playback)).unwrap();
+        window.draw(Vec::new());
+        assert_eq!(recents(&window), "NinaElla");
+        assert!(portraits().is_empty(), "nothing new was played");
+        assert_eq!(Window::open(&store).app.recents, window.app.recents);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn discord_is_told_only_while_that_is_switched_on() {
+        let (store, mut window) = with_playlists("discord");
+        let (_asked, _commands, events) = listen_to_all(&mut window.app);
+        let mut told = window.app.worker.as_ref().unwrap().discord.subscribe();
+        window.app.show_at_once(
+            Track {
+                uri: "a".into(),
+                ..Track::default()
+            },
+            None,
+        );
+        let mut playback = window.app.playback.clone().unwrap();
+        playback.is_here = true;
+        playback.clock.playing = true;
+        events.send(Event::Playback(playback)).unwrap();
+        window.settle();
+        assert!(told.borrow_and_update().is_none(), "off at first");
+
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-459.0);
+        window.flip("Discord status");
+        window.settle();
+        assert!(told.borrow_and_update().is_some());
+        assert!(Settings::saved_in(&store).shows_in_discord);
+
+        window.flip("Discord status");
+        window.settle();
+        assert!(told.borrow_and_update().is_none());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn an_episode_makes_its_podcast_a_recent_one_and_is_no_song() {
+        let (store, mut window) = with_playlists("recent-podcasts");
+        let show = Show {
+            uri: "spotify:show:tea".into(),
+            name: "Tea".into(),
+            ..Show::default()
+        };
+        window.app.collection.set_shows(vec![show]);
+        let episode = Track {
+            links: Some(Links {
+                artists: vec![List {
+                    uri: "spotify:show:tea".into(),
+                    name: "Tea".into(),
+                }],
+                album: List::default(),
+            }),
+            ..named("spotify:episode:a")
+        };
+        window.app.play_songs("home:1", vec![episode], 0);
+        assert!(window.app.recents.of(Kind::Songs).is_empty());
+        assert_eq!(window.app.recents.of(Kind::Podcasts)[0].name(), "Tea");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_module_is_changed_and_removed_in_its_menu() {
+        let (store, mut window) = with_playlists("module-menu");
+        let mut home = Home::default();
+        let id = home.create(Kind::Playlists);
+        home.add(id, vec![Item::liked_songs()]);
+        window.app.home = Arc::new(home);
+        window.app.open(Page::Home);
+        window.settle();
+        let menu = Id::unique(("module", id)).with("more");
+        open_module_menu(&mut window, id);
+        assert!(egui::Popup::is_id_open(&window.context, menu));
+        assert_eq!(window.find("From covers"), None, "folded away");
+
+        window.click(window.find("Rows").unwrap());
+        window.settle();
+        assert_eq!(window.app.home.modules[0].look, home::Look::Rows);
+        window.click(window.find("Background").unwrap());
+        window.settle();
+        window.click(window.find("From covers").unwrap());
+        window.settle();
+        let background = window.app.home.modules[0].background;
+        assert_eq!(background, Some(home::Background::FromCovers));
+
+        window.click(window.find("Remove").unwrap());
+        window.settle();
+        assert!(window.app.home.modules.is_empty());
+        assert!(!egui::Popup::is_id_open(&window.context, menu));
+        assert!(window.find("Undo").is_some());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn recents_show_what_fits_and_keep_their_size() {
+        let (store, mut window) = with_playlists("recents-fit");
+        let album = |number: usize| {
+            Item::from(&Album {
+                uri: format!("spotify:album:{number}"),
+                name: format!("LP {number}"),
+                ..Album::default()
+            })
+        };
+        let mut home = Home::default();
+        let id = home.create(Kind::Recents);
+        home.module_mut(id).unwrap().show_recent(Kind::Albums);
+        window.app.home = Arc::new(home);
+        window.app.settings.home.layout = home::Layout::Board;
+        window.app.open(Page::Home);
+        let mut shown_after = |played: std::ops::Range<usize>| {
+            for number in played {
+                Arc::make_mut(&mut window.app.recents).remember(album(number));
+            }
+            window.settle();
+            window.settle();
+            let names = window
+                .texts
+                .iter()
+                .filter(|(text, _)| text.starts_with("LP "));
+            let last = window.app.recents.of(Kind::Albums)[0].uri();
+            (names.count(), tile(&window, id, last))
+        };
+        let (few, place) = shown_after(0..2);
+        assert_eq!(few, 2);
+        let (many, with_many) = shown_after(2..30);
+        assert!((3..28).contains(&many), "{many}");
+        assert_eq!(with_many, place, "the last one is always as large");
+        let (more, _) = shown_after(30..40);
+        assert_eq!(more, many);
+        assert_eq!(window.find("Further"), None);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_search_is_not_a_recent_playlist() {
+        let (store, mut window) = with_playlists("recent-search");
+        window.app.search.text = "soma".into();
+        window.app.search();
+        let list = window.app.current().to_owned();
+        assert_eq!(list, "search:soma");
+        window
+            .app
+            .play_songs(&list, vec![named("spotify:track:a")], 0);
+        assert_eq!(window.app.recents.of(Kind::Songs).len(), 1);
+        for kind in [Kind::Playlists, Kind::Artists] {
+            assert!(window.app.recents.of(kind).is_empty());
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn a_playlist_on_the_front_page_follows_its_name() {
         let (store, mut window) = with_playlists("home-rename");
         let (_asked, events) = listen(&mut window.app);
@@ -3437,7 +3717,7 @@ mod tests {
         let _others = listen(&mut window.app);
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-725.0 - EQUALIZER_HEIGHT);
+        window.scroll(-809.0 - EQUALIZER_HEIGHT);
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
@@ -3476,7 +3756,7 @@ mod tests {
         let mut wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-725.0 - EQUALIZER_HEIGHT);
+        window.scroll(-809.0 - EQUALIZER_HEIGHT);
         let field = window.find("Paste your key").unwrap();
         let save = window.find("Save").unwrap();
 
@@ -3586,7 +3866,7 @@ mod tests {
         window.app.playback.as_mut().unwrap().clock.playing = false;
         window.settle();
         let length = window.find("3:20").unwrap();
-        let timeline = window.drawn_like(|size| size.x > 200.0 && size.y < 26.0);
+        let timeline = window.drawn_like(|size| size.x > 200.0 && (10.0..26.0).contains(&size.y));
         let timeline = *timeline.last().unwrap();
         window.click(timeline.lerp_inside(vec2(0.25, 0.5)));
         window.draw(Vec::new());
@@ -3599,7 +3879,7 @@ mod tests {
         window.click(length);
         window.draw(Vec::new());
         assert!(window.find("-2:30").is_some() && window.find("3:20").is_none());
-        let after = window.drawn_like(|size| size.x > 200.0 && size.y < 26.0);
+        let after = window.drawn_like(|size| size.x > 200.0 && (10.0..26.0).contains(&size.y));
         assert_eq!(after.last(), Some(&timeline), "it does not move");
         assert!(Window::open(&store).app.settings.shows_time_left);
         window.click(length);
@@ -3771,8 +4051,8 @@ mod tests {
     }
 
     /// To the left of the options, in the top right corner.
-    const QUEUE_BUTTON: Pos2 = pos2(1008.0, 31.0);
-    const LYRICS_BUTTON: Pos2 = pos2(966.0, 31.0);
+    const QUEUE_BUTTON: Pos2 = pos2(1008.0, 63.0);
+    const LYRICS_BUTTON: Pos2 = pos2(966.0, 63.0);
 
     #[test]
     fn the_lyrics_follow_the_song_and_a_click_on_a_line_goes_there() {
@@ -4533,15 +4813,38 @@ mod tests {
             })
             .collect();
         assert_eq!(covers, [small, "ab67616d00001e02387a29c90de3b2398c29c34f"]);
-        let marble = window.find("Marble").unwrap();
-        window.click(marble);
+        assert_eq!(window.find("Second color"), None);
+        let samples = window.drawn(Vec2::splat(crate::color_picker::SAMPLE_SIZE));
+        assert_eq!(samples.len(), Finish::ALL.len());
+        let of_split = Finish::ALL.iter().position(|it| *it == Finish::Split);
+        window.click(samples[of_split.unwrap()].center());
+        window.settle();
+        assert!(window.find("Second color").is_some());
+        let row = window.find("Second color").unwrap().y;
+        let swatches = window.drawn(Vec2::splat(26.0)).into_iter();
+        let gold: Vec<Rect> = swatches
+            .filter(|area| (area.center().y - row).abs() < 5.0)
+            .collect();
+        window.click(gold[8].center());
+        window.settle();
         let settings = Window::open(&store).app.settings;
         assert_eq!(settings.record, Place::Sidebar);
-        assert_eq!(settings.vinyl.finish, Finish::Marble);
+        let expected = crate::vinyl::Look {
+            color: VinylColor::Black,
+            second: VinylColor::Gold,
+            finish: Finish::Split,
+        };
+        assert_eq!(settings.vinyl, expected);
+
+        assert_eq!(window.app.vinyl.pickup, Pickup::default(), "it is off");
+        window.flip("Pickup");
+        window.settle();
+        assert_ne!(window.app.vinyl.pickup, Pickup::default());
+        assert!(Window::open(&store).app.settings.shows_pickup);
 
         window.flip("Random per album");
         window.settle();
-        assert_eq!(window.find("Marble"), None, "there is nothing to choose");
+        assert_eq!(window.find("Finish"), None, "there is nothing to choose");
         assert!(Window::open(&store).app.settings.random_vinyl);
 
         let row = window.find("Place").unwrap().y;
@@ -4564,7 +4867,7 @@ mod tests {
         let (mut asked, _events) = listen(&mut window.app);
         let choose = |window: &mut Window, choice: &str, name: &str| {
             // At the bottom of the sidebar.
-            window.click(pos2(125.0, 604.0));
+            window.click(pos2(125.0, 636.0));
             window.settle();
             let choice = window.find(choice).unwrap();
             window.click(choice);
@@ -4661,6 +4964,7 @@ mod tests {
 
         window.app.open_from_here(Page::Options);
         window.settle();
+        window.scroll(-100.0);
         let choice = window.find("Songs and lists").unwrap();
         window.click(choice);
         let liked = window.find("Liked Songs").unwrap();
