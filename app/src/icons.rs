@@ -35,6 +35,11 @@ pub enum Icon {
     Gear,
     Microphone,
     Search,
+    Home,
+    /// Can be dragged by it.
+    Grip,
+    /// How things are shown.
+    Look,
     /// Open, or folded away.
     Sidebar(bool),
     /// Filled, or only its outline.
@@ -124,6 +129,33 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         Icon::Gear => canvas.gear(),
         Icon::Microphone => canvas.microphone(),
         Icon::Search => canvas.magnifier(),
+        Icon::Home => {
+            canvas.line(&[(-0.95, -0.05), (0.0, -0.9), (0.95, -0.05)]);
+            canvas.line(&[(-0.68, -0.25), (-0.68, 0.85), (0.68, 0.85), (0.68, -0.25)]);
+            canvas.line(&[(-0.2, 0.85), (-0.2, 0.25), (0.2, 0.25), (0.2, 0.85)]);
+        }
+        Icon::Grip => {
+            for (x, y) in [-0.3, 0.3]
+                .into_iter()
+                .flat_map(|x| [-0.7, 0.0, 0.7].map(|y| (x, y)))
+            {
+                canvas.dot((x, y), 0.17);
+            }
+        }
+        Icon::Look => {
+            for left in [-0.9, 0.15] {
+                let (right, top, bottom) = (left + 0.75, -0.9, -0.05);
+                canvas.line(&[
+                    (left, top),
+                    (right, top),
+                    (right, bottom),
+                    (left, bottom),
+                    (left, top - 0.1),
+                ]);
+            }
+            canvas.line(&[(-0.95, 0.4), (0.95, 0.4)]);
+            canvas.line(&[(-0.95, 0.85), (0.95, 0.85)]);
+        }
         Icon::Playlists => canvas.note_beside_lines(),
         Icon::Albums => {
             canvas.arc((0.0, 0.0), 0.95, 0.0, TAU);
@@ -145,6 +177,13 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         }
         Icon::Heart(is_filled) => canvas.heart(is_filled),
     }
+}
+
+/// Stands for the liked songs, which have no cover.
+pub fn paint_heart_tile(ui: &Ui, area: Rect, size: f32) {
+    let tile = accent(ui).gamma_multiply(0.2);
+    ui.painter().rect_filled(area, CornerRadius::same(3), tile);
+    paint(ui.painter(), Icon::Heart(true), area, size, accent(ui));
 }
 
 /// Coordinates run from -1 to 1 in both directions.

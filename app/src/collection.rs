@@ -15,7 +15,9 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    add_to_home,
     folders::{Folder, Folders},
+    home::{Item, Kind},
     icons::{self, Icon},
     model::{Album, LibraryItem, List, Playlist, Show, Track},
     selection::{Pick, Selection},
@@ -36,6 +38,7 @@ const SHAKE_WIDTH: f32 = 7.0;
 
 #[derive(Debug, PartialEq)]
 pub enum Opened {
+    Home,
     List(List),
     Folder(String),
     /// Not shown, but played from the top.
@@ -240,6 +243,10 @@ impl Collection {
     pub fn playlists_in(&self, folder: &Folder) -> Vec<&Playlist> {
         let playlist = |uri: &String| self.playlist(uri);
         folder.items.iter().filter_map(playlist).collect()
+    }
+
+    pub fn playlists(&self) -> &[Playlist] {
+        &self.playlists
     }
 
     pub fn albums(&self) -> &[Album] {
@@ -495,6 +502,7 @@ impl Collection {
                 holding: items.to_vec(),
             });
         }
+        self.add_to_home(ui, items);
         if self.any_in_a_folder(items) && ui.button(format!("{what} out of the folder")).clicked() {
             *click = Some(Click::Move {
                 items: items.to_vec(),
@@ -509,6 +517,13 @@ impl Collection {
         if ui.button(delete).clicked() {
             *click = Some(Click::DeletePlaylists(items.to_vec()));
         }
+    }
+
+    fn add_to_home(&self, ui: &mut Ui, playlists: &[String]) {
+        add_to_home::menu(ui, Kind::Playlists, || {
+            let known = playlists.iter().filter_map(|uri| self.playlist(uri));
+            known.map(Item::from).collect()
+        });
     }
 
     fn any_in_a_folder(&self, items: &[String]) -> bool {

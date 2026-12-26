@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod add_to_home;
 mod banner;
 mod collection;
 mod color_picker;
@@ -12,6 +13,7 @@ mod equalizer;
 mod folder_page;
 mod folders;
 mod found;
+mod home;
 mod icons;
 mod installation;
 mod liking;

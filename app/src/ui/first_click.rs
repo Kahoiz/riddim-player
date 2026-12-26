@@ -35,6 +35,7 @@ impl App {
     /// `from_page` is for what is clicked outside of the sidebar.
     pub(super) fn obey_click(&mut self, context: &Context, opened: Opened, from_page: bool) {
         match opened {
+            Opened::Home => self.open(Page::Home),
             Opened::Folder(folder) => self.open(Page::Folder(folder)),
             Opened::Played(list) => {
                 let longest = longest_double_click(context);

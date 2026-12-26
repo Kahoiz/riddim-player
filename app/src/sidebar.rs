@@ -6,17 +6,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align2, CornerRadius, DragAndDrop, FontId, Id, Key, Popup, Pos2, Rect, Response,
-    RichText, Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2, WidgetInfo, lerp,
-    pos2, vec2,
+    self, Align2, DragAndDrop, FontId, Id, Key, Popup, Pos2, Rect, Response, RichText, Role,
+    ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2, WidgetInfo, lerp, pos2, vec2,
 };
 
 use crate::{
+    add_to_home,
     collection::{
         Click, Collection, Dragged, DraggedFolder, DraggedSong, Opened, Tab, accept_among,
         accept_folder, dropped_song,
     },
     folders::Folder,
+    home::{HOME, Item},
     icons::{self, Icon},
     liking::{self, Goal, Joy},
     model::{LIKED_SONGS, List, Playlist},
@@ -32,6 +33,8 @@ const ROW_HEIGHT: f32 = 38.0;
 const COVER_SIZE: f32 = 30.0;
 const COUNT_SIZE: f32 = 12.0;
 const HEART_SIZE: f32 = 14.0;
+const HOME_SIZE: f32 = 15.0;
+const HOME_GROWTH: f32 = 6.0;
 /// As wide as the panel is, inside, when folded.
 const FOLDED_ROW: f32 = 46.0;
 const ABOVE_TABS: f32 = 4.0;
@@ -87,6 +90,9 @@ pub fn show(
     ui.add_space(4.0);
     match collection.tab() {
         Tab::Playlists => {
+            if home(ui, &around) {
+                around.click = Some(Click::Open(Opened::Home));
+            }
             if let Some(opened) = liked_songs(ui, collection, &mut around) {
                 around.click = Some(Click::Open(opened));
             }
@@ -101,6 +107,7 @@ pub fn show(
                 name: &album.name,
                 below: &album.artists,
                 cover: album.cover.as_deref(),
+                item: Item::from(album),
             }
         }),
         Tab::Podcasts => rows(ui, "podcasts", collection.shows(), &mut around, |show| {
@@ -109,6 +116,7 @@ pub fn show(
                 name: &show.name,
                 below: &show.publisher,
                 cover: show.cover.as_deref(),
+                item: Item::from(show),
             }
         }),
     }
@@ -155,6 +163,22 @@ fn row(ui: &mut Ui, uri: &str, name: &str, offset: f32, around: &Around<'_>) -> 
     (area, response)
 }
 
+fn home(ui: &mut Ui, around: &Around<'_>) -> bool {
+    let name = "Home";
+    let (area, response) = row(ui, HOME, name, 0.0, around);
+    let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
+    let color = accent(ui);
+    let tile = color.gamma_multiply(0.2);
+    ui.painter().rect_filled(picture, 3, tile);
+    // Something was added to it.
+    let growth = HOME_GROWTH * motion::beat(ui.ctx(), Id::unique(HOME));
+    icons::paint(ui.painter(), Icon::Home, picture, HOME_SIZE + growth, color);
+    beside(ui, around.openness, |ui| {
+        one_line(ui, text, RichText::new(name).size(14.0));
+    });
+    response.clicked()
+}
+
 fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) -> Option<Opened> {
     let name = "Liked Songs";
     let (area, response) = row(ui, LIKED_SONGS, name, 0.0, around);
@@ -165,16 +189,13 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
     let joy = liking::show(ui, Goal::LikedSongs, area, picture.center());
     let offset = joy.offset + collection.shake(ui, LIKED_SONGS);
     let (picture, text) = (picture.translate(offset), text.translate(offset));
-    let tile = accent(ui).gamma_multiply(0.2);
-    ui.painter()
-        .rect_filled(picture, CornerRadius::same(3), tile);
-    let size = HEART_SIZE + joy.growth;
-    icons::paint(ui.painter(), Icon::Heart(true), picture, size, accent(ui));
+    icons::paint_heart_tile(ui, picture, HEART_SIZE + joy.growth);
     beside(ui, around.openness, |ui| {
         one_line(ui, text, RichText::new(name).size(14.0));
     });
     let plays = is_play_button(ui, &response, picture, around);
     let list = List::liked_songs();
+    add_to_home_menu(&response, &Item::liked_songs());
     response
         .clicked()
         .then(|| Opened::by_click(&response, list, plays))
@@ -664,6 +685,7 @@ struct Row<'a> {
     name: &'a str,
     below: &'a str,
     cover: Option<&'a str>,
+    item: Item,
 }
 
 fn rows<Item>(
@@ -688,6 +710,7 @@ fn rows<Item>(
 fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>) {
     let (area, response) = row(ui, shown.uri, shown.name, offset, around);
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
+    add_to_home_menu(&response, &shown.item);
     let cover = shown.cover.and_then(&mut *around.cover);
     paint_cover(ui, cover, picture);
     beside(ui, around.openness, |ui| {
@@ -701,6 +724,10 @@ fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>)
         };
         around.click = Some(Click::Open(Opened::by_click(&response, list, plays)));
     }
+}
+
+fn add_to_home_menu(row: &Response, item: &Item) {
+    row.context_menu(|ui| add_to_home::menu(ui, item.kind(), || vec![item.clone()]));
 }
 
 pub fn is_song_dragged(ui: &Ui) -> bool {

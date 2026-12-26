@@ -11,12 +11,14 @@ use eframe::{
     emath::TSTransform,
 };
 
-use super::App;
+use super::{App, Page};
 use crate::{
+    add_to_home,
     collection::Opened,
-    covers::glow_of,
+    covers::{glow_of, small_portrait},
     folder_page,
-    model::{Album, List, Release},
+    home::{Item, Kind},
+    model::{Album, Artist, List, Release},
     motion::{self, Entrance, Way},
     widgets::{accent, one_line, pressed, tab},
     worker::Request,
@@ -128,6 +130,24 @@ impl App {
         ui.input_mut(|input| input.smooth_scroll_delta.y -= taken);
     }
 
+    /// The one whose page this is, for the front page. The banner may be a
+    /// portrait. Without one, the cover of a song has to do.
+    pub(super) fn artist_shown(&self, uri: &str) -> Option<Item> {
+        let Page::Songs(artist) = &self.page else {
+            return None;
+        };
+        let banner = self.artist_pages.banners.get(uri);
+        let portrait = banner.and_then(|id| small_portrait(id));
+        let of_song = || self.tracks.first()?.cover.clone();
+        (artist.uri == uri).then(|| {
+            Item::from(&Artist {
+                uri: uri.to_owned(),
+                name: artist.name.clone(),
+                cover: portrait.or_else(of_song),
+            })
+        })
+    }
+
     fn banner_glow(&mut self, artist: &List) -> Option<TextureId> {
         let id = self.artist_pages.banners.get(&artist.uri)?;
         // It comes together with the picture.
@@ -150,7 +170,12 @@ impl App {
     pub(super) fn banner(&mut self, ui: &mut Ui, artist: &List) {
         let unfolded = self.artist_pages.unfolded();
         let size = vec2(ui.available_width(), self.artist_pages.banner_height());
-        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+        let (area, response) = ui.allocate_exact_size(size, Sense::click());
+        if let Some(item) = self.artist_shown(&artist.uri) {
+            response.context_menu(|ui| {
+                add_to_home::menu(ui, Kind::Artists, || vec![item.clone()]);
+            });
+        }
         if ui.is_rect_visible(area.expand(GLOW_REACH)) {
             let glow = self.banner_glow(artist);
             let picture = self.banner_picture(artist);

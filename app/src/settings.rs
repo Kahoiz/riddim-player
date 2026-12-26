@@ -4,6 +4,7 @@ use eframe::egui::Context;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
+    home::HomeOptions,
     motion,
     song_cache::SongCache,
     sound::Sound,
@@ -39,6 +40,7 @@ pub struct Settings {
     /// Beside the timeline, instead of the length of the song.
     pub shows_time_left: bool,
     pub is_sidebar_folded: bool,
+    pub home: HomeOptions,
     pub sound: Sound,
     pub tone: Tone,
     /// Under another name than when it was one of a few sizes.
@@ -61,6 +63,7 @@ impl Default for Settings {
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,
+            home: HomeOptions::default(),
             sound: Sound::default(),
             tone: Tone::default(),
             song_cache: SongCache::default(),

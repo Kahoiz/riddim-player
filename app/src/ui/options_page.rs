@@ -9,6 +9,7 @@ use eframe::egui::{
 use super::{App, Page, SMALLEST_WINDOW, header};
 use crate::{
     color_picker::{own_swatch, swatch},
+    home::{self, Background, HomeOptions},
     icons::{self, Icon},
     settings::{self, Settings},
     soloist::{ApiKey, LONGEST_KEY},
@@ -103,6 +104,8 @@ impl App {
         vinyl(ui, &mut chosen);
         section(ui, "Usability");
         usability(ui, &mut chosen);
+        section(ui, "Home");
+        home(ui, &mut chosen.home);
         section(ui, "Sound");
         if crate::equalizer::is_offered() {
             let is_exclusive = self.sound_in_use.exclusive;
@@ -331,6 +334,33 @@ fn visuals(ui: &mut Ui, chosen: &mut Settings) {
     let songs = [(false, "Normal"), (true, "Compact")];
     choice(ui, "Song list", &mut chosen.compact, &songs);
     on_or_off(ui, "Animations", &mut chosen.animations);
+}
+
+fn home(ui: &mut Ui, chosen: &mut HomeOptions) {
+    let layouts = [
+        (home::Layout::Shelves, "Shelves"),
+        (home::Layout::Board, "Board"),
+    ];
+    choice(ui, "Layout", &mut chosen.layout, &layouts);
+    row(ui, OPTION_HEIGHT, "Background", |ui| {
+        for (background, name) in [
+            (Background::None, "None"),
+            (Background::Panel, "Panel"),
+            (Background::FromCovers, "From covers"),
+        ] {
+            let response = ui.selectable_label(*chosen.background() == background, name);
+            if pressed(ui, &response) {
+                *chosen.background() = background;
+            }
+        }
+        let own = match *chosen.background() {
+            Background::Own(own) => Some(own),
+            _ => None,
+        };
+        if let Some(own) = own_swatch(ui, "home", own, ui.visuals().panel_fill) {
+            *chosen.background() = Background::Own(own);
+        }
+    });
 }
 
 fn vinyl(ui: &mut Ui, chosen: &mut Settings) {

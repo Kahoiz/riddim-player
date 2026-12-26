@@ -8,6 +8,7 @@ mod first_click;
 mod header;
 mod heart;
 mod history;
+mod home_page;
 mod leaving;
 mod list_page;
 mod lyrics_page;
@@ -21,6 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
     ops::Range,
+    sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -39,6 +41,7 @@ use artist_page::ArtistPages;
 use columns::{Columns, NAMES_HEIGHT};
 use first_click::{Awaited, FirstClick};
 use history::History;
+use home_page::HomePage;
 use leaving::Leaving;
 use lyrics_page::LyricsPage;
 use options_page::TypedKey;
@@ -47,9 +50,11 @@ use restart_banner::Restart;
 use undo::Removed;
 
 use crate::{
+    add_to_home,
     collection::{Collection, DraggedSong, Opened, QUEUE, paint_dragged},
     covers::{self, Covers},
     folder_page, found,
+    home::{HOME, Home, Item, Kind, Recents},
     icons::{self, Icon},
     liking::{self, Goal},
     links::{self, Pointed},
@@ -117,6 +122,9 @@ pub struct App {
     drew_first_frame: bool,
 
     collection: Collection,
+    home: Arc<Home>,
+    recents: Arc<Recents>,
+    home_page: HomePage,
     page: Page,
     history: History,
     page_turned: Instant,
@@ -179,6 +187,7 @@ pub struct App {
 /// What the large part of the window shows.
 #[derive(Clone, PartialEq)]
 enum Page {
+    Home,
     Songs(List),
     Folder(String),
     Queue,
@@ -233,6 +242,9 @@ impl App {
             started,
             drew_first_frame: false,
             collection: Collection::new(store.clone())?,
+            home: Arc::new(saved_home(&store)?),
+            recents: Arc::new(Recents::read(|name| store.read(name))),
+            home_page: HomePage::default(),
             page: Page::Songs(List::liked_songs()),
             history: History::default(),
             page_turned: Instant::now(),
@@ -284,8 +296,20 @@ impl App {
         app.request(Request::Playlists);
         app.request(Request::Albums);
         app.request(Request::Shows);
-        app.open(Page::Songs(List::liked_songs()));
+        app.start();
         Ok(app)
+    }
+
+    /// With what the user has put on the front page, if there is anything.
+    fn start(&mut self) {
+        let liked_songs = List::liked_songs();
+        if self.home.modules.is_empty() {
+            self.open(Page::Songs(liked_songs));
+            return;
+        }
+        self.liked = uris_of(&self.saved_tracks(&liked_songs.uri));
+        self.refresh(&liked_songs.uri);
+        self.turn_to(Page::Home, Way::AtOnce);
     }
 
     /// A window with no worker behind it.
@@ -311,6 +335,9 @@ impl App {
             started: Instant::now(),
             drew_first_frame: false,
             collection: Collection::new(store.clone())?,
+            home: Arc::new(saved_home(&store)?),
+            recents: Arc::new(Recents::read(|name| store.read(name))),
+            home_page: HomePage::default(),
             page: Page::Songs(List::liked_songs()),
             history: History::default(),
             page_turned: Instant::now(),
@@ -399,6 +426,7 @@ impl App {
             (Some(Page::Folder(folder)), _) | (_, Page::Folder(folder)) => folder,
             (_, Page::Songs(list)) => &list.uri,
             (_, Page::Queue) => QUEUE,
+            (_, Page::Home) => HOME,
             (_, Page::Lyrics | Page::Options) => "",
         }
     }
@@ -480,6 +508,7 @@ impl App {
             is_here: true,
             quality: None,
         });
+        self.remember_played();
     }
 
     /// Not while the slider is dragged, which changes it many times a second.
@@ -541,7 +570,10 @@ impl App {
         let events: Vec<Event> = worker.events.try_iter().collect();
         for event in events {
             match event {
-                Event::Playlists(playlists) => self.collection.set_playlists(playlists),
+                Event::Playlists(playlists) => {
+                    self.collection.set_playlists(playlists);
+                    self.refresh_home();
+                }
                 Event::Albums(albums) => self.collection.set_albums(albums),
                 Event::Shows(shows) => self.collection.set_shows(shows),
                 Event::Show(show) => {
@@ -559,6 +591,9 @@ impl App {
                     self.opened_albums.insert(album.uri.clone(), album);
                 }
                 Event::Tracks { list, mut tracks } => {
+                    if self.learn_songs_for_home(&list, &tracks) {
+                        continue;
+                    }
                     if list == LIKED_SONGS {
                         self.liked = uris_of(&tracks);
                     }
@@ -587,7 +622,9 @@ impl App {
                     }
                     self.found = found;
                 }
-                Event::Found { .. } => {}
+                Event::Found { list, found } => {
+                    self.learn_lists_for_home(&list, &found);
+                }
                 Event::Banner { artist, picture } => {
                     self.artist_pages.set_banner(artist, picture);
                 }
@@ -646,6 +683,7 @@ impl App {
             playback.track = known.as_played(playback.track);
         }
         self.playback = Some(playback);
+        self.remember_played();
     }
 
     fn keys(&mut self, context: &egui::Context) {
@@ -809,6 +847,7 @@ impl App {
                 self.problems(ui);
                 self.songs(ui, &list);
             }
+            Page::Home => self.home_page(ui),
             Page::Queue => self.queue_page(ui),
             Page::Lyrics => self.lyrics_page(ui),
             Page::Options => self.options_page(ui),
@@ -1170,7 +1209,7 @@ impl App {
         let names = text.split_top_bottom_at_fraction(0.5);
         let shown = match &self.page {
             Page::Songs(list) => list.uri.as_str(),
-            Page::Folder(_) | Page::Queue | Page::Lyrics | Page::Options => "",
+            Page::Home | Page::Folder(_) | Page::Queue | Page::Lyrics | Page::Options => "",
         };
         let id = Id::unique("now playing");
         let pointed =
@@ -1363,6 +1402,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.main_area(ui));
         self.open_after_one_click(&context);
         self.save_volume(&context);
+        self.add_to_home(&context);
         self.offer_undo(&context);
         self.restart_banner(&context);
         paint_dragged(&context);
@@ -1426,6 +1466,7 @@ fn song_menu(
                 }
             });
     });
+    add_to_home::menu(ui, Kind::Songs, || vec![Item::Song(song.clone())]);
     if ui.button(heart::name(is_liked)).clicked() {
         click = Some(SongClick::Like(!is_liked));
     }
@@ -1602,10 +1643,20 @@ fn stars_and_heart(
     ) {
         return Some(SongClick::Like(!look.is_liked));
     }
-    stars.map(|click| match click {
+    stars.map(stars_of)
+}
+
+fn stars_of(click: stars::Click) -> SongClick {
+    match click {
         stars::Click::Rate(rating) => SongClick::Rate(Some(rating)),
         stars::Click::Remove => SongClick::Rate(None),
-    })
+    }
+}
+
+/// It exists nowhere else.
+fn saved_home(store: &Store) -> anyhow::Result<Home> {
+    let home: Home = store.read_own(HOME)?.unwrap_or_default();
+    Ok(home.tidied())
 }
 
 fn saved_volume(store: &Store) -> Option<u8> {
@@ -1665,6 +1716,7 @@ mod tests {
     use super::*;
     use crate::{
         collection::Click,
+        home,
         lyrics::{Line, Lyrics},
         model::{Artist, LibraryItem, Links, Release, ReleaseDate},
         player::Upcoming,
@@ -1742,6 +1794,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| app.main_area(ui));
                 app.open_after_one_click(&ui.ctx().clone());
                 app.save_volume(&ui.ctx().clone());
+                app.add_to_home(&ui.ctx().clone());
                 app.offer_undo(&ui.ctx().clone());
                 app.restart_banner(&ui.ctx().clone());
             });
@@ -2817,7 +2870,7 @@ mod tests {
         let restarts = worker.soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-400.0);
+        window.scroll(-525.0);
         for choice in ["Flat", "Voice"] {
             let place = window.find(choice).unwrap();
             window.click(place);
@@ -2873,7 +2926,7 @@ mod tests {
             .unwrap();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-250.0 - EQUALIZER_HEIGHT);
+        window.scroll(-375.0 - EQUALIZER_HEIGHT);
         assert!(window.find("Apply").is_none(), "nothing has changed");
 
         for choice in ["Loud", "System default", "Speakers"] {
@@ -2906,7 +2959,7 @@ mod tests {
         let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-600.0 - EQUALIZER_HEIGHT);
+        window.scroll(-725.0 - EQUALIZER_HEIGHT);
         let limit = |window: &Window| window.app.settings.song_cache.limit.gigabytes();
         assert_eq!(limit(&window), 2);
 
@@ -3018,6 +3071,351 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The part of the page a module fills.
+    fn module_area(window: &Window, id: u64) -> Rect {
+        let id = Id::unique(("module", id));
+        let part = |part: &str| window.context.read_response(id.with(part)).unwrap().rect;
+        part("heading").union(part("corner"))
+    }
+
+    fn tile(window: &Window, module: u64, uri: &str) -> Rect {
+        let tile = Id::unique(("home", module, uri));
+        window.context.read_response(tile).unwrap().rect
+    }
+
+    fn first_items(window: &Window) -> Vec<String> {
+        let items = window.app.home.modules[0].items.iter();
+        items.map(|item| item.uri().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_module_is_filled_from_the_library_and_from_a_search() {
+        let (store, mut window) = with_playlists("home-add");
+        let (mut asked, events) = listen(&mut window.app);
+        let home = window.find("Home").unwrap();
+        window.click(home);
+        window.settle();
+        assert!(window.app.page == Page::Home);
+        window.click(window.find("Empty").unwrap());
+        window.settle();
+        let kind = window.texts.iter().rfind(|(text, _)| text == "Playlists");
+        let kind = kind.unwrap().1;
+        window.click(kind);
+        window.settle();
+        window.settle();
+        let row = |window: &Window, uri: &str| {
+            let row = window.context.read_response(Id::unique(("for home", uri)));
+            row.map(|row| row.rect.center())
+        };
+        for uri in ["two", LIKED_SONGS, "one", "two"] {
+            window.click(row(&window, uri).unwrap());
+            window.settle();
+        }
+        assert_eq!(first_items(&window), [LIKED_SONGS, "one"]);
+
+        window.draw(vec![Input::Text("ew".into())]);
+        window.settle();
+        assert!(row(&window, "one").is_none());
+        std::thread::sleep(TYPING_PAUSE);
+        window.draw(Vec::new());
+        let search = std::iter::from_fn(|| asked.try_recv().ok()).find_map(|asked| match asked {
+            Request::Search { list, query } => Some((list, query)),
+            _ => None,
+        });
+        let (list, query) = search.unwrap();
+        assert_eq!(query, "ew");
+        let found = |uri: &str| Found {
+            playlists: vec![Playlist {
+                uri: uri.into(),
+                name: "New".into(),
+                ..Playlist::default()
+            }],
+            ..Found::default()
+        };
+        for (list, uri) in [(format!("{list}er"), "late"), (list, "new")] {
+            let found = found(uri);
+            events.send(Event::Found { list, found }).unwrap();
+        }
+        window.settle();
+        assert!(row(&window, "late").is_none(), "of another search");
+        window.click(row(&window, "new").unwrap());
+        window.settle();
+        assert_eq!(first_items(&window), [LIKED_SONGS, "one", "new"]);
+
+        let mut again = Window::open(&store);
+        assert_eq!(again.app.home, window.app.home);
+        again.app.start();
+        assert!(again.app.page == Page::Home, "it opens there from now on");
+        assert!(again.app.liked.contains("l"));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_preset_starts_the_page_with_what_the_user_has() {
+        let (store, mut window) = with_playlists("home-preset");
+        window.app.open(Page::Home);
+        window.settle();
+        window.click(window.find("Mix").unwrap());
+        window.settle();
+        let shown = |window: &Window| -> Vec<(String, usize)> {
+            let modules = window.app.home.modules.iter();
+            modules
+                .map(|it| (it.name.clone(), it.items.len()))
+                .collect()
+        };
+        let mine = window.app.collection.playlists().len() + 1;
+        let expected = [("Recent songs", 0), ("Playlists", mine), ("Albums", 0)];
+        assert_eq!(
+            shown(&window),
+            expected.map(|(name, count)| (name.to_owned(), count))
+        );
+        assert_eq!(first_items(&window), [""; 0]);
+        assert!(window.find("Mix").is_none(), "they are for an empty page");
+        assert_eq!(Window::open(&store).app.home, window.app.home);
+
+        window.app.play_songs("one", vec![named("a")], 0);
+        window.settle();
+        assert!(module_area(&window, 1).contains_rect(tile(&window, 1, "a")));
+        window
+            .app
+            .change_home(|home| home.modules[0].show_recent(Kind::Playlists));
+        window.settle();
+        assert!(module_area(&window, 1).contains_rect(tile(&window, 1, "one")));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn songs_and_lists_get_to_the_front_page_from_their_menus() {
+        let (store, mut window) = with_playlists("home-menu");
+        window.app.start();
+        assert!(window.app.page.shows(LIKED_SONGS), "there is nothing yet");
+        let add = |window: &mut Window, to: &str, module: &str| {
+            let place = window.find(to).unwrap();
+            window.click_with(PointerButton::Secondary, place);
+            window.settle();
+            window.click(window.find("Add to Home").unwrap());
+            window.settle();
+            window.click(window.find(module).unwrap());
+            window.settle();
+        };
+        add(&mut window, "One", "New module");
+        assert_eq!(first_items(&window), ["one"]);
+        window.app.save_home();
+        let module = window.app.home.modules[0].id;
+        window
+            .app
+            .change_home(|home| home.module_mut(module).unwrap().name = "Mine".into());
+        window.settle();
+        add(&mut window, "Two", "Mine");
+        assert_eq!(first_items(&window), ["one", "two"]);
+        add(&mut window, "Two", "Mine");
+        assert_eq!(first_items(&window), ["one", "two"], "only once");
+
+        window.app.open(Page::Songs(List {
+            uri: "one".into(),
+            name: "One".into(),
+        }));
+        window.settle();
+        add(&mut window, "b", "New module");
+        let modules = &window.app.home.modules;
+        assert_eq!(
+            (modules[1].kind, modules[1].items[0].uri()),
+            (Kind::Songs, "b")
+        );
+        assert_eq!(Window::open(&store).app.home, window.app.home);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    /// Four modules, two next to each other on the board.
+    fn with_modules(name: &str) -> (Store, Window) {
+        let (store, mut window) = with_playlists(name);
+        let mut home = Home::default();
+        let songs = home.create(Kind::Songs);
+        home.add(songs, ["a", "b", "c"].map(named).map(Item::Song).into());
+        for _ in 0..3 {
+            home.create(Kind::Albums);
+        }
+        home.arrange(|blocks| {
+            for (index, block) in blocks.iter_mut().enumerate() {
+                *block = home::Block {
+                    column: 6 * (index % 2),
+                    row: 4 * (index / 2),
+                    ..home::Block::default()
+                };
+            }
+        });
+        window.app.home = Arc::new(home);
+        window.app.save_home();
+        window.app.settings.home.layout = home::Layout::Board;
+        window.app.open(Page::Home);
+        window.settle();
+        (store, window)
+    }
+
+    #[test]
+    fn modules_are_moved_and_resized_on_the_grid() {
+        let (store, mut window) = with_modules("home-board");
+        let [first, second] = [1, 2].map(|id| module_area(&window, id));
+        assert_eq!(first.top(), second.top());
+        assert_eq!(first.size(), second.size());
+        let grip = |area: Rect| area.left_top() + vec2(40.0, 16.0);
+
+        let to = window.drag_from(grip(first), grip(second) + vec2(9.0, -7.0));
+        window.settle();
+        assert_eq!(
+            Window::open(&store).app.home.modules[0].block.column,
+            0,
+            "not yet"
+        );
+        window.press(to, false);
+        window.settle();
+        assert_eq!(module_area(&window, 1), second, "it snaps");
+        assert!(
+            module_area(&window, 2).top() > second.bottom(),
+            "it makes room"
+        );
+        assert_eq!(Window::open(&store).app.home, window.app.home);
+
+        window.draw(vec![Input::PointerMoved(second.center())]);
+        let corner = second.max - Vec2::splat(5.0);
+        let to = window.drag_from(corner, corner + vec2(-70.0, 60.0));
+        window.press(to, false);
+        window.settle();
+        let resized = module_area(&window, 1);
+        assert_eq!(resized.min, second.min);
+        assert!(resized.width() < second.width() && resized.height() > second.height());
+        assert_eq!(window.app.home.modules[0].block.height, 5);
+        assert_eq!(window.app.home.modules[0].block.width, 5);
+
+        window.app.settings.home.layout = home::Layout::Shelves;
+        window.settle();
+        let shelf = module_area(&window, 1);
+        assert!(shelf.width() > 800.0);
+        let to = window.drag_from(grip(shelf), grip(shelf) + vec2(0.0, 250.0));
+        window.settle();
+        window.press(to, false);
+        window.settle();
+        let order: Vec<u64> = window.app.home.modules.iter().map(|it| it.id).collect();
+        assert_eq!(order, [2, 1, 3, 4]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn covers_there_is_no_room_for_are_on_the_next_page() {
+        let (store, mut window) = with_modules("home-pages");
+        let name = |number: usize| format!("spotify:album:{number}");
+        window.app.change_home(|home| {
+            let album = |number: usize| Album {
+                uri: name(number),
+                name: number.to_string(),
+                ..Album::default()
+            };
+            let albums = (0..30).map(|number| Item::from(&album(number)));
+            home.add(2, albums.collect());
+        });
+        window.settle();
+        let module = module_area(&window, 2);
+        let first = tile(&window, 2, &name(0));
+        let seen = |window: &Window| -> Vec<usize> {
+            let is_seen = |number: &usize| {
+                let tile = Id::unique(("home", 2u64, name(*number)));
+                let tile = window.context.read_response(tile);
+                tile.is_some_and(|tile| module.contains_rect(tile.rect))
+            };
+            (0..30).filter(is_seen).collect()
+        };
+        let on_page = seen(&window).len();
+        assert!(on_page > 1);
+        let arrow = window.drawn(Vec2::splat(29.0));
+        let arrow = |onward: bool| {
+            let arrows = arrow.iter().filter(|area| module.contains(area.center()));
+            let mut arrows: Vec<Pos2> = arrows.map(Rect::center).collect();
+            arrows.sort_by(|one, other| one.x.total_cmp(&other.x));
+            arrows[arrows.len() - if onward { 1 } else { 2 }]
+        };
+        window.click(arrow(true));
+        window.settle();
+        let second_page: Vec<usize> = (on_page..2 * on_page).collect();
+        assert_eq!(seen(&window), second_page);
+        let moved = tile(&window, 2, &name(on_page));
+        assert!((moved.min - first.min).length() < 0.6, "at the same place");
+        window.click(arrow(false));
+        window.settle();
+        assert_eq!(seen(&window), (0..on_page).collect::<Vec<_>>());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_removed_module_is_put_back() {
+        let (store, mut window) = with_modules("home-undo");
+        let before = window.app.home.clone();
+        window.draw(vec![Input::PointerMoved(module_area(&window, 1).center())]);
+        window.settle();
+        let cross = window.drawn(Vec2::splat(29.0))[0].center();
+        window.click(cross);
+        window.draw(Vec::new());
+        assert_eq!(window.app.home.modules.len(), 3);
+        assert_eq!(Window::open(&store).app.home.modules.len(), 3);
+        window.click(window.find("Undo").unwrap());
+        assert_eq!(window.app.home, before);
+        assert_eq!(*Window::open(&store).app.home, *before);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_song_on_the_front_page_goes_on_with_those_around_it() {
+        let (store, mut window) = with_modules("home-play");
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        let song = tile(&window, 1, "b").center();
+        window.click(song);
+        assert_eq!(played(&mut commands), [("abc".to_owned(), 1)]);
+        assert_eq!(window.app.recents.of(Kind::Songs)[0].uri(), "b");
+
+        let [from, to] = ["a", "c"].map(|uri| tile(&window, 1, uri).center());
+        window.drag_from(from, to);
+        window.settle();
+        window.press(to, false);
+        window.settle();
+        assert_eq!(first_items(&window), ["b", "c", "a"]);
+        assert!(played(&mut commands).is_empty(), "it was only moved");
+
+        window.click_with(PointerButton::Secondary, to);
+        window.settle();
+        window.click(window.find("Remove from Home").unwrap());
+        window.settle();
+        assert_eq!(first_items(&window), ["b", "c"]);
+
+        window.app.play_songs("one", vec![named("d")], 0);
+        window.app.play_songs("one", vec![named("e")], 0);
+        window.app.play_songs("one", vec![named("d")], 0);
+        let recents = |kind: Kind| -> Vec<&str> {
+            let items = window.app.recents.of(kind).iter();
+            items.map(Item::uri).collect()
+        };
+        assert_eq!(recents(Kind::Songs), ["d", "e", "b"], "each once");
+        assert_eq!(recents(Kind::Playlists), ["one"], "the list they are from");
+        let again = Window::open(&store).app.recents;
+        assert_eq!(again, window.app.recents);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_playlist_on_the_front_page_follows_its_name() {
+        let (store, mut window) = with_playlists("home-rename");
+        let (_asked, events) = listen(&mut window.app);
+        let mut playlist = window.app.collection.playlist("one").unwrap().clone();
+        window.app.change_home(|home| {
+            let module = home.create(Kind::Playlists);
+            home.add(module, vec![Item::from(&playlist)]);
+        });
+        playlist.name = "Renamed".into();
+        events.send(Event::Playlists(vec![playlist])).unwrap();
+        window.draw(Vec::new());
+        assert_eq!(window.app.home.modules[0].items[0].name(), "Renamed");
+        assert_eq!(Window::open(&store).app.home, window.app.home);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
     #[test]
     fn a_banner_tells_when_an_option_needs_a_restart() {
         let root = std::env::temp_dir().join(format!("riddim-needs-{}", std::process::id()));
@@ -3025,7 +3423,7 @@ mod tests {
         let _others = listen(&mut window.app);
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-600.0 - EQUALIZER_HEIGHT);
+        window.scroll(-725.0 - EQUALIZER_HEIGHT);
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
@@ -3064,7 +3462,7 @@ mod tests {
         let mut wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-600.0 - EQUALIZER_HEIGHT);
+        window.scroll(-725.0 - EQUALIZER_HEIGHT);
         let field = window.find("Paste your key").unwrap();
         let save = window.find("Save").unwrap();
 

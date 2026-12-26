@@ -201,6 +201,10 @@ impl Theme {
 
 /// How much of a chosen accent is behind the choice that is made.
 const CHOSEN_SHARE: f32 = 0.3;
+/// How far things are from the background towards the strongest text.
+const WEAK_SHARE: f32 = 0.62;
+const TEXT_SHARE: f32 = 0.75;
+const HOVERED_SHARE: f32 = 0.1;
 
 fn visuals(colors: &Colors, accent: Accent) -> Visuals {
     let mut visuals = if colors.is_dark {
@@ -267,6 +271,22 @@ fn visuals(colors: &Colors, accent: Accent) -> Visuals {
     visuals
 }
 
+/// For what lies on another colour than that of the page.
+pub fn adapt(visuals: &mut Visuals, background: Color32) {
+    let strong = legible(visuals.strong_text_color(), background);
+    let between = |share: f32| background.lerp_to_gamma(strong, share);
+    visuals.weak_text_color = Some(legible(between(WEAK_SHARE), background));
+    visuals.hyperlink_color = legible(visuals.hyperlink_color, background);
+    visuals.widgets.noninteractive.fg_stroke.color = legible(between(TEXT_SHARE), background);
+    visuals.widgets.hovered.fg_stroke.color = strong;
+    visuals.widgets.active.fg_stroke.color = strong;
+    visuals.widgets.hovered.weak_bg_fill = between(HOVERED_SHARE);
+    visuals.widgets.active.weak_bg_fill = between(HOVERED_SHARE);
+    visuals.faint_bg_color = between(HOVERED_SHARE);
+    // What is on an accent has the colour behind it.
+    visuals.panel_fill = background;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +345,32 @@ mod tests {
                     contrast >= enough,
                     "{what}, {accent:?} in {theme}: {contrast}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn everything_can_be_read_on_any_color() {
+        for background in [
+            Color32::BLACK,
+            Color32::WHITE,
+            Color32::from_gray(118),
+            Color32::from_rgb(255, 255, 0),
+            Color32::from_rgb(0, 0, 255),
+            Color32::from_rgb(200, 60, 60),
+        ] {
+            for colors in [&DARK, &LIGHT, &CATPPUCCIN] {
+                let mut visuals = visuals(colors, Accent::OfTheme);
+                adapt(&mut visuals, background);
+                for front in [
+                    visuals.strong_text_color(),
+                    visuals.text_color(),
+                    visuals.weak_text_color(),
+                    visuals.hyperlink_color,
+                ] {
+                    let contrast = contrast(front, background);
+                    assert!(contrast >= 4.5, "{front:?} on {background:?}: {contrast}");
+                }
             }
         }
     }
