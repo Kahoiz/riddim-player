@@ -56,11 +56,15 @@ const SIZES: [(f32, &str); 6] = [
     (1.5, "150%"),
 ];
 /// What a name does not tell, for the pointer on it.
-pub(super) const EXPLAINED: [(&str, &str); 15] = [
+pub(super) const EXPLAINED: [(&str, &str); 17] = [
     ("Accent color", "Marks what is selected or playing"),
     ("Song list", "Compact fits more songs, without covers"),
     ("Label", "The picture in the middle of the record"),
     ("Tonearm", "Moves across the record as the song plays"),
+    (
+        "Flip and swap",
+        "Flips the record between songs, or swaps it for another album",
+    ),
     (
         "Random per album",
         "Each album gets its own color and finish",
@@ -87,6 +91,10 @@ pub(super) const EXPLAINED: [(&str, &str); 15] = [
         "Shelves are rows that scroll sideways. A board is a grid you arrange yourself.",
     ),
     ("Background", "What is behind the modules on Home"),
+    (
+        "Crossfade",
+        "How long songs overlap. Spotify's own apps use the same setting.",
+    ),
     (
         "Volume leveling",
         "Plays every song at about the same volume",
@@ -152,7 +160,8 @@ impl App {
         section(ui, "Appearance");
         visuals(ui, &mut chosen);
         section(ui, "Vinyl");
-        vinyl(ui, &mut chosen);
+        let overlaps_long = self.crossfade.is_some_and(Crossfade::is_long);
+        vinyl(ui, &mut chosen, overlaps_long);
         section(ui, "General");
         usability(ui, &mut chosen);
         section(ui, "Home");
@@ -456,7 +465,7 @@ fn home(ui: &mut Ui, chosen: &mut HomeOptions) {
     });
 }
 
-fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
+fn vinyl(ui: &mut Ui, chosen: &mut Settings, overlaps_long: bool) {
     let places = [
         (Place::Player, "Player"),
         (Place::Sidebar, "Sidebar"),
@@ -472,6 +481,14 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
     ];
     choice(ui, "Label", &mut chosen.label, &pictures);
     on_or_off(ui, "Tonearm", &mut chosen.shows_pickup);
+    row(ui, OPTION_HEIGHT, "Flip and swap", |ui| {
+        ui.add_enabled_ui(overlaps_long, |ui| {
+            switch::show(ui, "Flip and swap", &mut chosen.changes_record);
+        });
+    });
+    if !overlaps_long {
+        hint(ui, "Needs a crossfade of 5 seconds or more.");
+    }
     let random = match chosen.label {
         LabelPicture::Album => "Random per album",
         LabelPicture::Playlist => "Random per playlist",

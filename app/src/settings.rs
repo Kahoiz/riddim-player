@@ -36,6 +36,8 @@ pub struct Settings {
     pub random_vinyl: bool,
     /// On the record, following the song.
     pub shows_pickup: bool,
+    /// While songs overlap for long enough.
+    pub changes_record: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
     /// second click.
     pub double_click_plays_lists: bool,
@@ -67,6 +69,7 @@ impl Default for Settings {
             label: LabelPicture::default(),
             random_vinyl: false,
             shows_pickup: false,
+            changes_record: false,
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,

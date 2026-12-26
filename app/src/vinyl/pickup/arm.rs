@@ -4,7 +4,7 @@ use eframe::egui::{
     Color32, Painter, Pos2, Shape, Stroke, Ui, Vec2, epaint::CubicBezierShape, lerp, vec2,
 };
 
-use crate::widgets::accent;
+use crate::{vinyl::metal::Metal, widgets::accent};
 
 // All of the record's radius, places from its middle.
 /// In the corner that the record leaves free.
@@ -31,14 +31,6 @@ const THINNEST_TUBE: f32 = 1.6;
 const SMALLEST_HEAD: f32 = 3.2;
 /// The points of a round corner, as shares of the way around it.
 const ROUNDING: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
-
-struct Colors {
-    light: Color32,
-    metal: Color32,
-    dark: Color32,
-    /// So that the arm stands out from a record of any color.
-    rim: Stroke,
-}
 
 /// Where the parts are, from the middle of the record.
 struct Parts {
@@ -79,7 +71,7 @@ impl Parts {
 /// `height` is from 0 on the record to 1.
 pub fn paint(ui: &Ui, middle: Pos2, radius: f32, place: f32, height: f32) {
     let painter = ui.painter();
-    let colors = colors(ui, radius);
+    let colors = Metal::of(ui, radius);
     let is_detailed = radius > DETAILED;
     let parts = Parts::at(place);
     let at = |place: Vec2| middle + radius * place;
@@ -170,26 +162,6 @@ pub fn paint(ui: &Ui, middle: Pos2, radius: f32, place: f32, height: f32) {
     painter.add(curve(lift, rim));
     painter.add(curve(lift, Stroke::new(lift_width, colors.metal)));
     painter.circle_filled(tip, 0.5 * lift_width, colors.metal);
-}
-
-/// Metal with a little of the theme in it.
-fn colors(ui: &Ui, radius: f32) -> Colors {
-    let visuals = ui.visuals();
-    let (bright, dim) = if visuals.dark_mode {
-        (visuals.strong_text_color(), visuals.panel_fill)
-    } else {
-        (visuals.panel_fill, visuals.strong_text_color())
-    };
-    let tinted = |gray: u8, with: Color32| Color32::from_gray(gray).lerp_to_gamma(with, 0.35);
-    Colors {
-        light: tinted(255, bright),
-        metal: tinted(178, bright),
-        dark: tinted(72, dim),
-        rim: Stroke::new(
-            (0.01 * radius).clamp(0.5, 1.0),
-            Color32::from_black_alpha(130),
-        ),
-    }
 }
 
 fn curve(points: [Pos2; 4], stroke: Stroke) -> Shape {

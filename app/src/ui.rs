@@ -17,6 +17,7 @@ mod queue_page;
 mod record_size;
 mod restart_banner;
 mod side_panel;
+mod song_ahead;
 mod title_bar;
 mod undo;
 
@@ -63,7 +64,7 @@ use crate::{
     liking::{self, Goal},
     links::{self, Pointed},
     model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Show, Track},
-    motion::{Entrance, Way},
+    motion::{self, Entrance, Way},
     play_button,
     player::{Clock, Command, Playback, UpNext},
     queue::{Options, Repeat},
@@ -187,6 +188,8 @@ pub struct App {
     #[cfg(windows)]
     taskbar: Option<Taskbar>,
     vinyl: Vinyl,
+    /// Where the record lies while it is in the player.
+    small_record: Rect,
     covers: Covers,
     player_problem: Option<String>,
     library_problem: Option<String>,
@@ -298,6 +301,7 @@ impl App {
             #[cfg(windows)]
             taskbar: window_handle(creation).and_then(|window| attach_to_taskbar(window, context)),
             vinyl: Vinyl::default(),
+            small_record: Rect::NOTHING,
             covers: Covers::default(),
             player_problem: None,
             library_problem: None,
@@ -399,6 +403,7 @@ impl App {
             #[cfg(windows)]
             taskbar: None,
             vinyl: Vinyl::default(),
+            small_record: Rect::NOTHING,
             covers,
             player_problem: None,
             library_problem: None,
@@ -774,54 +779,76 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, openness: f32) {
-        if self.record_place() != Place::Sidebar {
+        let way = self.record_way(ui.ctx());
+        if way == 0.0 {
             self.lists(ui, openness);
             return;
         }
         let area = ui.available_rect_before_wrap();
         let size = area.width().min(area.height() * RECORD_SHARE);
-        let (above, below) = area.split_top_bottom_at_y(area.bottom() - size - RECORD_GAP);
+        let above = area.with_max_y(area.bottom() - way * (size + RECORD_GAP));
         self.lists(
             &mut ui.new_child(UiBuilder::new().max_rect(above)),
             openness,
         );
-        let center = pos2(below.center().x, below.top() + size / 2.0);
-        self.record(ui, Rect::from_center_size(center, Vec2::splat(size)));
+        let center = pos2(area.center().x, area.bottom() - RECORD_GAP - size / 2.0);
+        let large = Rect::from_center_size(center, Vec2::splat(size));
+        if way < 1.0 {
+            self.moving_record(ui, large, way);
+        } else {
+            self.record(ui, large);
+            self.record_size_button(ui, large);
+        }
     }
 
     /// With the cover of the song that plays.
-    fn record(&mut self, ui: &mut Ui, area: Rect) {
+    fn record(&mut self, ui: &Ui, area: Rect) {
         let is_large = area.width() > VINYL_SIZE;
-        let list = self.playlist_on_record();
+        let ahead = self.song_ahead();
+        let ahead = ahead.filter(|ahead| self.vinyl.change(ahead.change, ahead.until_landed));
+        if ahead.is_none() {
+            self.vinyl.end_change();
+        }
+        let next = ahead.as_ref().map(|ahead| ahead.next.clone());
+        let on_record = next.or_else(|| self.playback.clone());
+        let on_record = on_record.as_ref();
+        let list = on_record.and_then(|playback| self.playlist_on_record(playback));
         let label = match list.as_deref() {
             Some(LIKED_SONGS) => Label::Picture(Some(self.vinyl.heart(ui))),
             Some(list) => self.label_of_playlist(list, is_large),
-            None => Label::Picture(self.playing_cover(is_large)),
+            None => Label::Picture(self.cover_of(on_record, is_large)),
         };
-        let playback = self.playback.as_ref();
-        let is_playing = playback.is_some_and(|playback| playback.clock.playing);
-        let look = match playback {
+        let is_playing = on_record.is_some_and(|playback| playback.clock.playing);
+        let look = match on_record {
             Some(playback) if self.settings.random_vinyl => {
                 self.vinyl.random_look(&playback.track, list.as_deref())
             }
             _ => self.settings.vinyl,
         };
-        self.vinyl.show(ui, area, look, &label, is_playing);
+        self.vinyl.show(ui, area, look, label, is_playing);
         if self.settings.shows_pickup {
+            let (playback, progress) = match &ahead {
+                Some(ahead) if ahead.seconds <= motion::SWING => (Some(&ahead.next), Some(0.0)),
+                Some(_) => (self.playback.as_ref(), None),
+                None => (self.playback.as_ref(), Some(self.song_progress())),
+            };
             let song = playback.map(|playback| playback.track.uri.as_str());
-            let progress = playback.map_or(0.0, |playback| {
-                let position = playback.clock.now().as_secs_f32();
-                let position = self.seeking.unwrap_or(position);
-                position / playback.duration().as_secs_f32().max(1.0)
-            });
             self.vinyl.pickup.show(ui, area, song, progress);
         }
-        self.record_size_button(ui, area);
     }
 
-    /// The one the song is from, if its picture is wanted and there is one.
-    fn playlist_on_record(&self) -> Option<String> {
-        let list = self.playback.as_ref()?.list.as_ref()?;
+    /// From 0 to 1.
+    fn song_progress(&self) -> f32 {
+        self.playback.as_ref().map_or(0.0, |playback| {
+            let position = playback.clock.now().as_secs_f32();
+            let position = self.seeking.unwrap_or(position);
+            position / playback.duration().as_secs_f32().max(1.0)
+        })
+    }
+
+    /// If its picture is wanted and there is one.
+    fn playlist_on_record(&self, playback: &Playback) -> Option<String> {
+        let list = playback.list.as_ref()?;
         let playlist = self.known_playlist(list);
         let has_picture =
             list == LIKED_SONGS || playlist.is_some_and(|playlist| !playlist.covers.is_empty());
@@ -843,9 +870,9 @@ impl App {
         }
     }
 
-    fn playing_cover(&mut self, is_large: bool) -> Option<TextureId> {
-        let id = self.playback.as_ref()?.track.cover.clone()?;
-        self.cover_in_size(&id, is_large)
+    fn cover_of(&mut self, playback: Option<&Playback>, is_large: bool) -> Option<TextureId> {
+        let id = playback?.track.cover.as_deref()?;
+        self.cover_in_size(id, is_large)
     }
 
     fn cover_in_size(&mut self, id: &str, is_large: bool) -> Option<TextureId> {
@@ -1252,16 +1279,20 @@ impl App {
 
     /// The record, or only the cover, beside the name of the song.
     fn small_picture(&mut self, ui: &mut Ui) {
-        if self.record_place() == Place::Sidebar {
+        let way = self.record_way(ui.ctx());
+        if way > 0.0 {
+            self.leave_room_for_record(ui, way);
             return;
         }
         let (area, _) = ui.allocate_exact_size(Vec2::splat(VINYL_SIZE), Sense::hover());
         if self.record_place() == Place::Player {
             self.record(ui, area);
+            self.record_size_button(ui, area);
             return;
         }
         // The small one is too coarse for this size.
-        let shown = self.playing_cover(true);
+        let playing = self.playback.clone();
+        let shown = self.cover_of(playing.as_ref(), true);
         let area = Rect::from_center_size(area.center(), Vec2::splat(PLAYING_COVER_SIZE));
         paint_cover(ui, shown, area);
     }
@@ -1796,7 +1827,7 @@ mod tests {
         themes::{Accent, Theme},
         tone::Tone,
         updates::Installed,
-        vinyl::{Finish, Pickup, VinylColor},
+        vinyl::{Change, Finish, Pickup, VinylColor},
     };
 
     /// What is below the equalizer on the options page is that much further down.
@@ -2974,7 +3005,7 @@ mod tests {
             let list = list.map(str::to_owned);
             window.app.show_at_once(named("a"), list);
             window.draw(Vec::new());
-            window.app.playlist_on_record()
+            playlist_on_record(&window.app)
         };
         assert_eq!(on_record(&mut window, Some("one")), None, "not by itself");
 
@@ -3007,7 +3038,7 @@ mod tests {
             name: "One".into(),
         }));
         window.app.play(3);
-        assert_eq!(window.app.playlist_on_record().as_deref(), Some("one"));
+        assert_eq!(playlist_on_record(&window.app).as_deref(), Some("one"));
         fs::remove_dir_all(store.root()).unwrap();
     }
 
@@ -4284,6 +4315,7 @@ mod tests {
         let up_next = UpNext {
             queued: queued.to_vec(),
             list: list.to_vec(),
+            source: None,
         };
         events.send(Event::UpNext(up_next)).unwrap();
         window.settle();
@@ -4984,6 +5016,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn playlist_on_record(app: &App) -> Option<String> {
+        app.playlist_on_record(app.playback.as_ref()?)
+    }
+
     fn named(uri: &str) -> Track {
         Track {
             uri: uri.into(),
@@ -5219,6 +5255,170 @@ mod tests {
         window.click(button(&window, 20.0).unwrap().center());
         window.settle();
         assert!(window.app.record_place() == Place::Sidebar, "it unfolds");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_record_is_flipped_or_swapped_before_the_next_song_begins() {
+        let (store, mut window) = with_playlists("change-record");
+        let song = |uri: &str, album: &str| Track {
+            album: album.into(),
+            duration_ms: 100_000,
+            ..named(uri)
+        };
+        let ahead = |window: &mut Window, seconds: f32, next: Track| {
+            window.app.show_at_once(song("a", "Blue"), None);
+            let shown = window.app.playback.as_mut().unwrap();
+            shown.clock.playing = false;
+            shown.clock.position = Duration::from_secs_f32(seconds);
+            window.app.up_next.list = vec![Upcoming {
+                place: 1,
+                song: next,
+            }];
+            let ahead = window.app.song_ahead()?;
+            Some((ahead.change, ahead.seconds.round(), ahead.next.track.uri))
+        };
+        let crossfade = |seconds| Crossfade::all().nth(seconds);
+        window.app.crossfade = crossfade(5);
+        window.app.settings.changes_record = true;
+        assert_eq!(
+            ahead(&mut window, 93.0, song("b", "Blue")),
+            Some((Change::Flip, 2.0, "b".into()))
+        );
+        assert_eq!(
+            ahead(&mut window, 95.0, song("c", "Red")),
+            Some((Change::Swap, 0.0, "c".into()))
+        );
+        assert_eq!(ahead(&mut window, 99.0, song("c", "Red")), None, "overdue");
+        assert_eq!(ahead(&mut window, 93.0, song("a", "Blue")), None, "itself");
+        let episode = song("spotify:episode:e", "Show");
+        assert_eq!(ahead(&mut window, 93.0, episode), None, "no overlap");
+
+        window.app.crossfade = crossfade(12);
+        let swap = Some((Change::Swap, 2.0, "c".into()));
+        assert_eq!(ahead(&mut window, 86.0, song("c", "Red")), swap);
+        for seconds in [Some(4), None] {
+            window.app.crossfade = seconds.and_then(crossfade);
+            assert_eq!(ahead(&mut window, 95.0, song("c", "Red")), None);
+        }
+        window.app.crossfade = crossfade(12);
+        window.app.options.repeat = Repeat::One;
+        assert_eq!(ahead(&mut window, 86.0, song("c", "Red")), None);
+        window.app.options.repeat = Repeat::Off;
+        window.app.settings.changes_record = false;
+        assert_eq!(ahead(&mut window, 86.0, song("c", "Red")), None);
+        window.app.settings.changes_record = true;
+        window.app.settings.animations = false;
+        assert_eq!(ahead(&mut window, 86.0, song("c", "Red")), None);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_record_lands_with_the_pickup_or_starts_to_spin_as_the_next_song_begins() {
+        let (store, mut window) = with_playlists("record-lands");
+        window.app.show_at_once(named("a"), None);
+        window.app.crossfade = Crossfade::all().nth(5);
+        window.app.settings.changes_record = true;
+        window.app.up_next.list = vec![Upcoming {
+            place: 1,
+            song: named("b"),
+        }];
+        let shown = window.app.playback.as_mut().unwrap();
+        shown.track.duration_ms = 100_000;
+        shown.clock.playing = false;
+        shown.clock.position = Duration::from_secs(95);
+        window.app.settings.shows_pickup = false;
+        assert_eq!(window.app.song_ahead().unwrap().until_landed, 0.0);
+        window.app.settings.shows_pickup = true;
+        let ahead = window.app.song_ahead().unwrap();
+        assert_eq!(ahead.seconds, 0.0, "the pickup is down");
+        assert!(ahead.until_landed < -motion::SWING, "it already spins");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_the_record_is_not_begun_halfway() {
+        let (store, mut window) = with_playlists("change-begins");
+        window.app.show_at_once(named("a"), None);
+        window.app.crossfade = Crossfade::all().nth(5);
+        window.app.settings.changes_record = true;
+        window.app.up_next.list = vec![Upcoming {
+            place: 1,
+            song: named("b"),
+        }];
+        let go_to = |window: &mut Window, seconds: f32| {
+            let shown = window.app.playback.as_mut().unwrap();
+            shown.track.duration_ms = 100_000;
+            shown.clock.playing = false;
+            shown.clock.position = Duration::from_secs_f32(seconds);
+            window.draw(Vec::new());
+            window.app.vinyl.is_changing()
+        };
+        assert!(!go_to(&mut window, 60.0));
+        assert!(!go_to(&mut window, 94.0), "sought to there");
+        assert!(!go_to(&mut window, 60.0));
+        assert!(go_to(&mut window, 91.9));
+        assert!(go_to(&mut window, 94.0));
+        assert!(go_to(&mut window, 95.2), "waits for the next song");
+        assert!(!go_to(&mut window, 60.0), "sought back");
+
+        assert!(go_to(&mut window, 91.9));
+        let begins = Track {
+            duration_ms: 100_000,
+            ..named("b")
+        };
+        window.app.show_at_once(begins, None);
+        window.app.up_next.list[0].song = named("c");
+        window.draw(Vec::new());
+        assert!(!window.app.vinyl.is_changing(), "it is there");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_record_glides_between_the_player_and_the_sidebar() {
+        let (store, mut window) = with_playlists("record-glides");
+        window.app.show_at_once(named("song"), None);
+        window.settle();
+        let title = window.find("song").unwrap();
+        window.app.settings.record = Place::Sidebar;
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        let halfway = window.find("song").unwrap();
+        assert!(halfway.x < title.x, "it follows");
+        window.settle();
+        let after = window.find("song").unwrap();
+        assert!(after.x < halfway.x);
+        window.app.settings.record = Place::Player;
+        window.settle();
+        assert_eq!(window.find("song"), Some(title));
+
+        window.app.settings.animations = false;
+        window.app.settings.apply(&window.context);
+        window.app.settings.record = Place::Sidebar;
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        assert_eq!(window.find("song"), Some(after), "at once");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_record_is_only_changed_if_songs_overlap_long_enough() {
+        let (store, mut window) = with_playlists("change-option");
+        window.app.drawer.open(Contents::Options);
+        let note = "Needs a crossfade of 5 seconds or more.";
+        for (seconds, is_offered) in [(4, false), (5, true)] {
+            window.app.crossfade = Crossfade::all().nth(seconds);
+            window.settle();
+            assert_eq!(window.find(note).is_none(), is_offered);
+            window.flip("Flip and swap");
+            window.settle();
+            assert_eq!(window.app.settings.changes_record, is_offered);
+        }
+        assert!(Window::open(&store).app.settings.changes_record);
+        window.app.settings.record = Place::Off;
+        window.settle();
+        assert_eq!(window.find("Flip and swap"), None);
         fs::remove_dir_all(store.root()).unwrap();
     }
 

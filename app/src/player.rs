@@ -85,6 +85,8 @@ pub enum Command {
 pub struct UpNext {
     pub queued: Vec<Queued>,
     pub list: Vec<Upcoming>,
+    /// What `list` is from.
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -657,7 +659,12 @@ impl<'a> Player<'a> {
             })
             .collect();
         let queued = self.queue.queued().cloned().collect();
-        let up_next = UpNext { queued, list };
+        let source = self.list.clone();
+        let up_next = UpNext {
+            queued,
+            list,
+            source,
+        };
         if self.up_next_told.as_ref() != Some(&up_next) {
             self.events.send(Event::UpNext(up_next.clone()));
             self.up_next_told = Some(up_next);
