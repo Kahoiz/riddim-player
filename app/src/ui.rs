@@ -882,6 +882,9 @@ impl App {
     }
 
     fn main_area(&mut self, ui: &mut Ui) {
+        if matches!(self.page, Page::Lyrics) {
+            self.color_from_cover(ui);
+        }
         ui.add_space(6.0);
         self.name_ends_at = header::show(self, ui);
         self.entrance.advance(ui.ctx());
@@ -2296,11 +2299,6 @@ mod tests {
         window.app.show_at_once(popular[0].clone(), None);
         window.app.open(Page::Songs(list("Blue")));
         window.settle();
-        let playing = window.find("Coltrane").unwrap();
-        window.click(playing);
-        assert_eq!(window.app.current(), "spotify:Coltrane");
-        window.app.go_back();
-        assert_eq!(window.songs(), "5");
         let name = window.find("3").unwrap();
         window.click(name);
         assert_eq!(window.app.current(), "spotify:Blue", "it is there already");
@@ -2310,6 +2308,11 @@ mod tests {
         window.click(name);
         assert_eq!(window.app.current(), "spotify:Blue");
         window.settle();
+        let playing = window.find("Coltrane").unwrap();
+        window.click(playing);
+        assert_eq!(window.app.current(), "spotify:Coltrane");
+        window.app.go_back();
+        assert_eq!(window.songs(), "5");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2501,11 +2504,6 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_has_room_for_its_name() {
-        let (store, mut window) = with_playlists("tab-names");
-        window.context.add_font(font());
-        window.settle();
-    #[test]
     fn everything_that_is_explained_is_among_the_options() {
         let (store, mut window) = with_playlists("explained");
         window.app.open(Page::Options);
@@ -2525,6 +2523,11 @@ mod tests {
         fs::remove_dir_all(store.root()).unwrap();
     }
 
+    #[test]
+    fn every_tab_has_room_for_its_name() {
+        let (store, mut window) = with_playlists("tab-names");
+        window.context.add_font(font());
+        window.settle();
         for name in ["Playlists", "Albums", "Artists", "Podcasts"] {
             window.click(window.tab(name));
             window.settle();
@@ -4327,6 +4330,15 @@ mod tests {
         play(&mut window, "l", 305);
         let middle = window.find("line 30").unwrap().y;
         assert!((250.0..450.0).contains(&middle), "{middle}");
+        let below = window.find("line 31").unwrap().y - middle;
+        let above = middle - window.find("line 29").unwrap().y;
+        assert!((above - below).abs() < 1.0, "the sung one takes no room");
+        let left = |window: &Window, line: &str| window.find(line).unwrap().x;
+        // The middle of longer words is further right.
+        assert!(left(&window, "line 30") > left(&window, "line 31") + 5.0);
+        play(&mut window, "l", 315);
+        assert!(left(&window, "line 31") > left(&window, "line 30") + 5.0);
+        play(&mut window, "l", 305);
         play(&mut window, "l", 9999);
         assert!(window.find("line 60").unwrap().y < 450.0);
         play(&mut window, "l", 305);
@@ -5121,18 +5133,6 @@ mod tests {
     }
 
     #[test]
-    fn one_button_makes_playlists_and_folders() {
-        let (store, mut window) = with_playlists("new");
-        let (mut asked, _events) = listen(&mut window.app);
-        let choose = |window: &mut Window, choice: &str, name: &str| {
-            // At the bottom of the sidebar.
-            window.click(pos2(125.0, 636.0));
-            window.settle();
-            let choice = window.find(choice).unwrap();
-            window.click(choice);
-            window.settle();
-            window.draw(vec![Input::Text(name.into())]);
-    #[test]
     fn a_button_on_the_record_moves_it_between_the_player_and_the_sidebar() {
         let (store, mut window) = with_playlists("record-size");
         window.app.show_at_once(named("song"), None);
@@ -5172,6 +5172,18 @@ mod tests {
         fs::remove_dir_all(store.root()).unwrap();
     }
 
+    #[test]
+    fn one_button_makes_playlists_and_folders() {
+        let (store, mut window) = with_playlists("new");
+        let (mut asked, _events) = listen(&mut window.app);
+        let choose = |window: &mut Window, choice: &str, name: &str| {
+            // At the bottom of the sidebar.
+            window.click(pos2(125.0, 636.0));
+            window.settle();
+            let choice = window.find(choice).unwrap();
+            window.click(choice);
+            window.settle();
+            window.draw(vec![Input::Text(name.into())]);
             window.draw(vec![Input::Key {
                 key: Key::Enter,
                 physical_key: None,
