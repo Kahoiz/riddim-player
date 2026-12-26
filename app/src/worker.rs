@@ -28,6 +28,7 @@ use tokio::{
 
 use crate::{
     covers::glow_of,
+    folders::SpotifyFolder,
     installation::Installation,
     lyrics::Lyrics,
     media_keys::MediaKeys,
@@ -109,6 +110,7 @@ pub enum Request {
 
 pub enum Event {
     Playlists(Vec<Playlist>),
+    SpotifyFolders(Vec<SpotifyFolder>),
     Albums(Vec<Album>),
     /// One that was opened without being saved.
     Album(Album),
@@ -418,7 +420,8 @@ impl Library {
             )));
         }
         let _turn = self.playlist_reads.lock().await;
-        let mut playlists = self.spotify.playlists().await?;
+        let (mut playlists, folders) = self.spotify.playlists().await?;
+        self.events.send(Event::SpotifyFolders(folders));
         let saved: Vec<Playlist> = self.store.read(PLAYLISTS).unwrap_or_default();
         let changed = reuse_covers(&mut playlists, &saved);
         self.events.send(Event::Playlists(playlists.clone()));

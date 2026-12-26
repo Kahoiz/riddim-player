@@ -22,7 +22,7 @@ way of that are left out.
 - **Home**: your own page of albums, artists, songs, playlists, podcasts and recents
 - **Star ratings**: half stars, sortable
 - **Playlists**: create, delete, drag songs in
-- **Folders** for playlists
+- **Folders** for playlists, brought over from Spotify
 - **Favourites**: songs, albums and podcasts
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts

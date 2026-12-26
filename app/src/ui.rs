@@ -72,7 +72,7 @@ use crate::{
     stars,
     store::Store,
     vinyl::{Label, LabelPicture, Place, Vinyl},
-    widgets::{paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
+    widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     worker::{Event, Request, Worker, with_like},
 };
 #[cfg(windows)]
@@ -111,7 +111,6 @@ const CLICK_WINS_FOR: Duration = Duration::from_secs(4);
 const TYPING_PAUSE: Duration = Duration::from_millis(200);
 /// Starts the name of a list of search results.
 const SEARCH: &str = "search:";
-const MENU_HEIGHT: f32 = 320.0;
 const SLOW_FRAME: Duration = Duration::from_millis(16);
 
 pub struct App {
@@ -573,6 +572,10 @@ impl App {
                 Event::Playlists(playlists) => {
                     self.collection.set_playlists(playlists);
                     self.refresh_home();
+                }
+                Event::SpotifyFolders(folders) => {
+                    let imported = self.collection.import_folders(folders);
+                    self.report_unsaved(imported.map(|()| None));
                 }
                 Event::Albums(albums) => self.collection.set_albums(albums),
                 Event::Shows(shows) => self.collection.set_shows(shows),
@@ -1716,6 +1719,7 @@ mod tests {
     use super::*;
     use crate::{
         collection::Click,
+        folders::SpotifyFolder,
         home,
         lyrics::{Line, Lyrics},
         model::{Artist, LibraryItem, Links, Release, ReleaseDate},
@@ -4717,6 +4721,42 @@ mod tests {
         }
         window.draw(Vec::new());
         assert_eq!(played(&mut commands), [("newa".to_owned(), 0)]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn folders_from_spotify_show_up_and_are_kept() {
+        let (store, mut window) = with_playlists("from-spotify");
+        let (_asked, _commands, events) = listen_to_all(&mut window.app);
+        let folder = |number: usize| SpotifyFolder {
+            id: number.to_string(),
+            name: format!("Folder {number}"),
+            // Only the first one has a playlist that is known.
+            playlists: vec![if number == 0 {
+                "one".to_owned()
+            } else {
+                format!("unknown {number}")
+            }],
+        };
+        let folders: Vec<SpotifyFolder> = (0..100).map(folder).collect();
+        events.send(Event::SpotifyFolders(folders)).unwrap();
+        window.settle();
+        assert!(window.find("Folder 0").is_some());
+        assert_eq!(window.find("One"), None, "it is in the closed folder");
+        let saved = Collection::new(store.clone()).unwrap();
+        assert_eq!(saved.folders().count(), 100);
+
+        let collection = &mut window.app.collection;
+        let (items, folder) = (vec!["two".to_owned()], Some("folder-1".to_owned()));
+        collection.obey(Click::Move { items, folder }).unwrap();
+        let folder = Click::OpenOrClose("folder-1".into());
+        collection.obey(folder).unwrap();
+        window.settle();
+        let two = window.find("Two").unwrap();
+        window.click_with(PointerButton::Secondary, two);
+        window.settle();
+        let last = window.find("Delete").expect("the end of the menu is seen");
+        assert!(last.y < 700.0, "{last}");
         fs::remove_dir_all(store.root()).unwrap();
     }
 

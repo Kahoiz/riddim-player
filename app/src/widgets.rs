@@ -10,6 +10,9 @@ use crate::motion;
 /// Of a picture.
 const WHOLE: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
 
+/// Of what may be a long list in a menu.
+pub const MENU_HEIGHT: f32 = 320.0;
+
 /// For what is on, chosen or playing. egui has it as the colour of links.
 pub fn accent(ui: &Ui) -> Color32 {
     ui.visuals().hyperlink_color

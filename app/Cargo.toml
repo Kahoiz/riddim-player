@@ -1,6 +1,6 @@
 [package]
 name = "riddim"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -18,6 +18,7 @@ librespot-core = { version = "0.8", default-features = false, features = ["rustl
 librespot-oauth = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
 librespot-protocol = "0.8"
 log = "0.4"
+percent-encoding = "2"
 prost = "0.14"
 protobuf = "3"
 raw-window-handle = "0.6"

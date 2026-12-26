@@ -26,12 +26,14 @@ use librespot_protocol::{
         op::Kind,
     },
 };
+use percent_encoding::percent_decode_str;
 use prost::Message as _;
 use protobuf::{EnumOrUnknown, Message as _};
 use tokio::{sync::Mutex, time::timeout};
 
 use crate::{
     banner,
+    folders::SpotifyFolder,
     lyrics::Lyrics,
     model::{
         Account, Album, Artist, Found, LIKED_SONGS, Links, List, Playlist, Release, ReleaseDate,
@@ -56,6 +58,10 @@ const SAVED_SET: &str = "collection";
 const FOLLOWED_SHOWS_SET: &str = "show";
 const SAVED_PAGE_SIZE: i32 = 300;
 const LIST_PAGE_SIZE: usize = 500;
+const PLAYLIST: &str = "spotify:playlist:";
+/// Its id and name follow.
+const FOLDER_START: &str = "spotify:start-group:";
+const FOLDER_END: &str = "spotify:end-group:";
 /// Enough to find four albums among, unless one fills the start.
 const SONGS_PER_COLLAGE: usize = 40;
 const COVERS_PER_COLLAGE: usize = 4;
@@ -171,21 +177,23 @@ impl Spotify {
         })
     }
 
-    pub async fn playlists(&self) -> Result<Vec<Playlist>> {
+    /// With the folders of Spotify's own apps.
+    pub async fn playlists(&self) -> Result<(Vec<Playlist>, Vec<SpotifyFolder>)> {
         let session = self.session().await?;
         let mut playlists = Vec::new();
-        let mut from = 0;
+        let mut uris = Vec::new();
         loop {
             let body = session
                 .spclient()
-                .get_rootlist(from, Some(LIST_PAGE_SIZE))
+                .get_rootlist(uris.len(), Some(LIST_PAGE_SIZE))
                 .await
                 .context("reading your playlists")?;
             let page = SelectedListContent::parse_from_bytes(&body)?;
-            from += page.contents.items.len();
             playlists.extend(playlists_in(&page));
-            if page.contents.items.is_empty() || from >= page.length() as usize {
-                return Ok(playlists);
+            let items = &page.contents.items;
+            uris.extend(items.iter().map(|item| item.uri().to_owned()));
+            if items.is_empty() || uris.len() >= page.length() as usize {
+                return Ok((playlists, folders_in(&uris)));
             }
         }
     }
@@ -703,7 +711,7 @@ fn playlists_in(page: &SelectedListContent) -> Vec<Playlist> {
         .items
         .iter()
         .zip(&page.contents.meta_items)
-        .filter(|(item, _)| item.uri().starts_with("spotify:playlist:"))
+        .filter(|(item, _)| item.uri().starts_with(PLAYLIST))
         .map(|(item, details)| Playlist {
             uri: item.uri().to_owned(),
             name: details.attributes.name().to_owned(),
@@ -714,6 +722,42 @@ fn playlists_in(page: &SelectedListContent) -> Vec<Playlist> {
         })
         .filter(|playlist| !playlist.name.is_empty())
         .collect()
+}
+
+/// The list has a mark where a folder starts and one where it ends. A folder in
+/// another one becomes a folder of its own, named after both.
+fn folders_in(uris: &[String]) -> Vec<SpotifyFolder> {
+    let mut folders: Vec<SpotifyFolder> = Vec::new();
+    let mut around = Vec::new();
+    for uri in uris {
+        let innermost = around.last().copied();
+        if let Some(folder) = uri.strip_prefix(FOLDER_START) {
+            let (id, name) = folder.split_once(':').unwrap_or((folder, ""));
+            let name = folder_name(name);
+            around.push(folders.len());
+            folders.push(SpotifyFolder {
+                id: id.to_owned(),
+                name: match innermost {
+                    Some(outer) => format!("{} / {name}", folders[outer].name),
+                    None => name,
+                },
+                playlists: Vec::new(),
+            });
+        } else if uri.starts_with(FOLDER_END) {
+            around.pop();
+        } else if let (Some(folder), true) = (innermost, uri.starts_with(PLAYLIST)) {
+            folders[folder].playlists.push(uri.clone());
+        }
+    }
+    folders
+}
+
+/// Written as in the address of a web page.
+fn folder_name(encoded: &str) -> String {
+    let with_spaces = encoded.replace('+', " ");
+    percent_decode_str(&with_spaces)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 fn playlist_endpoint(uri: &str) -> Result<String> {
@@ -1119,6 +1163,66 @@ mod tests {
     fn cover_ids_survive_the_round_trip() {
         let id = "ab67616d00004851b33d46dfa2635a47eebf63b2";
         assert_eq!(file_id(id).unwrap().to_base16().unwrap(), id);
+    }
+
+    fn folders(uris: &[&str]) -> Vec<(String, String, String)> {
+        let uris: Vec<String> = uris.iter().map(|uri| (*uri).to_owned()).collect();
+        let folders = folders_in(&uris).into_iter();
+        folders
+            .map(|folder| {
+                let ids = folder.playlists.iter().map(|uri| &uri[PLAYLIST.len()..]);
+                (folder.id, folder.name, ids.collect())
+            })
+            .collect()
+    }
+
+    fn folder(id: &str, name: &str, playlists: &str) -> (String, String, String) {
+        (id.into(), name.into(), playlists.into())
+    }
+
+    #[test]
+    fn folders_hold_what_is_between_their_marks() {
+        let found = folders(&[
+            "spotify:playlist:a",
+            "spotify:start-group:1:Rock+%26+Roll",
+            "spotify:playlist:b",
+            "spotify:start-group:2:80%27s",
+            "spotify:playlist:c",
+            "spotify:end-group:2",
+            "spotify:playlist:d",
+            "spotify:end-group:1",
+            "spotify:playlist:e",
+            "spotify:start-group:3:R%C3%B8d%3A+gr%C3%B8d",
+            "spotify:playlist:f",
+            "spotify:end-group:3",
+        ]);
+        let expected = [
+            folder("1", "Rock & Roll", "bd"),
+            folder("2", "Rock & Roll / 80's", "c"),
+            folder("3", "Rød: grød", "f"),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn odd_marks_of_folders_do_no_harm() {
+        let found = folders(&[
+            "spotify:end-group:0",
+            "",
+            "spotify:start-group:",
+            "spotify:playlist:a",
+            "spotify:end-group:",
+            "spotify:start-group:1:a:b%",
+            "spotify:show:x",
+            "spotify:start-group:2:%FF",
+            "spotify:playlist:b",
+        ]);
+        let expected = [
+            folder("", "", "a"),
+            folder("1", "a:b%", ""),
+            folder("2", "a:b% / \u{fffd}", "b"),
+        ];
+        assert_eq!(found, expected);
     }
 
     #[test]
