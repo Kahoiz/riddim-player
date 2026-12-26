@@ -45,7 +45,7 @@ and ratings.
 
 - **Themes**: ten, among them Catppuccin, Dracula and Nord, with any accent colour
 - **Layout**: shelves or a board for Home, compact list, folding side panel
-- **Vinyl**: spins with the song, any colours, 16 finishes from marble to splatter, a pickup that follows the song
+- **Vinyl**: spins with the song, any colours, 16 finishes from marble to splatter, a tonearm that follows the song
 
 ## Numbers
 

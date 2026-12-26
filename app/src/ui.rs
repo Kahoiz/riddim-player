@@ -2503,6 +2503,26 @@ mod tests {
         let (store, mut window) = with_playlists("tab-names");
         window.context.add_font(font());
         window.settle();
+    #[test]
+    fn everything_that_is_explained_is_among_the_options() {
+        let (store, mut window) = with_playlists("explained");
+        window.app.open(Page::Options);
+        let mut names = HashSet::new();
+        for label in [LabelPicture::Album, LabelPicture::Playlist] {
+            window.app.settings.label = label;
+            window.scroll(5000.0);
+            for _ in 0..10 {
+                window.settle();
+                names.extend(window.texts.iter().map(|(text, _)| text.clone()));
+                window.scroll(-300.0);
+            }
+        }
+        for (name, _) in options_page::EXPLAINED {
+            assert!(names.contains(name), "{name}");
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
         for name in ["Playlists", "Albums", "Artists", "Podcasts"] {
             window.click(window.tab(name));
             window.settle();
@@ -2948,11 +2968,11 @@ mod tests {
 
         window.app.open_from_here(Page::Options);
         window.settle();
-        let row = window.find("Picture").unwrap().y;
+        let row = window.find("Label").unwrap().y;
         let choice = window
             .texts
             .iter()
-            .find(|(text, place)| text == "Playlist" && (place.y - row).abs() < 5.0);
+            .find(|(text, place)| text == "Playlist cover" && (place.y - row).abs() < 5.0);
         window.click(choice.unwrap().1);
         window.settle();
         assert!(window.find("Random per playlist").is_some());
@@ -3211,7 +3231,7 @@ mod tests {
 
         assert!(!wanted.has_changed().unwrap(), "the music goes on");
         assert_eq!(wanted.borrow().song_cache.megabytes(), 256_000);
-        window.flip("No limit");
+        window.flip("Unlimited cache");
         assert!(!wanted.has_changed().unwrap(), "the music still goes on");
         assert_eq!(wanted.borrow().song_cache.megabytes(), 0);
         window.click(field);
@@ -3922,27 +3942,27 @@ mod tests {
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
-        let option = window.find("Song cache").unwrap();
-        window.flip("No limit");
+        let option = window.find("Cache size").unwrap();
+        window.flip("Unlimited cache");
         window.draw(Vec::new());
         window.draw(Vec::new());
         let slides_from = window.find(told).unwrap().y;
         window.settle();
         assert!(window.find(told).unwrap().y > slides_from + 20.0);
         assert!(window.find("Restart").is_some());
-        assert_eq!(window.find("Song cache"), Some(option), "nothing moves");
-        window.flip("No limit");
+        assert_eq!(window.find("Cache size"), Some(option), "nothing moves");
+        window.flip("Unlimited cache");
         window.settle();
         assert_eq!(window.find(told), None, "it is as it was");
 
-        window.flip("No limit");
+        window.flip("Unlimited cache");
         window.settle();
         window.put_off(told);
         assert_eq!(window.find(told), None, "it was put off");
         assert!(window.app.settings.song_cache.is_unlimited);
 
         window.app.settings.song_cache.is_unlimited = false;
-        window.flip("No limit");
+        window.flip("Unlimited cache");
         window.settle();
         assert!(window.find(told).is_some(), "another change");
         fs::remove_dir_all(root).unwrap();
@@ -3971,7 +3991,7 @@ mod tests {
         let is_told = |window: &Window, start: &str| {
             window.texts.iter().any(|(text, _)| text.starts_with(start))
         };
-        assert!(is_told(&window, "That is not a key"));
+        assert!(is_told(&window, "This does not look like a key"));
 
         window.click(field);
         let select_all = Input::Key {
@@ -3983,7 +4003,7 @@ mod tests {
         };
         window.draw(vec![select_all, Input::Paste(" secret-1 ".into())]);
         window.draw(Vec::new());
-        assert!(!is_told(&window, "That is not a key"));
+        assert!(!is_told(&window, "This does not look like a key"));
         assert!(!is_told(&window, " secret") && !is_told(&window, "secret"));
         window.click(save);
         window.draw(Vec::new());
@@ -5032,7 +5052,7 @@ mod tests {
         window.app.open_from_here(Page::Options);
         window.settle();
         window.scroll(-100.0);
-        let row = window.find("Place").unwrap().y;
+        let row = window.find("Position").unwrap().y;
         let sidebar = window.texts.iter().find(|(text, _)| text == "Sidebar");
         let sidebar = sidebar.unwrap().1;
         assert!((sidebar.y - row).abs() < 5.0);
@@ -5074,7 +5094,7 @@ mod tests {
         assert_eq!(settings.vinyl, expected);
 
         assert_eq!(window.app.vinyl.pickup, Pickup::default(), "it is off");
-        window.flip("Pickup");
+        window.flip("Tonearm");
         window.settle();
         assert_ne!(window.app.vinyl.pickup, Pickup::default());
         assert!(Window::open(&store).app.settings.shows_pickup);
@@ -5084,7 +5104,7 @@ mod tests {
         assert_eq!(window.find("Finish"), None, "there is nothing to choose");
         assert!(Window::open(&store).app.settings.random_vinyl);
 
-        let row = window.find("Place").unwrap().y;
+        let row = window.find("Position").unwrap().y;
         let switches = window.texts.iter().filter(|(text, _)| text == "Off");
         let off = switches.map(|(_, place)| *place);
         let off = off.min_by(|one, other| (one.y - row).abs().total_cmp(&(other.y - row).abs()));
@@ -5202,7 +5222,7 @@ mod tests {
         window.app.open_from_here(Page::Options);
         window.settle();
         window.scroll(-100.0);
-        let choice = window.find("Songs and lists").unwrap();
+        let choice = window.find("Songs, albums and playlists").unwrap();
         window.click(choice);
         let liked = window.find("Liked Songs").unwrap();
         window.click(liked);
@@ -5345,7 +5365,11 @@ mod tests {
         let option = window.find("Song list").unwrap();
         window.draw(vec![Input::PointerMoved(option)]);
         window.settle();
-        assert!(window.find("Compact leaves out the covers").is_some());
+        assert!(
+            window
+                .find("Compact fits more songs, without covers")
+                .is_some()
+        );
         fs::remove_dir_all(store.root()).unwrap();
     }
 

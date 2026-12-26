@@ -62,7 +62,7 @@ pub fn sample(
 /// Opens the picker, which starts at `shown`. `own` is what was picked in it
 /// before, if that is the choice.
 pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> Option<Rgb> {
-    let response = swatch_area(ui, SWATCH_SIZE, "Any color", own.is_some());
+    let response = swatch_area(ui, SWATCH_SIZE, "Custom color", own.is_some());
     let id = Id::unique(("color", name));
     let center = response.rect.center();
     match own {
@@ -79,7 +79,7 @@ pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> 
         .id(id)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| show(ui, id, &mut picked));
-    response.on_hover_text("Any color");
+    response.on_hover_text("Custom color");
     (picked != before).then_some(picked)
 }
 
