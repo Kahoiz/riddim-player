@@ -155,6 +155,7 @@ pub struct App {
     seeking: Option<f32>,
     options: Options,
     settings: Settings,
+    settings_are_unsaved: bool,
     /// What Soloist was started with.
     sound_in_use: Sound,
     equalizer_is_deaf: bool,
@@ -268,6 +269,7 @@ impl App {
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
+            settings_are_unsaved: false,
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
@@ -345,6 +347,7 @@ impl App {
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
+            settings_are_unsaved: false,
             size_of_window: 1.0,
             account: None,
             soloist_version: None,
@@ -1667,13 +1670,14 @@ mod tests {
         player::Upcoming,
         queue::Queued,
         ratings::STARS,
+        rgb::Rgb,
         soloist::ApiKey,
         sound::Normalization,
         switch,
         themes::{Accent, Theme},
         tone::Tone,
         updates::Installed,
-        vinyl::Finish,
+        vinyl::{Finish, VinylColor},
     };
 
     /// What is below the equalizer on the options page is that much further down.
@@ -2947,6 +2951,70 @@ mod tests {
         let after = Window::open(&store).app.settings.song_cache;
         assert!(after.is_unlimited);
         assert_eq!(after.limit.gigabytes(), 256, "for when it is limited again");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn any_color_is_picked_for_the_accent_and_the_vinyl() {
+        let root = std::env::temp_dir().join(format!("riddim-colors-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        let shades = vec2(200.0, 140.0);
+        let hues = vec2(200.0, 14.0);
+        let swatches = window.drawn(Vec2::splat(26.0));
+        let [of_accent, of_vinyl] = [swatches[5], swatches[14]];
+
+        window.click(of_accent.center());
+        window.settle();
+        assert_eq!(window.app.settings.accent, Accent::OfTheme, "not yet");
+        let hue = window.drawn(hues)[0];
+        window.click(hue.left_center() + vec2(100.0, 0.0));
+        let shade = window.drawn(shades)[0];
+        window.drag_from(shade.center(), shade.right_top());
+        let cyan = Accent::Own(Rgb([0, 255, 255]));
+        assert_eq!(window.app.settings.accent, cyan, "it shows during the drag");
+        assert_ne!(Settings::saved_in(&store).accent, cyan);
+        window.press(shade.right_top(), false);
+        window.draw(Vec::new());
+        assert_eq!(Settings::saved_in(&store).accent, cyan);
+
+        // Through black and back, with the same hue.
+        for to in [shade.left_bottom(), shade.right_top()] {
+            window.drag_from(shade.center(), to);
+            window.press(to, false);
+        }
+        assert_eq!(window.app.settings.accent, cyan);
+
+        window.draw(Vec::new());
+        let code = window.find("#00FFFF").unwrap();
+        window.click(code);
+        let select_all = Input::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        window.draw(vec![select_all.clone(), Input::Paste("#12".into())]);
+        assert_eq!(window.app.settings.accent, cyan, "that is no color");
+        window.draw(vec![select_all, Input::Paste(" ff8000 ".into())]);
+        window.draw(Vec::new());
+        let orange = Rgb([255, 128, 0]);
+        assert_eq!(window.app.settings.accent, Accent::Own(orange));
+
+        window.click(pos2(900.0, 600.0));
+        window.settle();
+        assert!(window.drawn(shades).is_empty(), "it closes");
+        window.click(of_vinyl.center());
+        window.settle();
+        let shade = window.drawn(shades)[0];
+        window.click(shade.left_top());
+        window.draw(Vec::new());
+        let settings = Settings::saved_in(&store);
+        assert_eq!(settings.vinyl.color, VinylColor::Own(Rgb([255; 3])));
+        assert_eq!(settings.accent, Accent::Own(orange));
         fs::remove_dir_all(root).unwrap();
     }
 

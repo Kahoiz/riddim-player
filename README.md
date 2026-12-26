@@ -38,9 +38,9 @@ Ratings and folders stay on your computer.
 
 ### Look
 
-- **Themes**: dark, light, Catppuccin, five accent colours
+- **Themes**: dark, light, Catppuccin, any accent colour
 - **Layout**: compact list, folding side panel
-- **Vinyl**: spins with the song, eight colours, four finishes
+- **Vinyl**: spins with the song, any colour, four finishes
 
 ## Numbers
 

@@ -2,6 +2,7 @@
 
 mod banner;
 mod collection;
+mod color_picker;
 mod covers;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
@@ -27,6 +28,7 @@ mod player;
 mod process_group;
 mod queue;
 mod ratings;
+mod rgb;
 mod search;
 mod selection;
 mod settings;

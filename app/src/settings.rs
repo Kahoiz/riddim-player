@@ -103,6 +103,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::vinyl::VinylColor;
 
     #[test]
     fn a_theme_chosen_before_there_were_other_settings_is_kept() {
@@ -117,6 +118,14 @@ mod tests {
         store.write(NAME, &settings).unwrap();
         assert_eq!(Settings::saved_in(&store), settings);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn colors_chosen_before_there_was_a_picker_are_kept() {
+        let saved = r#"{"accent": "Pink", "vinyl": {"color": "Green", "finish": "Marble"}}"#;
+        let settings: Settings = serde_json::from_str(saved).unwrap();
+        assert_eq!(settings.accent, Accent::Pink);
+        assert_eq!(settings.vinyl.color, VinylColor::Green);
     }
 
     #[test]
