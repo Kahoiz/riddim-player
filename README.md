@@ -11,7 +11,7 @@ way of that are left out.
 | | |
 | --- | --- |
 | ![Home as a board, in the Catppuccin theme](docs/screenshots/home.png) | ![Lyrics that follow the song](docs/screenshots/lyrics.png) |
-| ![The queue](docs/screenshots/queue.png) | ![An album in the light theme](docs/screenshots/light.png) |
+| ![The queue in its side panel](docs/screenshots/queue.png) | ![An album in the light theme](docs/screenshots/light.png) |
 
 <sub>The music in the screenshots is made up.</sub>
 
@@ -36,7 +36,7 @@ and ratings.
 
 - **Sound**: up to lossless, crossfade, volume levelling, exclusive mode
 - **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
-- **Queue**
+- **Queue**: in a side panel, drag songs in
 - **Shuffle**: truly random
 - **Lyrics**
 - **Discord status**: the song, its cover and the time
@@ -44,8 +44,8 @@ and ratings.
 ### Look
 
 - **Themes**: ten, among them Catppuccin, Dracula and Nord, with any accent colour
-- **Layout**: shelves or a board for Home, compact list, folding side panel
-- **Vinyl**: spins with the song, any colours, 16 finishes from marble to splatter, a tonearm that follows the song, flips and swaps between songs
+- **Layout**: shelves or a board for Home, compact list, resizable side panels
+- **Vinyl**: any colour, 16 finishes from marble to splatter, a tonearm that follows the song, a flip or swap between songs
 
 ## Numbers
 
@@ -53,7 +53,7 @@ and ratings.
 | --- | --- | --- |
 | Memory while playing, with Soloist | about 61 MB; Spotify's own app uses about 1 GB while idle (916 to 1,116 MB) | Windows, in Task Manager |
 | Memory while playing, with Soloist | about 117 MB | Mac, M4 |
-| Size of the program | 25 MB, and 23 MB for Soloist | Windows |
+| Size of the program | 26 MB, and 23 MB for Soloist | Windows |
 
 Measured in December 2026, each on one computer.
 
