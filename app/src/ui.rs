@@ -14,6 +14,7 @@ mod list_page;
 mod lyrics_page;
 mod options_page;
 mod queue_page;
+mod record_size;
 mod restart_banner;
 mod side_panel;
 mod title_bar;
@@ -782,7 +783,7 @@ impl App {
     }
 
     /// With the cover of the song that plays.
-    fn record(&mut self, ui: &Ui, area: Rect) {
+    fn record(&mut self, ui: &mut Ui, area: Rect) {
         let is_large = area.width() > VINYL_SIZE;
         let list = self.playlist_on_record();
         let label = match list.as_deref() {
@@ -808,6 +809,7 @@ impl App {
             });
             self.vinyl.pickup.show(ui, area, song, progress);
         }
+        self.record_size_button(ui, area);
     }
 
     /// The one the song is from, if its picture is wanted and there is one.
@@ -5130,6 +5132,46 @@ mod tests {
             window.click(choice);
             window.settle();
             window.draw(vec![Input::Text(name.into())]);
+    #[test]
+    fn a_button_on_the_record_moves_it_between_the_player_and_the_sidebar() {
+        let (store, mut window) = with_playlists("record-size");
+        window.app.show_at_once(named("song"), None);
+        window.settle();
+        let title = window.find("song").unwrap();
+        let button = |window: &Window, size: f32| {
+            let mut buttons = window.drawn(Vec2::splat(size)).into_iter();
+            buttons.find(|button| {
+                button.right() < title.x && button.top() > title.y - 1.5 * SIDEBAR_WIDTH
+            })
+        };
+        assert_eq!(button(&window, 20.0), None, "only under the pointer");
+
+        window.draw(vec![Input::PointerMoved(title - vec2(40.0, 0.0))]);
+        window.settle();
+        window.click(button(&window, 20.0).unwrap().center());
+        window.settle();
+        assert!(window.app.record_place() == Place::Sidebar);
+        assert_eq!(Window::open(&store).app.settings.record, Place::Sidebar);
+        assert_eq!(button(&window, 20.0), None);
+
+        window.draw(vec![Input::PointerMoved(title - vec2(0.0, 150.0))]);
+        window.settle();
+        window.click(button(&window, 30.0).unwrap().center());
+        window.settle();
+        assert!(window.app.record_place() == Place::Player);
+        assert_eq!(window.find("song"), Some(title));
+
+        window.app.settings.record = Place::Sidebar;
+        window.app.settings.is_sidebar_folded = true;
+        window.settle();
+        window.draw(vec![Input::PointerMoved(title - vec2(40.0, 0.0))]);
+        window.settle();
+        window.click(button(&window, 20.0).unwrap().center());
+        window.settle();
+        assert!(window.app.record_place() == Place::Sidebar, "it unfolds");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
             window.draw(vec![Input::Key {
                 key: Key::Enter,
                 physical_key: None,
