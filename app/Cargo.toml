@@ -33,7 +33,7 @@ tokio-tungstenite = "0.28"
 wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
 
 # For the equalizer. The first builds on the second, which can also set volumes,
 # and makes the buttons at the taskbar.

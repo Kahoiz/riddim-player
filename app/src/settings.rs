@@ -44,6 +44,8 @@ pub struct Settings {
     pub is_sidebar_folded: bool,
     /// What plays, to others.
     pub shows_in_discord: bool,
+    /// When the user signs in to the computer.
+    pub opens_at_startup: bool,
     pub home: HomeOptions,
     pub sound: Sound,
     pub tone: Tone,
@@ -69,6 +71,7 @@ impl Default for Settings {
             shows_time_left: false,
             is_sidebar_folded: false,
             shows_in_discord: false,
+            opens_at_startup: false,
             home: HomeOptions::default(),
             sound: Sound::default(),
             tone: Tone::default(),

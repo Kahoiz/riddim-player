@@ -138,6 +138,9 @@ impl App {
         {
             worker.tone.send_replace(chosen.tone);
         }
+        if chosen.opens_at_startup != self.settings.opens_at_startup {
+            self.request(Request::OpenAtStartup(chosen.opens_at_startup));
+        }
         if chosen != self.settings {
             self.settings = chosen;
             self.settings.apply(ui.ctx());
@@ -480,6 +483,7 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
         );
     }
     on_or_off(ui, "Discord status", &mut chosen.shows_in_discord);
+    on_or_off(ui, "Open at startup", &mut chosen.opens_at_startup);
 }
 
 /// Heard at once, unlike the other choices about the sound.

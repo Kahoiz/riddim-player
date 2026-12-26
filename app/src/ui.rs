@@ -76,6 +76,7 @@ use crate::{
     store::Store,
     vinyl::{Label, LabelPicture, Place, Vinyl},
     widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
+    window_size::SizeKeeper,
     worker::{Event, Request, Worker, with_like},
 };
 #[cfg(windows)]
@@ -175,6 +176,7 @@ pub struct App {
     song_cache_is_emptied: bool,
     /// What the smallest size of the window was last measured in.
     size_of_window: f32,
+    size_keeper: SizeKeeper,
     account: Option<Account>,
     soloist_version: Option<String>,
     restart: Restart,
@@ -285,6 +287,7 @@ impl App {
             settings,
             settings_are_unsaved: false,
             size_of_window: 1.0,
+            size_keeper: SizeKeeper::new(&store),
             account: None,
             soloist_version: None,
             #[cfg(windows)]
@@ -298,6 +301,10 @@ impl App {
         app.request(Request::Playlists);
         app.request(Request::Albums);
         app.request(Request::Shows);
+        if app.settings.opens_at_startup {
+            // It may have been moved since.
+            app.request(Request::OpenAtStartup(true));
+        }
         app.start();
         Ok(app)
     }
@@ -378,6 +385,7 @@ impl App {
             settings,
             settings_are_unsaved: false,
             size_of_window: 1.0,
+            size_keeper: SizeKeeper::new(&store),
             account: None,
             soloist_version: None,
             #[cfg(windows)]
@@ -523,6 +531,12 @@ impl App {
         if let Err(error) = self.store.write(VOLUME, &self.volume) {
             log::error!("volume: {error:#}");
             self.library_problem = Some(format!("The volume was not saved: {error:#}"));
+        }
+    }
+
+    fn keep_window_size(&mut self, context: &egui::Context) {
+        if let Err(error) = self.size_keeper.follow(context, &self.store) {
+            log::error!("size of the window: {error:#}");
         }
     }
 
@@ -1421,6 +1435,7 @@ impl eframe::App for App {
         self.history_keys(&context);
         self.keys(&context);
         self.follow_size(&context);
+        self.keep_window_size(&context);
 
         title_bar::show(ui);
         egui::Panel::bottom("player")
@@ -2826,12 +2841,12 @@ mod tests {
         };
         events.send(Event::Account(account)).unwrap();
         events.send(Event::SoloistVersion("2.1".into())).unwrap();
-        window.scroll(-1000.0);
+        window.scroll(-2000.0);
         for shown in ["Ella", "ella17", "Premium", "2.1"] {
             assert!(window.find(shown).is_some(), "{shown}");
         }
         assert!(window.find("Country").is_none());
-        window.scroll(1000.0);
+        window.scroll(2000.0);
 
         let is_dark = |window: &Window| window.context.global_style().visuals.dark_mode;
         assert!(is_dark(&window));
@@ -2911,7 +2926,7 @@ mod tests {
         let restarts = worker.soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-563.0);
+        window.scroll(-601.0);
         for choice in ["Flat", "Voice"] {
             let place = window.find(choice).unwrap();
             window.click(place);
@@ -2967,7 +2982,7 @@ mod tests {
             .unwrap();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-459.0 - EQUALIZER_HEIGHT);
+        window.scroll(-497.0 - EQUALIZER_HEIGHT);
         assert!(window.find("Apply").is_none(), "nothing has changed");
 
         for choice in ["Loud", "System default", "Speakers"] {
@@ -3000,7 +3015,7 @@ mod tests {
         let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-809.0 - EQUALIZER_HEIGHT);
+        window.scroll(-847.0 - EQUALIZER_HEIGHT);
         let limit = |window: &Window| window.app.settings.song_cache.limit.gigabytes();
         assert_eq!(limit(&window), 2);
 
@@ -3580,6 +3595,31 @@ mod tests {
     }
 
     #[test]
+    fn the_computer_is_asked_once_to_open_riddim_or_not() {
+        let (store, mut window) = with_playlists("startup");
+        let (mut asked, _events) = listen(&mut window.app);
+        let mut wanted = || {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::OpenAtStartup(is_wanted) => Some(is_wanted),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        window.app.open_from_here(Page::Options);
+        window.settle();
+        window.scroll(-459.0);
+        assert!(wanted().is_empty(), "off at first");
+        for is_wanted in [true, false] {
+            window.flip("Open at startup");
+            window.settle();
+            assert_eq!(wanted(), [is_wanted]);
+            assert_eq!(Settings::saved_in(&store).opens_at_startup, is_wanted);
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn an_episode_makes_its_podcast_a_recent_one_and_is_no_song() {
         let (store, mut window) = with_playlists("recent-podcasts");
         let show = Show {
@@ -3717,7 +3757,7 @@ mod tests {
         let _others = listen(&mut window.app);
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-809.0 - EQUALIZER_HEIGHT);
+        window.scroll(-847.0 - EQUALIZER_HEIGHT);
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
@@ -3756,7 +3796,7 @@ mod tests {
         let mut wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.open_from_here(Page::Options);
         window.settle();
-        window.scroll(-809.0 - EQUALIZER_HEIGHT);
+        window.scroll(-847.0 - EQUALIZER_HEIGHT);
         let field = window.find("Paste your key").unwrap();
         let save = window.find("Save").unwrap();
 

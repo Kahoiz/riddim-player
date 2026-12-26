@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     fmt, fs,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -27,6 +28,7 @@ use tokio::{
 };
 
 use crate::{
+    autostart,
     covers::glow_of,
     discord::{self, Listening},
     folders::SpotifyFolder,
@@ -79,6 +81,8 @@ pub enum Request {
     /// The account, and the version of Soloist.
     About,
     SoundDevices,
+    /// Whether the computer is to open Riddim.
+    OpenAtStartup(bool),
     CreatePlaylist {
         name: String,
         songs: Vec<String>,
@@ -395,6 +399,14 @@ impl Library {
                 match self.sound_devices().await {
                     Ok(devices) => self.events.send(Event::SoundDevices(devices)),
                     Err(error) => log::warn!("{error:#}"),
+                }
+                return;
+            }
+            Request::OpenAtStartup(is_wanted) => {
+                if let Err(error) = autostart::set(*is_wanted) {
+                    log::error!("startup: {error:#}");
+                    let problem = format!("Open at startup was not changed: {error:#}");
+                    self.events.send(Event::LibraryProblem(Some(problem)));
                 }
                 return;
             }
