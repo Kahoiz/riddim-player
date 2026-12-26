@@ -91,12 +91,13 @@ pub enum LabelPicture {
     Playlist,
 }
 
-/// `None` is for a picture that is missing.
+/// `None` is for a picture that is missing. The others are kept as long as the
+/// record is drawn.
 #[derive(Clone)]
 pub enum Label {
-    Picture(Option<TextureId>),
+    Picture(Option<TextureHandle>),
     /// In the order they are read.
-    Collage([Option<TextureId>; 4]),
+    Collage([Option<TextureHandle>; 4]),
 }
 
 #[derive(Default)]
@@ -233,19 +234,18 @@ impl Vinyl {
     }
 
     /// For the label while Liked Songs plays.
-    pub fn heart(&mut self, ui: &Ui) -> TextureId {
+    pub fn heart(&mut self, ui: &Ui) -> TextureHandle {
         let color = accent(ui);
         if let Some((made_for, texture)) = &self.heart
             && *made_for == color
         {
-            return texture.id();
+            return texture.clone();
         }
         let texture = ui
             .ctx()
             .load_texture("vinyl heart", heart::image(color), SURFACE);
-        let id = texture.id();
-        self.heart = Some((color, texture));
-        id
+        self.heart = Some((color, texture.clone()));
+        texture
     }
 
     fn surface(&mut self, ui: &Ui, look: Look) -> TextureHandle {
@@ -290,18 +290,18 @@ impl Record {
             Label::Picture(cover) => std::slice::from_ref(cover),
             Label::Collage(covers) => covers.as_slice(),
         };
-        if covers.contains(&None) {
+        if covers.iter().any(Option::is_none) {
             shapes.push(circle(hole, label - hole, NO_COVER));
         }
         match &side.label {
             Label::Picture(Some(cover)) => {
-                shapes.push(self.ring((hole, label), label, *cover));
+                shapes.push(self.ring((hole, label), label, cover.id()));
             }
             Label::Picture(None) => {}
             Label::Collage(covers) => {
                 for (quarter, cover) in QUARTERS.into_iter().zip(covers) {
                     if let Some(cover) = cover {
-                        shapes.push(self.quarter_ring((hole, label), quarter, *cover));
+                        shapes.push(self.quarter_ring((hole, label), quarter, cover.id()));
                     }
                 }
             }
@@ -394,7 +394,7 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{RawInput, epaint::Primitive, vec2};
+    use eframe::egui::{ColorImage, RawInput, epaint::Primitive, vec2};
 
     use super::*;
     use crate::model::{Links, List};
@@ -467,6 +467,31 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_is_taken_off_keeps_its_label() {
+        let context = Context::default();
+        let mut vinyl = Vinyl::default();
+        let show = |vinyl: &mut Vinyl, label: Label| {
+            let mut output = context.run_ui(RawInput::default(), |ui| {
+                let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
+                vinyl.show(ui, area, Look::default(), label.clone(), true);
+            });
+            output.textures_delta.clear();
+        };
+        let cover = context.load_texture("cover", ColorImage::example(), SURFACE);
+        let id = cover.id();
+        show(&mut vinyl, Label::Picture(Some(cover)));
+        let is_there = || context.tex_manager().read().meta(id).is_some();
+        assert!(vinyl.change(Change::Swap, 3.0));
+        for _ in 0..3 {
+            show(&mut vinyl, Label::Picture(None));
+            assert!(is_there(), "although nothing else has it any more");
+        }
+        vinyl.end_change();
+        show(&mut vinyl, Label::Picture(None));
+        assert!(!is_there());
+    }
+
+    #[test]
     fn a_collage_has_each_cover_in_its_quarter() {
         let record = Record {
             center: CENTER,
@@ -494,16 +519,18 @@ mod tests {
 
     #[test]
     fn the_hole_goes_all_the_way_through() {
+        let context = Context::default();
+        let cover = context.load_texture("cover", ColorImage::example(), SURFACE);
+        let cover = || Some(cover.clone());
         for finish in Finish::ALL {
             let look = Look {
                 finish,
                 ..Look::default()
             };
-            let cover = Some(TextureId::User(1));
             for label in [
                 Label::Picture(None),
-                Label::Picture(cover),
-                Label::Collage([None, cover, cover, cover]),
+                Label::Picture(cover()),
+                Label::Collage([None, cover(), cover(), cover()]),
             ] {
                 assert!(!is_painted(CENTER + vec2(0.3, 0.2), look, &label));
                 assert!(!is_painted(CENTER + vec2(4.0, 1.0), look, &label));

@@ -34,7 +34,8 @@ use std::{
 
 use eframe::egui::{
     self, Align, Align2, CornerRadius, CursorIcon, FontData, FontFamily, FontId, Id, Key, Layout,
-    Rect, Role, ScrollArea, Sense, TextStyle, TextureId, Ui, UiBuilder, Vec2, WidgetInfo,
+    Rect, Role, ScrollArea, Sense, TextStyle, TextureHandle, TextureId, Ui, UiBuilder, Vec2,
+    WidgetInfo,
     epaint::text::{FontInsert, FontPriority, InsertFontFamily},
     pos2,
     scroll_area::ScrollBarVisibility,
@@ -807,6 +808,10 @@ impl App {
     fn record(&mut self, ui: &Ui, area: Rect) {
         let is_large = area.width() > VINYL_SIZE;
         let ahead = self.song_ahead();
+        // Its pictures take a while to come.
+        let next_label = ahead
+            .as_ref()
+            .map(|ahead| self.label_for(ui, &ahead.next, is_large));
         let ahead = ahead.filter(|ahead| self.vinyl.change(ahead.change, ahead.until_landed));
         if ahead.is_none() {
             self.vinyl.end_change();
@@ -815,11 +820,11 @@ impl App {
         let on_record = next.or_else(|| self.playback.clone());
         let on_record = on_record.as_ref();
         let list = on_record.and_then(|playback| self.playlist_on_record(playback));
-        let label = match list.as_deref() {
-            Some(LIKED_SONGS) => Label::Picture(Some(self.vinyl.heart(ui))),
-            Some(list) => self.label_of_playlist(list, is_large),
-            None => Label::Picture(self.cover_of(on_record, is_large)),
-        };
+        let label = next_label.filter(|_| ahead.is_some()).unwrap_or_else(|| {
+            on_record.map_or(Label::Picture(None), |playback| {
+                self.label_for(ui, playback, is_large)
+            })
+        });
         let is_playing = on_record.is_some_and(|playback| playback.clock.playing);
         let look = match on_record {
             Some(playback) if self.settings.random_vinyl => {
@@ -858,6 +863,14 @@ impl App {
         (is_wanted && has_picture).then(|| list.clone())
     }
 
+    fn label_for(&mut self, ui: &Ui, playback: &Playback, is_large: bool) -> Label {
+        match self.playlist_on_record(playback).as_deref() {
+            Some(LIKED_SONGS) => Label::Picture(Some(self.vinyl.heart(ui))),
+            Some(list) => self.label_of_playlist(list, is_large),
+            None => Label::Picture(self.cover_of(Some(playback), is_large)),
+        }
+    }
+
     fn label_of_playlist(&mut self, list: &str, is_large: bool) -> Label {
         let covers = self.known_playlist(list);
         let covers = covers.map_or_else(Vec::new, |playlist| playlist.covers.clone());
@@ -872,14 +885,14 @@ impl App {
         }
     }
 
-    fn cover_of(&mut self, playback: Option<&Playback>, is_large: bool) -> Option<TextureId> {
+    fn cover_of(&mut self, playback: Option<&Playback>, is_large: bool) -> Option<TextureHandle> {
         let id = playback?.track.cover.as_deref()?;
         self.cover_in_size(id, is_large)
     }
 
     fn cover_in_size(&mut self, id: &str, is_large: bool) -> Option<TextureId> {
         let large = covers::large_version(id).filter(|_| is_large);
-        let shown = cover(&mut self.covers, &self.worker, large.as_deref());
+        let shown = cover_texture(&mut self.covers, &self.worker, large.as_deref());
         // The small one fills in until the large one is here.
         shown.or_else(|| cover(&mut self.covers, &self.worker, Some(id)))
     }
@@ -1294,7 +1307,7 @@ impl App {
         let playing = self.playback.clone();
         let shown = self.cover_of(playing.as_ref(), true);
         let area = Rect::from_center_size(area.center(), Vec2::splat(PLAYING_COVER_SIZE));
-        paint_cover(ui, shown, area);
+        paint_cover(ui, shown.map(|cover| cover.id()), area);
     }
 
     fn now_playing(&mut self, ui: &mut Ui, playback: &Playback) {
@@ -1641,12 +1654,20 @@ fn font() -> FontInsert {
 }
 
 fn cover(covers: &mut Covers, worker: &Option<Worker>, id: Option<&str>) -> Option<TextureId> {
+    cover_texture(covers, worker, id).map(|texture| texture.id())
+}
+
+fn cover_texture(
+    covers: &mut Covers,
+    worker: &Option<Worker>,
+    id: Option<&str>,
+) -> Option<TextureHandle> {
     let texture = covers.get(id?, |id| {
         if let Some(worker) = worker {
             let _ = worker.requests.send(Request::Cover(id.to_owned()));
         }
     });
-    texture.map(|texture| texture.id())
+    texture.cloned()
 }
 
 fn song_height(is_compact: bool) -> f32 {
@@ -5523,6 +5544,32 @@ mod tests {
         window.app.up_next.list[0].song = named("c");
         window.draw(Vec::new());
         assert!(!window.app.vinyl.is_changing(), "it is there");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_cover_of_the_next_song_is_there_before_the_record_is_changed() {
+        let (store, mut window) = with_playlists("cover-ahead");
+        let (mut asked, _events) = listen(&mut window.app);
+        window.app.show_at_once(named("a"), None);
+        window.app.crossfade = Crossfade::all().nth(5);
+        window.app.settings.changes_record = true;
+        window.app.up_next.list = vec![Upcoming {
+            place: 1,
+            song: Track {
+                cover: Some("next cover".into()),
+                ..named("b")
+            },
+        }];
+        let shown = window.app.playback.as_mut().unwrap();
+        shown.track.duration_ms = 100_000;
+        shown.clock.playing = false;
+        shown.clock.position = Duration::from_secs(20);
+        window.settle();
+        assert!(!window.app.vinyl.is_changing());
+        let is_asked = std::iter::from_fn(|| asked.try_recv().ok())
+            .any(|request| matches!(request, Request::Cover(id) if id == "next cover"));
+        assert!(is_asked);
         fs::remove_dir_all(store.root()).unwrap();
     }
 
