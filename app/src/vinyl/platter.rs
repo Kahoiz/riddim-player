@@ -1,4 +1,5 @@
-//! What the record lies on. It is only seen while the record is changed.
+//! What the record lies on. While it lies there only the pin is seen, through
+//! its hole.
 
 use std::f32::consts::TAU;
 
@@ -59,7 +60,12 @@ pub fn paint(ui: &Ui, center: Pos2, radius: f32, angle: f32, opacity: f32) {
     let hollow = mat.lerp_to_gamma(Color32::BLACK, 0.18);
     let trim = Stroke::new((0.012 * radius).max(0.7), accent(ui).gamma_multiply(0.6));
     painter.circle(center, HOLLOW * radius, hollow, trim);
+}
 
+pub fn paint_pin(ui: &Ui, center: Pos2, radius: f32) {
+    let painter = ui.painter();
+    let metal = Metal::of(ui, radius);
+    let line = metal.rim;
     painter.circle(center, COLLAR * radius, metal.dark, line);
     painter.circle(center, PIN * radius, metal.metal, line);
     let glint = center + 0.3 * PIN * radius * vec2(1.0, -1.0);

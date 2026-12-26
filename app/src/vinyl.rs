@@ -195,6 +195,9 @@ impl Vinyl {
         if let Some(pose) = pose {
             let opacity = pose.opacity_below;
             platter::paint(ui, record.center, record.radius, self.angle, opacity);
+        }
+        platter::paint_pin(ui, record.center, record.radius);
+        if let Some(pose) = pose {
             // Out at the left edge of the window.
             let way = area.right() - ui.clip_rect().left() + 0.2 * record.radius;
             record.center = pose.center(record.center, record.radius, way);
@@ -267,7 +270,7 @@ struct Record {
 }
 
 impl Record {
-    /// There is nothing in the hole, so what is behind the record shows.
+    /// There is nothing in the hole, so the pin behind the record shows.
     fn shapes(&self, side: &Side) -> Vec<Shape> {
         let look = side.look;
         let mut shapes = Vec::new();
@@ -399,15 +402,9 @@ mod tests {
     use super::*;
     use crate::model::{Links, List};
 
-    /// Whether anything is painted at `place` when a record 200 points wide is
-    /// around `CENTER`.
-    fn is_painted(place: Pos2, look: Look, label: &Label) -> bool {
+    fn is_painted(place: Pos2, mut paint: impl FnMut(&Ui)) -> bool {
         let context = Context::default();
-        let mut vinyl = Vinyl::default();
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
-            vinyl.show(ui, area, look, label.clone(), false);
-        });
+        let mut output = context.run_ui(RawInput::default(), |ui| paint(ui));
         output.textures_delta.clear();
         let shapes = context.tessellate(output.shapes, 1.0);
         shapes.iter().any(|shape| {
@@ -532,11 +529,42 @@ mod tests {
                 Label::Picture(cover()),
                 Label::Collage([None, cover(), cover(), cover()]),
             ] {
-                assert!(!is_painted(CENTER + vec2(0.3, 0.2), look, &label));
-                assert!(!is_painted(CENTER + vec2(4.0, 1.0), look, &label));
-                assert!(is_painted(CENTER + vec2(-30.0, -1.0), look, &label));
-                assert!(is_painted(CENTER + vec2(80.0, 1.0), look, &label));
+                let record = Record {
+                    center: CENTER,
+                    radius: 100.0,
+                    angle: 0.0,
+                };
+                let is_covered = |from_center: Vec2| {
+                    is_painted(CENTER + from_center, |ui| {
+                        let side = Side {
+                            look,
+                            surface: Vinyl::default().surface(ui, look),
+                            label: label.clone(),
+                        };
+                        ui.painter().extend(record.shapes(&side));
+                    })
+                };
+                assert!(!is_covered(vec2(0.3, 0.2)));
+                assert!(!is_covered(vec2(4.0, 1.0)));
+                assert!(is_covered(vec2(-30.0, -1.0)));
+                assert!(is_covered(vec2(80.0, 1.0)));
             }
         }
+    }
+
+    #[test]
+    fn the_pin_is_seen_through_the_hole() {
+        let mut vinyl = Vinyl::default();
+        let mut is_seen = |begins_change: bool| {
+            is_painted(CENTER + vec2(0.3, 0.2), |ui| {
+                if begins_change {
+                    assert!(vinyl.change(Change::Swap, 3.0));
+                }
+                let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
+                vinyl.show(ui, area, Look::default(), Label::Picture(None), true);
+            })
+        };
+        assert!(is_seen(false), "while the record lies there");
+        assert!(is_seen(true), "before the platter is seen");
     }
 }
