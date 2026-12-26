@@ -300,6 +300,7 @@ impl App {
         };
         app.request(Request::Playlists);
         app.request(Request::Albums);
+        app.request(Request::Artists);
         app.request(Request::Shows);
         if app.settings.opens_at_startup {
             // It may have been moved since.
@@ -599,6 +600,7 @@ impl App {
                     self.report_unsaved(imported.map(|()| None));
                 }
                 Event::Albums(albums) => self.collection.set_albums(albums),
+                Event::Artists(artists) => self.collection.set_artists(artists),
                 Event::Shows(shows) => self.collection.set_shows(shows),
                 Event::Show(show) => {
                     self.opened_shows.insert(show.uri.clone(), show);
@@ -2077,7 +2079,7 @@ mod tests {
         assert!(window.find("l").unwrap().x < title.x - 200.0);
         assert!(window.app.record_place() == Place::Player);
         assert!(button(&window).x < 62.0, "to open it again");
-        let picture = pos2(31.0, two.y + 3.0 * 32.0);
+        let picture = pos2(31.0, two.y + 4.0 * 32.0);
         window.click(picture);
         window.settle();
         assert!(window.app.page.shows("two"), "its picture is still there");
@@ -2433,6 +2435,55 @@ mod tests {
             assert_eq!(window.drawn(size)[0].center(), heart, "it can be undone");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_artist_is_followed_on_the_banner_and_is_then_in_the_sidebar() {
+        let (store, mut window) = with_playlists("follow");
+        let (mut asked, events) = listen(&mut window.app);
+        let mut saved = move || -> Vec<(LibraryItem, bool)> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Save { item, saved } => Some((item, saved)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let joni = Artist {
+            uri: "spotify:artist:joni".into(),
+            name: "Joni".into(),
+            cover: None,
+        };
+        window.app.open(Page::Songs(List {
+            uri: joni.uri.clone(),
+            name: joni.name.clone(),
+        }));
+        window.settle();
+        let heart = || Id::unique("save");
+        let place = window.context.read_response(heart()).unwrap().rect;
+        let name = window.find("Joni").unwrap();
+        assert!(place.left() > name.x && place.y_range().contains(name.y));
+        window.click(place.center());
+        window.settle();
+        assert_eq!(saved(), [(LibraryItem::Artist(joni.clone()), true)]);
+
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.click(window.tab("Artists"));
+        window.settle();
+        let row = window.find("Joni").unwrap();
+        assert!(row.x < SIDEBAR_WIDTH);
+        window.click(row);
+        window.settle();
+        assert!(window.app.page.shows(&joni.uri));
+        window.click(place.center());
+        window.settle();
+        assert_eq!(saved(), [(LibraryItem::Artist(joni.clone()), false)]);
+        assert!(window.app.collection.artists().is_empty());
+
+        events.send(Event::Artists(vec![joni])).unwrap();
+        window.settle();
+        assert_eq!(window.app.collection.artists().len(), 1);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]

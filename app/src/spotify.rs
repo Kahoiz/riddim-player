@@ -55,6 +55,7 @@ const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const COLLECTION_CONTENT_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 /// Holds both the liked songs and the saved albums.
 const SAVED_SET: &str = "collection";
+const FOLLOWED_ARTISTS_SET: &str = "artist";
 const FOLLOWED_SHOWS_SET: &str = "show";
 const SAVED_PAGE_SIZE: i32 = 300;
 const LIST_PAGE_SIZE: usize = 500;
@@ -247,6 +248,10 @@ impl Spotify {
         self.saved(FOLLOWED_SHOWS_SET, is_show).await
     }
 
+    pub async fn followed_artists(&self) -> Result<Vec<String>> {
+        self.saved(FOLLOWED_ARTISTS_SET, is_artist).await
+    }
+
     async fn show(&self, uri: &str) -> Result<metadata::Show> {
         let uris = [uri.to_owned()];
         let mut details = self.details(&uris, ExtensionKind::SHOW_V4).await?;
@@ -272,12 +277,16 @@ impl Spotify {
     }
 
     pub async fn portrayed(&self, uri: &str) -> Result<Artist> {
-        let artist = self.artist(uri).await?;
-        Ok(Artist {
-            uri: uri.to_owned(),
-            name: artist.name().to_owned(),
-            cover: portrait(&artist),
-        })
+        let details = self.artist(uri).await?;
+        Ok(artist(uri.to_owned(), &details))
+    }
+
+    pub async fn artists(&self, uris: &[String]) -> Result<HashMap<String, Artist>> {
+        let details = self.details(uris, ExtensionKind::ARTIST_V4).await?;
+        Ok(details
+            .into_iter()
+            .map(|(uri, details)| (uri.clone(), artist(uri, &details)))
+            .collect())
     }
 
     /// Albums first, then singles.
@@ -1125,6 +1134,14 @@ fn large_portrait(artist: &metadata::Artist) -> Option<String> {
     Some(hex(image.file_id()))
 }
 
+fn artist(uri: String, details: &metadata::Artist) -> Artist {
+    Artist {
+        uri,
+        name: details.name().to_owned(),
+        cover: portrait(details),
+    }
+}
+
 fn portrait(artist: &metadata::Artist) -> Option<String> {
     image(&artist.portrait_group.image, Size::SMALL)
 }
@@ -1156,6 +1173,8 @@ pub fn is_album(uri: &str) -> bool {
 fn set_with(uri: &str) -> &'static str {
     if is_show(uri) {
         FOLLOWED_SHOWS_SET
+    } else if is_artist(uri) {
+        FOLLOWED_ARTISTS_SET
     } else {
         SAVED_SET
     }
@@ -1487,6 +1506,14 @@ mod tests {
             .map(|(uri, _)| uri)
             .collect();
         assert_eq!(kept, ["single", "another", "unknown", "unknown too"]);
+    }
+
+    #[test]
+    fn what_is_saved_goes_where_spotify_keeps_its_kind() {
+        assert_eq!(set_with("spotify:artist:x"), "artist");
+        assert_eq!(set_with("spotify:show:x"), "show");
+        assert_eq!(set_with("spotify:album:x"), "collection");
+        assert_eq!(set_with("spotify:track:x"), "collection");
     }
 
     #[test]

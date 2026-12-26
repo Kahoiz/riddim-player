@@ -79,19 +79,28 @@ impl App {
 
     /// Not there until it is known what would be saved.
     fn save_button(&mut self, ui: &Ui, uri: &str, area: Rect) {
-        let is_saved = self.collection.album(uri).is_some() || self.collection.show(uri).is_some();
         let album = self.known_album(uri).cloned().map(LibraryItem::Album);
         let show = || self.known_show(uri).cloned().map(LibraryItem::Show);
         let Some(item) = album.or_else(show) else {
             return;
         };
-        let name = if is_saved { "Remove" } else { "Save" };
         // The heart is in line with the text above it.
-        let area = area.with_max_x(area.left() + heart::SIZE);
+        self.heart_of(ui, item, area.with_max_x(area.left() + heart::SIZE));
+    }
+
+    pub(super) fn heart_of(&mut self, ui: &Ui, item: LibraryItem, area: Rect) {
+        let is_saved = self.collection.holds(&item);
+        let name = match (&item, is_saved) {
+            (LibraryItem::Artist(_), false) => "Follow",
+            (LibraryItem::Artist(_), true) => "Unfollow",
+            (_, false) => "Save",
+            (_, true) => "Remove",
+        };
         if heart::show(ui, Id::unique("save"), area, is_saved, name, true) {
             if !is_saved {
                 let goal = match &item {
                     LibraryItem::Album(_) => Goal::Albums,
+                    LibraryItem::Artist(_) => Goal::Artists,
                     LibraryItem::Show(_) => Goal::Podcasts,
                 };
                 liking::send_heart(ui.ctx(), goal);
@@ -108,6 +117,7 @@ impl App {
                 LibraryItem::Album(album) => {
                     self.opened_albums.insert(album.uri.clone(), album);
                 }
+                LibraryItem::Artist(_) => {}
                 LibraryItem::Show(show) => {
                     self.opened_shows.insert(show.uri.clone(), show);
                 }
@@ -134,7 +144,8 @@ impl App {
         let playlist = self.known_playlist(list).map(Item::from);
         let album = || self.known_album(list).map(Item::from);
         let show = || self.known_show(list).map(Item::from);
-        playlist.or_else(album).or_else(show)
+        let artist = || self.collection.artist(list).map(Item::from);
+        playlist.or_else(album).or_else(show).or_else(artist)
     }
 
     pub(super) fn known_playlist(&self, uri: &str) -> Option<&Playlist> {

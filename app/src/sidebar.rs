@@ -1,6 +1,6 @@
 //! The left side of the window: a tab for playlists, with the liked songs and
-//! the folders, one for albums and one for podcasts. Folded, it shows only their
-//! pictures.
+//! the folders, one for albums, one for artists and one for podcasts. Folded, it
+//! shows only their pictures.
 
 use std::time::{Duration, Instant};
 
@@ -17,14 +17,14 @@ use crate::{
         accept_folder, dropped_song,
     },
     folders::Folder,
-    home::{HOME, Item},
+    home::{HOME, Item, Kind},
     icons::{self, Icon},
     liking::{self, Goal, Joy},
     model::{LIKED_SONGS, List, Playlist},
     motion, play_button,
     widgets::{
-        accent, one_line, paint_cover, paint_covers, paint_focus, paint_picked, paint_row, pressed,
-        two_lines,
+        accent, one_line, paint_cover, paint_covers, paint_focus, paint_picked, paint_portrait,
+        paint_row, pressed, title_line, two_lines,
     },
     worker::Request,
 };
@@ -108,6 +108,15 @@ pub fn show(
                 below: &album.artists,
                 cover: album.cover.as_deref(),
                 item: Item::from(album),
+            }
+        }),
+        Tab::Artists => rows(ui, "artists", collection.artists(), &mut around, |artist| {
+            Row {
+                uri: &artist.uri,
+                name: &artist.name,
+                below: "",
+                cover: artist.cover.as_deref(),
+                item: Item::from(artist),
             }
         }),
         Tab::Podcasts => rows(ui, "podcasts", collection.shows(), &mut around, |show| {
@@ -572,7 +581,7 @@ pub fn select_all(ui: &Ui, field: &Response, text: &str) {
 /// its name with it.
 fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
     let openness = around.openness;
-    let height = TAB_HEIGHT * lerp(4.0..=1.0, openness);
+    let height = TAB_HEIGHT * lerp(5.0..=1.0, openness);
     let size = vec2(ui.available_width(), height);
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
     let shown = collection.tab();
@@ -584,6 +593,7 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
             Goal::LikedSongs,
         ),
         (Tab::Albums, Icon::Albums, "Albums", Goal::Albums),
+        (Tab::Artists, Icon::Artists, "Artists", Goal::Artists),
         (Tab::Podcasts, Icon::Podcasts, "Podcasts", Goal::Podcasts),
     ];
     let named = tabs.map(|(tab, _, name, _)| {
@@ -604,7 +614,7 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
         joy.paint_heart(ui, below_name);
         let place = place.translate(joy.offset);
         let response = tab_at(ui, place, icon, name, is_shown, named * openness);
-        // Neither can be dropped on an album or a podcast.
+        // Neither can be dropped on what is in the other tabs.
         let is_drop_coming = response.dnd_hover_payload::<DraggedSong>().is_some()
             || response.dnd_hover_payload::<Dragged>().is_some();
         let is_wanted = tab == Tab::Playlists && !is_shown && is_drop_coming;
@@ -615,7 +625,7 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
 }
 
 /// `named` is how much of its name each has, from 0 to 1.
-fn tab_places(area: Rect, named: [f32; 3], openness: f32) -> [Rect; 3] {
+fn tab_places(area: Rect, named: [f32; 4], openness: f32) -> [Rect; 4] {
     let shares = named.map(|named| lerp(1.0..=NAMED_TAB, named));
     let beside_button = area.width() - BUTTON_WIDTH;
     let share = beside_button / shares.iter().sum::<f32>();
@@ -665,7 +675,7 @@ fn tab_at(ui: &Ui, area: Rect, icon: Icon, name: &str, is_shown: bool, named: f3
 }
 
 /// Below the tab that is shown, or at the left of its icon.
-fn paint_tab_line(ui: &Ui, tabs: [Rect; 3], named: [f32; 3], openness: f32) {
+fn paint_tab_line(ui: &Ui, tabs: [Rect; 4], named: [f32; 4], openness: f32) {
     let all: f32 = named.iter().sum();
     let middle = |edge: fn(&Rect) -> f32| -> f32 {
         let parts = tabs.iter().zip(named).map(|(tab, named)| edge(tab) * named);
@@ -682,7 +692,7 @@ fn paint_tab_line(ui: &Ui, tabs: [Rect; 3], named: [f32; 3], openness: f32) {
     ui.painter().rect_filled(line, 1, accent(ui));
 }
 
-/// An album or a podcast.
+/// An album, an artist or a podcast.
 struct Row<'a> {
     uri: &'a str,
     name: &'a str,
@@ -715,9 +725,17 @@ fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>)
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
     add_to_home_menu(&response, &shown.item);
     let cover = shown.cover.and_then(&mut *around.cover);
-    paint_cover(ui, cover, picture);
+    if shown.item.kind() == Kind::Artists {
+        paint_portrait(ui, cover, picture);
+    } else {
+        paint_cover(ui, cover, picture);
+    }
     beside(ui, around.openness, |ui| {
-        two_lines(ui, text, shown.name, shown.below);
+        if shown.below.is_empty() {
+            title_line(ui, text, shown.name, false);
+        } else {
+            two_lines(ui, text, shown.name, shown.below);
+        }
     });
     let plays = is_play_button(ui, &response, picture, around);
     if response.clicked() {

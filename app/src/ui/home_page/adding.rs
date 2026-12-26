@@ -99,7 +99,6 @@ impl App {
         }
     }
 
-    /// Artists cannot be saved in Riddim, so there are none.
     pub(super) fn own_items(&self, kind: Kind) -> Vec<Item> {
         match kind {
             Kind::Albums => self.collection.albums().iter().map(Item::from).collect(),
@@ -114,23 +113,20 @@ impl App {
                 let songs = self.saved_tracks(LIKED_SONGS);
                 songs.into_iter().map(Item::Song).collect()
             }
-            Kind::Artists | Kind::Recents => Vec::new(),
+            Kind::Artists => self.collection.artists().iter().map(Item::from).collect(),
+            Kind::Recents => Vec::new(),
         }
     }
 
     /// Gives the one to put in, or to take out if it is there.
     fn candidates(&mut self, ui: &mut Ui, adding: &mut Adding, module: &Module) -> Option<Item> {
         ui.set_width(WIDTH);
-        let hint = match module.kind {
-            Kind::Artists => "Search artists",
-            _ => "Search",
-        };
         let id = Id::unique("search for home");
         let is_new = ui.ctx().read_response(id).is_none();
         let field = ui.add(
             TextEdit::singleline(&mut adding.text)
                 .id(id)
-                .hint_text(hint)
+                .hint_text("Search")
                 .char_limit(LONGEST_SEARCH)
                 .margin(vec2(10.0, 5.0))
                 .desired_width(f32::INFINITY),

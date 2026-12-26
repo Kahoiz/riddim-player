@@ -1,4 +1,4 @@
-//! The user's albums, podcasts, playlists and folders, and what can be done with them.
+//! The user's albums, artists, podcasts, playlists and folders, and what can be done with them.
 //! The sidebar and the folder page show it and report clicks back.
 
 use std::{
@@ -19,13 +19,13 @@ use crate::{
     folders::{Folder, Folders, SpotifyFolder},
     home::{Item, Kind},
     icons::{self, Icon},
-    model::{Album, LibraryItem, List, Playlist, Show, Track},
+    model::{Album, Artist, LibraryItem, List, Playlist, Show, Track},
     selection::{Pick, Selection},
     spotify::{FOUND_OF_EACH, is_episode},
     store::Store,
     unfolding::Unfolding,
     widgets::{MENU_HEIGHT, accent, pressed},
-    worker::{ALBUMS, PLAYLISTS, SHOWS, with_saved},
+    worker::{ALBUMS, ARTISTS, PLAYLISTS, SHOWS, with_saved},
 };
 
 const FOLDERS: &str = "folders";
@@ -61,6 +61,7 @@ pub enum Tab {
     #[default]
     Playlists,
     Albums,
+    Artists,
     Podcasts,
 }
 
@@ -137,6 +138,7 @@ pub struct Collection {
     store: Store,
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
+    artists: Vec<Artist>,
     shows: Vec<Show>,
     folders: Folders,
     selection: Selection,
@@ -154,6 +156,7 @@ impl Collection {
         Ok(Self {
             playlists: store.read(PLAYLISTS).unwrap_or_default(),
             albums: store.read(ALBUMS).unwrap_or_default(),
+            artists: store.read(ARTISTS).unwrap_or_default(),
             shows: store.read(SHOWS).unwrap_or_default(),
             folders: store.read_own(FOLDERS)?.unwrap_or_default(),
             selection: Selection::default(),
@@ -180,6 +183,10 @@ impl Collection {
 
     pub fn set_albums(&mut self, albums: Vec<Album>) {
         self.albums = albums;
+    }
+
+    pub fn set_artists(&mut self, artists: Vec<Artist>) {
+        self.artists = artists;
     }
 
     pub fn set_shows(&mut self, shows: Vec<Show>) {
@@ -227,10 +234,22 @@ impl Collection {
                 let albums = std::mem::take(&mut self.albums);
                 self.albums = with_saved(albums, album, saved, |album| &album.uri);
             }
+            LibraryItem::Artist(artist) => {
+                let artists = std::mem::take(&mut self.artists);
+                self.artists = with_saved(artists, artist, saved, |artist| &artist.uri);
+            }
             LibraryItem::Show(show) => {
                 let shows = std::mem::take(&mut self.shows);
                 self.shows = with_saved(shows, show, saved, |show| &show.uri);
             }
+        }
+    }
+
+    pub fn holds(&self, item: &LibraryItem) -> bool {
+        match item {
+            LibraryItem::Album(album) => self.album(&album.uri).is_some(),
+            LibraryItem::Artist(artist) => self.artist(&artist.uri).is_some(),
+            LibraryItem::Show(show) => self.show(&show.uri).is_some(),
         }
     }
 
@@ -268,6 +287,15 @@ impl Collection {
     /// One the user has saved.
     pub fn album(&self, uri: &str) -> Option<&Album> {
         self.albums.iter().find(|album| album.uri == uri)
+    }
+
+    pub fn artists(&self) -> &[Artist] {
+        &self.artists
+    }
+
+    /// One the user follows.
+    pub fn artist(&self, uri: &str) -> Option<&Artist> {
+        self.artists.iter().find(|artist| artist.uri == uri)
     }
 
     pub fn shows(&self) -> &[Show] {
