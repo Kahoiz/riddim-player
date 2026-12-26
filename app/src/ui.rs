@@ -3200,7 +3200,7 @@ mod tests {
         window.app.sound_in_use.exclusive = true;
         window.settle();
         assert!(!asks_for_permission(&window));
-        assert!(window.find("Not with exclusive sound.").is_some());
+        assert!(window.find("Not available in exclusive mode.").is_some());
         fs::remove_dir_all(root).unwrap();
     }
 
