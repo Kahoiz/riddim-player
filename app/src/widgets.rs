@@ -151,8 +151,10 @@ pub fn two_lines(ui: &mut Ui, area: Rect, title: &str, below: &str) {
     one_line(ui, bottom, RichText::new(below).size(12.0).weak());
 }
 
+pub const TITLE_SIZE: f32 = 14.0;
+
 pub fn title_line(ui: &mut Ui, area: Rect, title: &str, highlighted: bool) {
-    let title = RichText::new(title).size(14.0);
+    let title = RichText::new(title).size(TITLE_SIZE);
     let title = if highlighted {
         title.color(accent(ui))
     } else {

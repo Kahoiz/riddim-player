@@ -1259,14 +1259,15 @@ impl App {
         self.small_picture(ui);
         let (area, _) = ui.allocate_exact_size(vec2(NAMES_WIDTH, VINYL_SIZE), Sense::hover());
         let text = area.shrink2(vec2(0.0, 5.0));
-        let names = text.split_top_bottom_at_fraction(0.5);
+        let (title, artists) = text.split_top_bottom_at_fraction(0.5);
         let shown = match &self.page {
             Page::Songs(list) => list.uri.as_str(),
             Page::Home | Page::Folder(_) | Page::Queue | Page::Lyrics | Page::Options => "",
         };
         let id = Id::unique("now playing");
-        let pointed =
-            links::title_and_artists(ui, id, names, links::ARTISTS_SIZE, track, shown, false);
+        let title = links::title(ui, id, title, track, shown);
+        let artist = links::artists(ui, id, artists, links::ARTISTS_SIZE, track, shown);
+        let pointed = title.or(artist);
         if let Some(Pointed { leads_to, response }) = pointed
             && response.clicked()
         {
@@ -2298,6 +2299,15 @@ mod tests {
         assert_eq!(window.app.current(), "spotify:Coltrane");
         window.app.go_back();
         assert_eq!(window.songs(), "5");
+        let name = window.find("3").unwrap();
+        window.click(name);
+        assert_eq!(window.app.current(), "spotify:Blue", "it is there already");
+        window.app.open(Page::Options);
+        window.settle();
+        assert_eq!(window.find("3"), Some(name), "a link looks the same");
+        window.click(name);
+        assert_eq!(window.app.current(), "spotify:Blue");
+        window.settle();
         fs::remove_dir_all(root).unwrap();
     }
 
