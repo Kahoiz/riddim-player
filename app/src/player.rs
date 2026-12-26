@@ -754,7 +754,11 @@ impl<'a> Player<'a> {
         let Some(mut track) = track(&state["item"]) else {
             return self.go_on_after_end().await;
         };
-        let action = self.queue.reported(&track.uri);
+        let action = if self.active && self.is_unexpected(&track) {
+            self.queue.reported_unexpected(&track.uri)
+        } else {
+            self.queue.reported(&track.uri)
+        };
         self.act(action).await?;
 
         if self.queue.is_awaiting() {
@@ -793,6 +797,19 @@ impl<'a> Player<'a> {
             quality: quality(&state["audio_quality"]),
         });
         Ok(())
+    }
+
+    fn is_unexpected(&self, reported: &Track) -> bool {
+        let Some(uri) = self.queue.expected() else {
+            return false;
+        };
+        let queued = self.queue.queued().map(|queued| &queued.song);
+        let expected = queued
+            .chain(self.queue.playing_queued())
+            .chain(&self.songs)
+            .find(|song| song.uri == uri);
+        self.queue.current() != Some(&reported.uri)
+            && expected.is_some_and(|expected| !is_release_of(reported, expected))
     }
 
     /// Soloist plays nothing. It says so when a song has ended with none to follow.
@@ -887,6 +904,11 @@ fn tell(playback: &Playback, events: &Events, media_keys: &mut Option<MediaKeys>
 fn song<'a>(queue: &'a Queue, songs: &'a [Track], uri: &str) -> Option<&'a Track> {
     let queued = queue.playing_queued().filter(|song| song.uri == uri);
     queued.or_else(|| songs.iter().find(|song| song.uri == uri))
+}
+
+/// Spotify may play another release of a song than the one it was given.
+fn is_release_of(reported: &Track, song: &Track) -> bool {
+    reported.uri == song.uri || reported.title.is_empty() || reported.title == song.title
 }
 
 fn is_near_end(clock: &Clock, duration: Duration) -> bool {

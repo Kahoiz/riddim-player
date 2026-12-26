@@ -89,6 +89,8 @@ pub struct Queue {
     leftover: bool,
     /// The song asked for has not been reported yet.
     awaiting: bool,
+    /// It was asked for by skipping to it.
+    skipping: bool,
     /// What Soloist last said it plays.
     reported: Option<String>,
     /// Another device chose the songs that go on once ours are played.
@@ -151,6 +153,7 @@ impl Queue {
         self.handed_over = false;
         self.leftover = false;
         self.awaiting = false;
+        self.skipping = false;
         self.reported = None;
         // Until ours is played again.
         self.goes_on_elsewhere = true;
@@ -160,6 +163,7 @@ impl Queue {
     pub fn replay(&mut self) -> Option<Action> {
         let song = self.current()?.to_owned();
         self.awaiting = true;
+        self.skipping = false;
         self.goes_on_elsewhere = false;
         Some(Action::Play(song))
     }
@@ -314,11 +318,34 @@ impl Queue {
     pub fn next(&mut self) -> Option<Action> {
         let next = self.what_is_next()?;
         if self.handed_over {
-            self.move_on_to(next);
-            self.awaiting = true;
-            return Some(Action::SkipNext);
+            return Some(self.skip_to(next));
         }
         self.play(next)
+    }
+
+    /// The song Soloist should go on to by itself, or was told to skip to.
+    pub fn expected(&self) -> Option<&str> {
+        if self.handed_over {
+            return self.song_of(self.what_is_next()?);
+        }
+        self.current().filter(|_| self.awaiting && self.skipping)
+    }
+
+    /// Called instead of `reported` with a song that is not the `expected` one.
+    /// Soloist keeps its queue when it starts again, and plays that first.
+    pub fn reported_unexpected(&mut self, song: &str) -> Option<Action> {
+        if self.reported.as_deref() == Some(song) {
+            return None;
+        }
+        self.reported = Some(song.to_owned());
+        if self.handed_over {
+            let next = self.what_is_next()?;
+            return Some(self.skip_to(next));
+        }
+        // There are more of them. Ours stays behind them.
+        self.skipping = false;
+        self.leftover = true;
+        self.current().map(|song| Action::Play(song.to_owned()))
     }
 
     /// From a queued song, back to the one before it in the list.
@@ -512,11 +539,19 @@ impl Queue {
         self.handed_over = false;
     }
 
+    fn skip_to(&mut self, handed_over: Next) -> Action {
+        self.move_on_to(handed_over);
+        self.awaiting = true;
+        self.skipping = true;
+        Action::SkipNext
+    }
+
     fn play(&mut self, next: Next) -> Option<Action> {
         let song = self.song_of(next)?.to_owned();
         self.leftover |= self.handed_over;
         self.move_on_to(next);
         self.awaiting = true;
+        self.skipping = false;
         self.goes_on_elsewhere = false;
         Some(Action::Play(song))
     }
@@ -594,6 +629,37 @@ mod tests {
         assert_eq!(queue.reported("b"), play("y"));
         assert_eq!(queue.reported("y"), None);
         assert_eq!(queue.hand_over(), Some(Action::AddToQueue("z".into())));
+    }
+
+    #[test]
+    fn songs_from_before_a_restart_are_skipped() {
+        let mut queue = playing(&["a", "b", "c"], 0);
+        assert_eq!(queue.expected(), None);
+        queue.hand_over();
+        assert_eq!(queue.expected(), Some("b"));
+        assert_eq!(queue.reported_unexpected("old"), Some(Action::SkipNext));
+        assert_eq!(queue.current(), Some("b"));
+        assert!(queue.is_awaiting(), "so that the old one is not shown");
+        assert_eq!(queue.reported_unexpected("old"), None, "still the same one");
+        assert_eq!(queue.reported("b"), None);
+        assert!(!queue.is_awaiting());
+        assert_eq!(queue.expected(), None);
+        assert_eq!(queue.hand_over(), Some(Action::AddToQueue("c".into())));
+    }
+
+    #[test]
+    fn many_songs_from_before_a_restart_are_not_skipped_one_by_one() {
+        let mut queue = playing(&["a", "b", "c"], 0);
+        queue.hand_over();
+        assert_eq!(queue.next(), Some(Action::SkipNext));
+        assert_eq!(queue.expected(), Some("b"));
+        assert_eq!(queue.reported_unexpected("old"), play("b"));
+        assert_eq!(queue.expected(), None);
+        assert_eq!(queue.reported("b"), None);
+        assert_eq!(queue.hand_over(), None, "it would come after older ones");
+        assert_eq!(queue.reported("older"), play("c"));
+        assert_eq!(queue.reported("c"), None);
+        assert_eq!(queue.current(), Some("c"));
     }
 
     #[test]
