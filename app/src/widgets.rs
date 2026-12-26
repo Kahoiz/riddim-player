@@ -20,7 +20,7 @@ pub fn accent(ui: &Ui) -> Color32 {
 
 /// Reacts when the button goes down, a moment sooner than a full click.
 pub fn pressed(ui: &Ui, response: &Response) -> bool {
-    let is_pointed_at = response.contains_pointer();
+    let is_pointed_at = response.enabled() && response.contains_pointer();
     let with_pointer = is_pointed_at && ui.input(|input| input.pointer.primary_pressed());
     with_pointer || pressed_with_keys(ui, response)
 }

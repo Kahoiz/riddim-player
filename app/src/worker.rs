@@ -30,6 +30,7 @@ use tokio::{
 use crate::{
     autostart,
     covers::glow_of,
+    crossfade::Crossfade,
     discord::{self, Listening},
     folders::SpotifyFolder,
     installation::Installation,
@@ -86,6 +87,8 @@ pub enum Request {
     /// The account, and the version of Soloist.
     About,
     SoundDevices,
+    Crossfade,
+    SetCrossfade(Crossfade),
     /// Whether the computer is to open Riddim.
     OpenAtStartup(bool),
     CreatePlaylist {
@@ -165,6 +168,7 @@ pub enum Event {
     /// Whether Soloist has one.
     ApiKey(bool),
     SoundDevices(Vec<Device>),
+    Crossfade(Crossfade),
     Playback(Playback),
     UpNext(UpNext),
     /// The song asked for, before it plays, and the list it is from.
@@ -412,6 +416,10 @@ impl Library {
                 }
                 return;
             }
+            Request::Crossfade => {
+                self.crossfade().await;
+                return;
+            }
             Request::OpenAtStartup(is_wanted) => {
                 if let Err(error) = autostart::set(*is_wanted) {
                     log::error!("startup: {error:#}");
@@ -441,6 +449,7 @@ impl Library {
             Request::AddSong { playlist, song } => self.add_song(playlist, song).await,
             Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
+            Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
         };
@@ -537,6 +546,23 @@ impl Library {
         let account = self.spotify.account().await?;
         self.events.send(Event::Account(account));
         Ok(())
+    }
+
+    async fn crossfade(&self) {
+        // It cannot be chosen until it is known.
+        match self.spotify.crossfade().await {
+            Ok(crossfade) => self.events.send(Event::Crossfade(crossfade)),
+            Err(error) => log::warn!("{error:#}"),
+        }
+    }
+
+    async fn set_crossfade(&self, crossfade: Crossfade) -> Result<()> {
+        let result = self.spotify.set_crossfade(crossfade).await;
+        if result.is_err() {
+            // The window shows the new one already.
+            self.crossfade().await;
+        }
+        result.context(Failed("Crossfade was not changed."))
     }
 
     async fn sound_devices(&self) -> Result<Vec<Device>> {

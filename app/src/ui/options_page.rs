@@ -9,6 +9,7 @@ use eframe::egui::{
 use super::{App, Page, SMALLEST_WINDOW, header};
 use crate::{
     color_picker::{self, own_swatch, swatch},
+    crossfade::Crossfade,
     home::{self, Background, HomeOptions},
     icons::{self, Icon},
     settings::{self, Settings},
@@ -33,6 +34,7 @@ const DEVICE_WIDTH: f32 = 320.0;
 const PRESET_WIDTH: f32 = 160.0;
 /// All of them, without scrolling.
 const THEMES_HEIGHT: f32 = 400.0;
+const CROSSFADES_HEIGHT: f32 = 400.0;
 /// Two rows of them, if there is room.
 const SAMPLES_IN_ROW: usize = 8;
 pub(super) const RECORDING_SETTINGS: &str =
@@ -160,6 +162,7 @@ impl App {
             let is_exclusive = self.sound_in_use.exclusive;
             equalizer(ui, &mut chosen.tone, is_exclusive, self.equalizer_is_deaf);
         }
+        self.crossfade_choice(ui);
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
         self.api_key(ui);
@@ -181,6 +184,32 @@ impl App {
         // Once, and not all along a drag.
         if self.settings_are_unsaved && !ui.input(|input| input.pointer.any_down()) {
             self.save_settings();
+        }
+    }
+
+    fn crossfade_choice(&mut self, ui: &mut Ui) {
+        let shown = self.crossfade;
+        let name = shown.map_or("Unknown".to_owned(), Crossfade::name);
+        let mut chosen = shown;
+        ui.add_enabled_ui(shown.is_some(), |ui| {
+            row(ui, OPTION_HEIGHT, "Crossfade", |ui| {
+                ComboBox::from_id_salt("crossfade")
+                    .selected_text(name)
+                    .width(PRESET_WIDTH)
+                    .height(CROSSFADES_HEIGHT)
+                    .show_ui(ui, |ui| {
+                        for crossfade in Crossfade::all() {
+                            let name = crossfade.name();
+                            ui.selectable_value(&mut chosen, Some(crossfade), name);
+                        }
+                    });
+            });
+        });
+        if chosen != shown
+            && let Some(crossfade) = chosen
+        {
+            self.crossfade = chosen;
+            self.request(Request::SetCrossfade(crossfade));
         }
     }
 

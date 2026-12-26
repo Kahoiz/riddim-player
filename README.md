@@ -34,7 +34,7 @@ and ratings.
 
 ### Playback
 
-- **Sound**: up to lossless, volume levelling, exclusive mode
+- **Sound**: up to lossless, crossfade, volume levelling, exclusive mode
 - **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
 - **Queue**
 - **Shuffle**: truly random

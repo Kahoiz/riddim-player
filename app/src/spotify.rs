@@ -33,6 +33,7 @@ use tokio::{sync::Mutex, time::timeout};
 
 use crate::{
     banner,
+    crossfade::Crossfade,
     folders::SpotifyFolder,
     lyrics::Lyrics,
     model::{
@@ -51,6 +52,8 @@ pub struct Place {
     added_at: Option<i64>,
 }
 
+const PLAYBACK_SETTINGS: &str =
+    "/playback-settings/spotify.playbacksettings.PlaybackSettingsService";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const COLLECTION_CONTENT_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 /// Holds both the liked songs and the saved albums.
@@ -387,14 +390,24 @@ impl Spotify {
     /// With a query that Spotify has stored for its own apps.
     async fn ask_as_app(&self, query: &serde_json::Value) -> Result<Vec<u8>> {
         let session = self.session().await?;
-        let token = session.login5().auth_token().await?;
-        let request = Request::post(search::ADDRESS)
-            .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
-            .header("client-token", session.spclient().client_token().await?)
-            .header(CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(query)?.into())?;
-        let answer = session.http_client().request_body(request).await?;
-        Ok(answer.to_vec())
+        let body = serde_json::to_vec(query)?;
+        post(&session, search::ADDRESS, "application/json", body).await
+    }
+
+    pub async fn crossfade(&self) -> Result<Crossfade> {
+        let session = self.session().await?;
+        let request = Crossfade::request(session.device_id(), &session.client_id());
+        let answer = playback_settings(&session, "GetSettings", request).await;
+        Crossfade::read(&answer.context("asking for the crossfade")?)
+    }
+
+    /// For everything that plays with this account.
+    pub async fn set_crossfade(&self, crossfade: Crossfade) -> Result<()> {
+        let session = self.session().await?;
+        let change = crossfade.change(SystemTime::now())?;
+        let answer = playback_settings(&session, "WriteUserSettingValue", change).await;
+        answer.context("changing the crossfade")?;
+        Ok(())
     }
 
     async fn search_songs(&self, query: &str) -> Result<Vec<String>> {
@@ -727,6 +740,29 @@ impl Spotify {
         let image = session.spclient().request_url(url).await?;
         Ok(image.to_vec())
     }
+}
+
+async fn playback_settings(session: &Session, method: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+    let server = session.spclient().base_url().await?;
+    let address = format!("{server}{PLAYBACK_SETTINGS}/{method}");
+    post(session, &address, "application/x-protobuf", body).await
+}
+
+/// Without what librespot adds to an address, which not every service takes.
+async fn post(
+    session: &Session,
+    address: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let token = session.login5().auth_token().await?;
+    let request = Request::post(address)
+        .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
+        .header("client-token", session.spclient().client_token().await?)
+        .header(CONTENT_TYPE, content_type)
+        .body(body.into())?;
+    let answer = session.http_client().request_body(request).await?;
+    Ok(answer.to_vec())
 }
 
 async fn sign_in() -> Result<Credentials> {

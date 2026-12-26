@@ -29,7 +29,8 @@ use crate::{
 
 /// What played when the app was last open.
 const LAST_PLAYED: &str = "last-played";
-const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(10);
+/// Before the longest crossfade begins.
+const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(15);
 const HAND_OVER_CHECK: Duration = Duration::from_millis(500);
 /// How much of a long list is shown as coming up.
 const UPCOMING: usize = 50;
@@ -1002,6 +1003,7 @@ fn name(entity: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crossfade::Crossfade;
 
     fn position_at(now_ms: u64, playing: bool) -> Duration {
         let position = json!({"position_ms": 1000, "timestamp_ms": 5000, "speed": 1.0});
@@ -1017,6 +1019,27 @@ mod tests {
     #[test]
     fn a_clock_behind_spotifys_does_not_rewind() {
         assert_eq!(position_at(100, true), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn the_next_song_is_handed_over_before_any_crossfade() {
+        let longest = Crossfade::all().last().unwrap().duration();
+        assert!(HAND_OVER_BEFORE_END >= longest + 2 * HAND_OVER_CHECK);
+    }
+
+    #[test]
+    fn another_release_has_the_same_title() {
+        let song = |uri: &str, title: &str| Track {
+            uri: uri.into(),
+            title: title.into(),
+            ..Track::default()
+        };
+        let expected = song("a", "Blue");
+        assert!(is_release_of(&song("a", "Blue"), &expected));
+        assert!(is_release_of(&song("a", "Blue - Live"), &expected));
+        assert!(is_release_of(&song("b", "Blue"), &expected));
+        assert!(is_release_of(&song("b", ""), &expected), "not known yet");
+        assert!(!is_release_of(&song("b", "Red"), &expected));
     }
 
     #[test]

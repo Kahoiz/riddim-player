@@ -55,6 +55,7 @@ use crate::{
     add_to_home,
     collection::{Collection, DraggedSong, Opened, QUEUE, paint_dragged},
     covers::{self, Covers},
+    crossfade::Crossfade,
     discord::{self, Listening},
     folder_page, found,
     home::{HOME, Home, Item, Kind, Recents},
@@ -172,6 +173,8 @@ pub struct App {
     sound_in_use: Sound,
     equalizer_is_deaf: bool,
     sound_devices: Vec<Device>,
+    /// None until Spotify has told.
+    crossfade: Option<Crossfade>,
     typed_key: TypedKey,
     /// To type another limit. The one before counts until then.
     song_cache_is_emptied: bool,
@@ -283,6 +286,7 @@ impl App {
             equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
+            crossfade: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -303,6 +307,7 @@ impl App {
         app.request(Request::Albums);
         app.request(Request::Artists);
         app.request(Request::Shows);
+        app.request(Request::Crossfade);
         if app.settings.opens_at_startup {
             // It may have been moved since.
             app.request(Request::OpenAtStartup(true));
@@ -382,6 +387,7 @@ impl App {
             equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
+            crossfade: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -614,6 +620,7 @@ impl App {
                 }
                 Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
                 Event::SoundDevices(devices) => self.sound_devices = devices,
+                Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
                 Event::Album(album) => {
                     self.opened_albums.insert(album.uri.clone(), album);
                 }
@@ -3190,6 +3197,49 @@ mod tests {
         assert!(window.find("Apply").is_none());
         assert_eq!(Window::open(&store).app.settings.sound, chosen);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn crossfade_can_be_chosen_once_it_is_known() {
+        let (store, mut window) = with_playlists("crossfade");
+        let (mut asked, events) = listen(&mut window.app);
+        let sent = |asked: &mut UnboundedReceiver<Request>| {
+            std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
+                Request::SetCrossfade(crossfade) => Some(crossfade),
+                _ => None,
+            })
+        };
+        let five = Crossfade::all().nth(5).unwrap();
+        let six = Crossfade::all().nth(6).unwrap();
+        let gear = LYRICS_BUTTON + vec2(109.0, 0.0);
+        window.click(gear);
+        window.settle();
+        let is_asked = std::iter::from_fn(|| asked.try_recv().ok())
+            .any(|request| matches!(request, Request::Crossfade));
+        assert!(is_asked);
+        window.scroll(-563.0 - EQUALIZER_HEIGHT);
+        let unknown = window.find("Unknown").unwrap();
+        window.click(unknown);
+        window.settle();
+        assert_eq!(window.find("6 s"), None);
+
+        events.send(Event::Crossfade(five)).unwrap();
+        window.settle();
+        let shown = window.find("5 s").unwrap();
+        window.click(shown);
+        window.settle();
+        assert!(sent(&mut asked).is_none(), "nothing is chosen yet");
+        window.click(window.find("6 s").unwrap());
+        window.settle();
+        assert_eq!(sent(&mut asked), Some(six));
+        assert_eq!(window.app.crossfade, Some(six));
+        window.settle();
+        assert!(sent(&mut asked).is_none(), "once");
+
+        events.send(Event::Crossfade(five)).unwrap();
+        window.settle();
+        assert!(window.find("5 s").is_some(), "Spotify did not take it");
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]

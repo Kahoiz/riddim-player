@@ -7,6 +7,7 @@ mod banner;
 mod collection;
 mod color_picker;
 mod covers;
+mod crossfade;
 mod discord;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
