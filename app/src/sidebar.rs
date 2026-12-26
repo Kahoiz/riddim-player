@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align2, DragAndDrop, FontId, Id, Key, Popup, Pos2, Rect, Response, RichText, Role,
-    ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2, WidgetInfo, lerp, pos2, vec2,
+    self, Align, Align2, Color32, DragAndDrop, FontId, Frame, Id, Key, Layout, Popup, Pos2, Rect,
+    Response, RichText, Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2,
+    WidgetInfo, lerp, pos2, vec2,
 };
 
 use crate::{
@@ -40,6 +41,8 @@ const FOLDED_ROW: f32 = 46.0;
 const ABOVE_TABS: f32 = 4.0;
 const TAB_HEIGHT: f32 = 32.0;
 const TAB_ICON: f32 = 17.0;
+const FILTER_HEIGHT: f32 = 30.0;
+const FILTER_ICON: f32 = 12.0;
 const TAB_LINE: f32 = 2.0;
 /// In front of the tabs, for the button that folds the panel.
 const BUTTON_WIDTH: f32 = 36.0;
@@ -48,7 +51,7 @@ const TAB_HEART: f32 = 2.0;
 /// Between its icon and its name.
 const TAB_GAP: f32 = 8.0;
 /// How many times as wide as the others the tab with the name is.
-const NAMED_TAB: f32 = 2.3;
+const NAMED_TAB: f32 = 2.9;
 const ARROW_WIDTH: f32 = 22.0;
 /// Puts what is in a folder under the folder's icon.
 const FOLDER_INDENT: f32 = 22.0;
@@ -88,7 +91,11 @@ pub fn show(
     ui.add_space(ABOVE_TABS);
     tabs(ui, collection, &mut around);
     ui.add_space(4.0);
+    filter_field(ui, &mut collection.filter, openness);
     match collection.tab() {
+        Tab::Playlists if !collection.filter.trim().is_empty() => {
+            filtered_playlists(ui, collection, &mut around);
+        }
         Tab::Playlists => {
             if home(ui, &around) {
                 around.click = Some(Click::Open(Opened::Home));
@@ -101,33 +108,48 @@ pub fn show(
             }
             new_playlist_or_folder(ui, collection, &mut around);
         }
-        Tab::Albums => rows(ui, "albums", collection.albums(), &mut around, |album| {
-            Row {
+        Tab::Albums => rows(
+            ui,
+            "albums",
+            collection,
+            collection.albums(),
+            &mut around,
+            |album| Row {
                 uri: &album.uri,
                 name: &album.name,
                 below: &album.artists,
                 cover: album.cover.as_deref(),
                 item: Item::from(album),
-            }
-        }),
-        Tab::Artists => rows(ui, "artists", collection.artists(), &mut around, |artist| {
-            Row {
+            },
+        ),
+        Tab::Artists => rows(
+            ui,
+            "artists",
+            collection,
+            collection.artists(),
+            &mut around,
+            |artist| Row {
                 uri: &artist.uri,
                 name: &artist.name,
                 below: "",
                 cover: artist.cover.as_deref(),
                 item: Item::from(artist),
-            }
-        }),
-        Tab::Podcasts => rows(ui, "podcasts", collection.shows(), &mut around, |show| {
-            Row {
+            },
+        ),
+        Tab::Podcasts => rows(
+            ui,
+            "podcasts",
+            collection,
+            collection.shows(),
+            &mut around,
+            |show| Row {
                 uri: &show.uri,
                 name: &show.name,
                 below: &show.publisher,
                 cover: show.cover.as_deref(),
                 item: Item::from(show),
-            }
-        }),
+            },
+        ),
     }
     match around.click {
         Some(click) => collection.obey(click),
@@ -577,6 +599,60 @@ pub fn select_all(ui: &Ui, field: &Response, text: &str) {
     state.store(ui.ctx(), field.id);
 }
 
+/// Goes away with the names when the panel folds.
+fn filter_field(ui: &mut Ui, filter: &mut String, openness: f32) {
+    if openness <= 0.0 {
+        filter.clear();
+        return;
+    }
+    let size = vec2(ui.available_width(), FILTER_HEIGHT * openness);
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let mut inside = ui.new_child(UiBuilder::new().max_rect(area));
+    inside.multiply_opacity(openness);
+    inside.shrink_clip_rect(area);
+    let (icon, text) = picture_and_text(area.shrink2(vec2(8.0, 0.0)));
+    let (text, clear) = text.split_left_right_at_x(text.right() - FILTER_HEIGHT);
+    let weak = ui.visuals().weak_text_color();
+    icons::paint(inside.painter(), Icon::Search, icon, FILTER_ICON, weak);
+    let place = UiBuilder::new()
+        .max_rect(text)
+        .layout(Layout::left_to_right(Align::Center));
+    let field = inside.new_child(place).add(
+        TextEdit::singleline(filter)
+            .id(Id::unique("filter"))
+            .hint_text("Filter")
+            .char_limit(LONGEST_NAME)
+            .frame(Frame::NONE)
+            .background_color(Color32::TRANSPARENT)
+            .desired_width(text.width()),
+    );
+    let is_escaped = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Escape));
+    let is_cleared = !filter.is_empty() && {
+        let mut place = inside.new_child(UiBuilder::new().max_rect(clear));
+        icons::button(&mut place, Icon::Remove, FILTER_ICON, "Clear")
+    };
+    if is_escaped || is_cleared {
+        filter.clear();
+    }
+}
+
+/// Also those in folders.
+fn filtered_playlists(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
+    let shown = collection.filtered(collection.playlists(), |playlist| [&playlist.name, ""]);
+    ScrollArea::vertical()
+        .id_salt("filtered playlists")
+        .auto_shrink(false)
+        .show_rows(ui, ROW_HEIGHT, shown.len(), |ui, rows| {
+            for index in rows {
+                let place = Place {
+                    indent: 0.0,
+                    offset: glide_to(ui, "filtered", &shown[index].uri, index),
+                };
+                playlist_row(ui, collection, shown[index], &shown, place, around);
+            }
+        });
+}
+
 /// Icons beside each other, or below each other when folded. The shown one has
 /// its name with it.
 fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
@@ -704,16 +780,21 @@ struct Row<'a> {
 fn rows<Item>(
     ui: &mut Ui,
     kind: &str,
-    shown: &[Item],
+    collection: &Collection,
+    all: &[Item],
     around: &mut Around<'_>,
     row: impl Fn(&Item) -> Row<'_>,
 ) {
+    let shown = collection.filtered(all, |item| {
+        let row = row(item);
+        [row.name, row.below]
+    });
     ScrollArea::vertical()
         .id_salt(kind)
         .auto_shrink(false)
         .show_rows(ui, ROW_HEIGHT, shown.len(), |ui, rows| {
             for index in rows {
-                let row = row(&shown[index]);
+                let row = row(shown[index]);
                 let offset = glide_to(ui, kind, row.uri, index);
                 cover_row(ui, &row, offset, around);
             }

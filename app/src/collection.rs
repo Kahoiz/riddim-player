@@ -143,6 +143,8 @@ pub struct Collection {
     folders: Folders,
     selection: Selection,
     tab: Tab,
+    /// What the user looks for in the tab that is shown.
+    pub filter: String,
     pub naming: Option<Naming>,
     pub new_playlist: Option<NewPlaylist>,
     /// The playlist that refused a song, and when.
@@ -161,6 +163,7 @@ impl Collection {
             folders: store.read_own(FOLDERS)?.unwrap_or_default(),
             selection: Selection::default(),
             tab: store.read(TAB).unwrap_or_default(),
+            filter: String::new(),
             naming: None,
             new_playlist: None,
             refused: None,
@@ -251,6 +254,23 @@ impl Collection {
             LibraryItem::Artist(artist) => self.artist(&artist.uri).is_some(),
             LibraryItem::Show(show) => self.show(&show.uri).is_some(),
         }
+    }
+
+    /// Those of `items` that have what the user looks for in one of their texts.
+    pub fn filtered<'a, Item>(
+        &self,
+        items: &'a [Item],
+        texts: impl Fn(&Item) -> [&str; 2],
+    ) -> Vec<&'a Item> {
+        let filter = self.filter.trim().to_lowercase();
+        let fits = |item: &&Item| {
+            let texts = texts(item);
+            filter.is_empty()
+                || texts
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&filter))
+        };
+        items.iter().filter(fits).collect()
     }
 
     pub fn tab(&self) -> Tab {
@@ -381,6 +401,7 @@ impl Collection {
     fn show_tab(&mut self, tab: Tab) -> Result<()> {
         self.selection.clear();
         self.tab = tab;
+        self.filter.clear();
         self.store.write(TAB, &tab)
     }
 
@@ -447,6 +468,8 @@ impl Collection {
     }
 
     fn name(&mut self, folder: String) {
+        // It would hide the folder.
+        self.filter.clear();
         let text = self.folders.get(&folder).map(|folder| folder.name.clone());
         self.naming = text.map(|text| Naming {
             folder,

@@ -2079,7 +2079,8 @@ mod tests {
         assert!(window.find("l").unwrap().x < title.x - 200.0);
         assert!(window.app.record_place() == Place::Player);
         assert!(button(&window).x < 62.0, "to open it again");
-        let picture = pos2(31.0, two.y + 4.0 * 32.0);
+        // Four tabs come above it, and the filter is gone.
+        let picture = pos2(31.0, two.y + 4.0 * 32.0 - 34.0);
         window.click(picture);
         window.settle();
         assert!(window.app.page.shows("two"), "its picture is still there");
@@ -2483,6 +2484,94 @@ mod tests {
         events.send(Event::Artists(vec![joni])).unwrap();
         window.settle();
         assert_eq!(window.app.collection.artists().len(), 1);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn every_tab_has_room_for_its_name() {
+        let (store, mut window) = with_playlists("tab-names");
+        window.context.add_font(font());
+        window.settle();
+        for name in ["Playlists", "Albums", "Artists", "Podcasts"] {
+            window.click(window.tab(name));
+            window.settle();
+            let tab = window.context.read_response(Id::unique(("tab", name)));
+            let tab = tab.unwrap().rect;
+            let text = window.context.fonts_mut(|fonts| {
+                let font = eframe::egui::FontId::proportional(14.0);
+                fonts.layout_no_wrap(name.to_owned(), font, eframe::egui::Color32::WHITE)
+            });
+            // It is centered together with its icon.
+            let left = window.find(name).unwrap().x - text.size().x / 2.0;
+            let right = left + text.size().x;
+            assert!(right <= tab.right(), "{name} ends at {right} of {tab}");
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_tab_shows_only_what_the_user_looks_for() {
+        let (store, mut window) = with_playlists("filter");
+        let playlists = ["One", "Two"].map(|name| Playlist {
+            uri: name.to_lowercase(),
+            name: name.into(),
+            ..Playlist::default()
+        });
+        window.app.collection.set_playlists(playlists.into());
+        let folder = crate::folders::SpotifyFolder {
+            id: "folder".into(),
+            name: "Folded away".into(),
+            playlists: vec!["two".into()],
+        };
+        window.app.collection.import_folders(vec![folder]).unwrap();
+        let artist = |name: &str| Artist {
+            uri: format!("spotify:artist:{name}"),
+            name: name.into(),
+            cover: None,
+        };
+        window
+            .app
+            .collection
+            .set_artists(["Joni", "Ella"].map(artist).into());
+        window.settle();
+        let field = window.find("Filter").unwrap();
+        let look_for = |window: &mut Window, text: &str| {
+            window.click(field);
+            window.draw(vec![Input::Text(text.into())]);
+            window.settle();
+        };
+        look_for(&mut window, "tW");
+        assert!(window.find("Two").is_some(), "also from a folder");
+        for gone in ["One", "Home", "Liked Songs", "Folded away", "Filter"] {
+            let is_there = |(text, place): &(String, Pos2)| text == gone && place.x < SIDEBAR_WIDTH;
+            assert!(!window.texts.iter().any(is_there), "{gone}");
+        }
+
+        window.click(window.tab("Artists"));
+        window.settle();
+        assert!(window.find("Joni").is_some() && window.find("Ella").is_some());
+        look_for(&mut window, " ell");
+        assert!(window.find("Ella").is_some());
+        assert_eq!(window.find("Joni"), None);
+        let escape = Input::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        window.draw(vec![escape]);
+        window.settle();
+        assert!(window.find("Joni").is_some() && window.find("Filter").is_some());
+
+        look_for(&mut window, "?*");
+        assert_eq!(window.find("Ella"), None);
+        window.app.settings.is_sidebar_folded = true;
+        window.settle();
+        assert!(
+            window.app.collection.filter.is_empty(),
+            "nothing would tell of it"
+        );
         fs::remove_dir_all(store.root()).unwrap();
     }
 
