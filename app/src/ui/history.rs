@@ -76,6 +76,7 @@ impl App {
 
     /// Without a way back to the page shown now.
     pub(super) fn turn_to(&mut self, page: Page, way: Way) {
+        self.drawer.close();
         self.page_turned = Instant::now();
         self.first_click = None;
         self.entrance = Entrance::new(way);
@@ -131,7 +132,9 @@ impl App {
                 || input.consume_key(MODIFIERS, FORWARD_KEY);
             (back, forward)
         });
-        if back {
+        if back && self.drawer.is_open() {
+            self.drawer.close();
+        } else if back {
             self.go_back();
         } else if forward {
             self.go_forward();
@@ -149,6 +152,7 @@ impl App {
     }
 
     fn show_again(&mut self, shown: Shown, way: Way) {
+        self.drawer.close();
         self.page_turned = Instant::now();
         self.first_click = None;
         self.entrance = Entrance::new(way);

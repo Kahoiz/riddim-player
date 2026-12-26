@@ -3,10 +3,10 @@
 
 use eframe::egui::{
     Align, Align2, ComboBox, Context, FontId, Key, Label, Layout, RichText, ScrollArea, Sense,
-    TextEdit, Ui, ViewportCommand, vec2,
+    TextEdit, Ui, UiBuilder, ViewportCommand, vec2,
 };
 
-use super::{App, Page, SMALLEST_WINDOW, header};
+use super::{App, SMALLEST_WINDOW, drawer::Contents, header};
 use crate::{
     color_picker::{self, own_swatch, swatch},
     crossfade::Crossfade,
@@ -30,7 +30,7 @@ const OPTION_HEIGHT: f32 = 34.0;
 const SECTION_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 18.0;
 const FACT_HEIGHT: f32 = 24.0;
-const DEVICE_WIDTH: f32 = 320.0;
+const DEVICE_WIDTH: f32 = 300.0;
 const PRESET_WIDTH: f32 = 160.0;
 /// All of them, without scrolling.
 const THEMES_HEIGHT: f32 = 400.0;
@@ -41,7 +41,11 @@ pub(super) const RECORDING_SETTINGS: &str =
     "System Settings > Privacy & Security > Screen & System Audio Recording.";
 /// Between the equalizer and the next option.
 const GRAPH_GAP: f32 = 12.0;
-const KEY_WIDTH: f32 = 300.0;
+const KEY_WIDTH: f32 = 240.0;
+/// The button beside it, and the room around them.
+const SAVE_WIDTH: f32 = 80.0;
+/// All colors of a vinyl fit in one row.
+const SWATCH_GAP: f32 = 1.0;
 /// Stands for the key, which Riddim does not know.
 const SAVED_KEY: &str = "••••••••••••••••";
 const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
@@ -128,25 +132,26 @@ enum KeyState {
 }
 
 impl App {
-    /// Opens the page and closes it again.
+    /// Opens the options and closes them again.
     pub(super) fn options_button(&mut self, ui: &mut Ui) {
-        let is_open = matches!(self.page, Page::Options);
+        let is_open = self.drawer.shows(Contents::Options);
         if !icons::toggle(ui, Icon::Gear, 16.0, "Options", is_open) {
             return;
         }
         if is_open {
-            self.go_back();
+            self.drawer.close();
             return;
         }
         if self.account.is_none() || self.soloist_version.is_none() {
             self.request(Request::About);
         }
         self.request(Request::SoundDevices);
-        self.open_from_here(Page::Options);
+        self.request(Request::Crossfade);
+        self.drawer.open(Contents::Options);
     }
 
-    pub(super) fn options_page(&mut self, ui: &mut Ui) {
-        header::name_row(ui, self.name_ends_at, |ui| header::name(ui, "Options"));
+    pub(super) fn options_page(&mut self, ui: &mut Ui, name_ends_at: f32) {
+        header::name_row(ui, name_ends_at, |ui| header::name(ui, "Options"));
         self.problems(ui);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             self.options(ui);
@@ -306,7 +311,7 @@ impl App {
                     // One more, so that a key that is too long is not cut short.
                     .char_limit(LONGEST_KEY + 1)
                     .margin(vec2(10.0, 5.0))
-                    .desired_width(KEY_WIDTH),
+                    .desired_width(KEY_WIDTH.min(ui.available_width() - SAVE_WIDTH)),
             );
             if field.changed() {
                 self.typed_key.state = KeyState::Typed;
@@ -528,6 +533,7 @@ fn finishes(ui: &mut Ui, look: &mut Look) {
 fn vinyl_color(ui: &mut Ui, name: &str, chosen: &mut VinylColor) {
     row(ui, OPTION_HEIGHT, name, |ui| {
         ui.add_space(ui.spacing().button_padding.x);
+        ui.spacing_mut().item_spacing.x = SWATCH_GAP;
         for color in VinylColor::ALL {
             if swatch(ui, color.name(), color.color(), *chosen == color) {
                 *chosen = color;
@@ -570,8 +576,7 @@ fn equalizer(ui: &mut Ui, chosen: &mut Tone, is_exclusive: bool, is_deaf: bool) 
     ui.add_enabled_ui(!is_exclusive, |ui| {
         preset_choice(ui, chosen);
         row(ui, tone_graph::HEIGHT, "", |ui| {
-            ui.add_space(ui.spacing().button_padding.x);
-            tone_graph::show(ui, chosen);
+            below_names(ui, |ui| tone_graph::show(ui, chosen));
         });
     });
     if is_exclusive {
@@ -620,7 +625,7 @@ fn device_choice(ui: &mut Ui, chosen: &mut Option<Device>, devices: &[Device]) {
         let name = chosen.as_ref().map(|device| device.name.clone());
         ComboBox::from_id_salt("sound device")
             .selected_text(name.unwrap_or_else(|| SYSTEM_DEVICE.to_owned()))
-            .width(DEVICE_WIDTH)
+            .width(DEVICE_WIDTH.min(ui.available_width()))
             .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(chosen, None, SYSTEM_DEVICE);
@@ -633,9 +638,18 @@ fn device_choice(ui: &mut Ui, chosen: &mut Option<Device>, devices: &[Device]) {
 
 fn hint(ui: &mut Ui, text: impl Into<RichText>) {
     row(ui, FACT_HEIGHT, "", |ui| {
-        ui.add_space(ui.spacing().button_padding.x);
-        ui.weak(text);
+        below_names(ui, |ui| {
+            ui.add(Label::new(text.into().weak()).wrap());
+        });
     });
+}
+
+/// All of it starts below the names on the buttons, also when it wraps.
+fn below_names(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let space = ui.available_rect_before_wrap();
+    let inside = space.with_min_x(space.left() + ui.spacing().button_padding.x);
+    let layout = Layout::top_down(Align::Min);
+    ui.scope_builder(UiBuilder::new().max_rect(inside).layout(layout), content);
 }
 
 fn accents(ui: &mut Ui, chosen: &mut Accent) {
@@ -643,6 +657,7 @@ fn accents(ui: &mut Ui, chosen: &mut Accent) {
     if pressed(ui, &own) {
         *chosen = Accent::OfTheme;
     }
+    ui.spacing_mut().item_spacing.x = SWATCH_GAP;
     for accent in Accent::ALL {
         let Some(color) = accent.color(ui.visuals().dark_mode) else {
             continue;
@@ -684,7 +699,10 @@ fn row<Answer>(
                 label.on_hover_text(*explanation);
             }
         });
-        content(ui)
+        // In a narrow drawer.
+        let wrapped = Layout::left_to_right(Align::Center).with_main_wrap(true);
+        let size = vec2(ui.available_width(), height);
+        ui.allocate_ui_with_layout(size, wrapped, content).inner
     })
     .inner
 }

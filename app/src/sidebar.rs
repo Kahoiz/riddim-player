@@ -50,6 +50,8 @@ const BUTTON_WIDTH: f32 = 36.0;
 const TAB_HEART: f32 = 2.0;
 /// Between its icon and its name.
 const TAB_GAP: f32 = 8.0;
+/// A sidebar that is not as wide has no room for the name of the tab.
+const LEAST_WITH_NAME: f32 = 250.0;
 /// How many times as wide as the others the tab with the name is.
 const NAMED_TAB: f32 = 2.9;
 const ARROW_WIDTH: f32 = 22.0;
@@ -678,9 +680,12 @@ fn tabs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) {
         (Tab::Artists, Icon::Artists, "Artists", Goal::Artists),
         (Tab::Podcasts, Icon::Podcasts, "Podcasts", Goal::Podcasts),
     ];
+    // A folded one is on its way to its full width.
+    let has_room = area.width() >= LEAST_WITH_NAME * openness;
     let named = tabs.map(|(tab, _, name, _)| {
         let id = Id::unique(("tab is shown", name));
-        ui.ctx().animate_bool_responsive(id, tab == shown)
+        let is_named = tab == shown && has_room;
+        ui.ctx().animate_bool_responsive(id, is_named)
     });
     let places = tab_places(area, named, openness);
     paint_tab_line(ui, places, named, openness);
