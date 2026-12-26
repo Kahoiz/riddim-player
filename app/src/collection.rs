@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     add_to_home,
-    folders::{Folder, Folders, SpotifyFolder},
+    folders::{Folder, Folders},
     home::{Item, Kind},
     icons::{self, Icon},
     model::{Album, Artist, LibraryItem, List, Playlist, Show, Track},
+    rootlist::{FolderChange, SpotifyFolder},
     selection::{Pick, Selection},
     spotify::{FOUND_OF_EACH, is_episode},
     store::Store,
@@ -151,6 +152,9 @@ pub struct Collection {
     refused: Option<(String, Instant)>,
     pub unfolding: Unfolding,
     deleted: Vec<(usize, Playlist)>,
+    /// For Spotify, which has not been told yet.
+    folder_changes: Vec<FolderChange>,
+    folder_changes_under_way: usize,
 }
 
 impl Collection {
@@ -169,6 +173,8 @@ impl Collection {
             refused: None,
             unfolding: Unfolding::default(),
             deleted: Vec::new(),
+            folder_changes: Vec::new(),
+            folder_changes_under_way: 0,
             store,
         })
     }
@@ -177,11 +183,29 @@ impl Collection {
         self.playlists = playlists;
     }
 
-    pub fn import_folders(&mut self, folders: Vec<SpotifyFolder>) -> Result<()> {
-        if self.folders.import(folders) {
+    pub fn follow_folders(&mut self, folders: Vec<SpotifyFolder>) -> Result<()> {
+        if self.folder_changes_under_way > 0 || !self.folder_changes.is_empty() {
+            // They are from before those changes.
+            return Ok(());
+        }
+        let before = self.folders.clone();
+        self.folder_changes = self.folders.follow(folders);
+        if self.folders != before {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// What the user did to the folders since the last time.
+    pub fn take_folder_changes(&mut self) -> Vec<FolderChange> {
+        self.folder_changes_under_way += self.folder_changes.len();
+        std::mem::take(&mut self.folder_changes)
+    }
+
+    /// True once none is under way, so that Spotify's folders can be followed again.
+    pub fn folder_change_is_over(&mut self) -> bool {
+        self.folder_changes_under_way = self.folder_changes_under_way.saturating_sub(1);
+        self.folder_changes_under_way == 0
     }
 
     pub fn set_albums(&mut self, albums: Vec<Album>) {
@@ -374,7 +398,12 @@ impl Collection {
                 self.name(folder);
                 return Ok(None);
             }
-            Click::Remove(folder) => self.folders.remove(&folder),
+            Click::Remove(folder) => {
+                if let Some(id) = self.id_of(&folder) {
+                    self.folder_changes.push(FolderChange::Remove { id });
+                }
+                self.folders.remove(&folder);
+            }
             Click::OpenOrClose(folder) => self.folders.open_or_close(&folder),
             Click::Place {
                 items,
@@ -382,17 +411,45 @@ impl Collection {
                 before,
             } => {
                 self.folders.place(&items, &folder, before.as_deref());
+                if let Some(id) = self.id_of(&folder) {
+                    self.folder_changes.push(FolderChange::Place {
+                        playlists: items,
+                        id,
+                        before,
+                    });
+                }
                 self.selection.clear();
             }
             Click::PlaceFolder { folder, before } => {
                 self.folders.place_folder(&folder, before.as_deref());
+                let before = before.map(|before| self.id_of(&before));
+                if let Some(id) = self.id_of(&folder)
+                    && before != Some(None)
+                {
+                    let before = before.flatten();
+                    self.folder_changes
+                        .push(FolderChange::PlaceFolder { id, before });
+                }
             }
             Click::CreateFolder { holding } => {
                 let folder = self.folders.create();
-                self.put(&holding, Some(&folder));
+                if let Some(Folder {
+                    id: Some(id), name, ..
+                }) = self.folders.get(&folder)
+                {
+                    self.folder_changes.push(FolderChange::Create {
+                        id: id.clone(),
+                        name: name.clone(),
+                        playlists: holding.clone(),
+                    });
+                }
+                for item in &holding {
+                    self.folders.put(item, Some(&folder));
+                }
+                self.selection.clear();
                 self.name(folder);
             }
-            Click::Move { items, folder } => self.put(&items, folder.as_deref()),
+            Click::Move { items, folder } => self.put(items, folder.as_deref()),
         }
         self.save()?;
         Ok(None)
@@ -460,11 +517,36 @@ impl Collection {
         own.chain(others).take(FOUND_OF_EACH).collect()
     }
 
-    fn put(&mut self, items: &[String], folder: Option<&str>) {
-        for item in items {
+    fn put(&mut self, mut items: Vec<String>, folder: Option<&str>) {
+        self.selection.clear();
+        // Those that are there already keep their places.
+        items.retain(|item| self.folders.holding(item).map(|it| it.uri.as_str()) != folder);
+        for item in &items {
             self.folders.put(item, folder);
         }
-        self.selection.clear();
+        if items.is_empty() {
+            return;
+        }
+        let playlists = items;
+        match folder {
+            None => self
+                .folder_changes
+                .push(FolderChange::TakeOut { playlists }),
+            Some(folder) => {
+                if let Some(id) = self.id_of(folder) {
+                    self.folder_changes.push(FolderChange::Place {
+                        playlists,
+                        id,
+                        before: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Without one, Spotify gets the folder as soon as its own are known.
+    fn id_of(&self, folder: &str) -> Option<String> {
+        self.folders.get(folder)?.id.clone()
     }
 
     fn name(&mut self, folder: String) {
@@ -480,7 +562,17 @@ impl Collection {
 
     pub fn finish_naming(&mut self) -> Result<()> {
         if let Some(naming) = self.naming.take() {
+            let old = self.folders.get(&naming.folder).cloned();
             self.folders.rename(&naming.folder, &naming.text);
+            if let (Some(old), Some(new)) = (old, self.folders.get(&naming.folder))
+                && let Some(id) = &new.id
+                && new.name != old.name
+            {
+                self.folder_changes.push(FolderChange::Rename {
+                    id: id.clone(),
+                    name: new.name.clone(),
+                });
+            }
             self.save()?;
         }
         Ok(())
@@ -877,6 +969,81 @@ mod tests {
         let all: Vec<&Playlist> = collection.playlists.iter().collect();
         assert_eq!(uris(&all), ["one", "two", "three"]);
         fs::remove_dir_all(collection.store.root()).unwrap();
+    }
+
+    #[test]
+    fn spotify_is_told_what_is_done_to_folders() {
+        let root = std::env::temp_dir().join(format!("riddim-told-{}", std::process::id()));
+        let mut collection = Collection::new(Store::open(root.clone()).unwrap()).unwrap();
+        let folder = |id: &str, playlists: &[&str]| SpotifyFolder {
+            id: id.into(),
+            name: id.to_uppercase(),
+            playlists: owned(playlists),
+        };
+        let found = || vec![folder("rock", &["a"]), folder("jazz", &["b"])];
+        collection.follow_folders(found()).unwrap();
+        assert!(collection.take_folder_changes().is_empty());
+        let (rock, jazz) = ("folder-1".to_owned(), "folder-2".to_owned());
+
+        let move_to = |folder: Option<&String>| Click::Move {
+            items: owned(&["a", "c"]),
+            folder: folder.cloned(),
+        };
+        collection.obey(move_to(Some(&rock))).unwrap();
+        collection.obey(move_to(Some(&rock))).unwrap();
+        collection.obey(move_to(None)).unwrap();
+        collection.obey(move_to(None)).unwrap();
+        collection
+            .obey(Click::Place {
+                items: owned(&["c"]),
+                folder: jazz.clone(),
+                before: Some("b".into()),
+            })
+            .unwrap();
+        collection
+            .obey(Click::PlaceFolder {
+                folder: jazz.clone(),
+                before: Some(rock.clone()),
+            })
+            .unwrap();
+        for name in ["", "JAZZ", " Blue "] {
+            collection.obey(Click::Rename(jazz.clone())).unwrap();
+            collection.naming.as_mut().unwrap().text = name.into();
+            collection.finish_naming().unwrap();
+        }
+        collection.obey(Click::OpenOrClose(jazz)).unwrap();
+        collection.obey(Click::Remove(rock)).unwrap();
+        let place = |playlists: &[&str], id: &str, before: Option<&str>| FolderChange::Place {
+            playlists: owned(playlists),
+            id: id.into(),
+            before: before.map(str::to_owned),
+        };
+        let expected = [
+            place(&["c"], "rock", None),
+            FolderChange::TakeOut {
+                playlists: owned(&["a", "c"]),
+            },
+            place(&["c"], "jazz", Some("b")),
+            FolderChange::PlaceFolder {
+                id: "jazz".into(),
+                before: Some("rock".into()),
+            },
+            FolderChange::Rename {
+                id: "jazz".into(),
+                name: "Blue".into(),
+            },
+            FolderChange::Remove { id: "rock".into() },
+        ];
+        assert_eq!(collection.take_folder_changes(), expected);
+
+        for left in (0..expected.len()).rev() {
+            collection.follow_folders(found()).unwrap();
+            assert_eq!(collection.folders().count(), 1, "that is from before");
+            assert_eq!(collection.folder_change_is_over(), left == 0);
+        }
+        collection.follow_folders(found()).unwrap();
+        assert_eq!(collection.folders().count(), 2, "Spotify did not take it");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

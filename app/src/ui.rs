@@ -611,8 +611,13 @@ impl App {
                     self.refresh_home();
                 }
                 Event::SpotifyFolders(folders) => {
-                    let imported = self.collection.import_folders(folders);
-                    self.report_unsaved(imported.map(|()| None));
+                    let followed = self.collection.follow_folders(folders);
+                    self.report_unsaved(followed.map(|()| None));
+                }
+                Event::FolderChangeIsOver => {
+                    if self.collection.folder_change_is_over() {
+                        self.request(Request::Playlists);
+                    }
                 }
                 Event::Albums(albums) => self.collection.set_albums(albums),
                 Event::Artists(artists) => self.collection.set_artists(artists),
@@ -890,11 +895,11 @@ impl App {
         self.cover_in_size(id, is_large)
     }
 
-    fn cover_in_size(&mut self, id: &str, is_large: bool) -> Option<TextureId> {
+    fn cover_in_size(&mut self, id: &str, is_large: bool) -> Option<TextureHandle> {
         let large = covers::large_version(id).filter(|_| is_large);
         let shown = cover_texture(&mut self.covers, &self.worker, large.as_deref());
         // The small one fills in until the large one is here.
-        shown.or_else(|| cover(&mut self.covers, &self.worker, Some(id)))
+        shown.or_else(|| cover_texture(&mut self.covers, &self.worker, Some(id)))
     }
 
     fn lists(&mut self, ui: &mut Ui, openness: f32) {
@@ -916,6 +921,9 @@ impl App {
                 Request::Like { song, .. } => self.like_dropped(ui.ctx(), song),
                 request => self.request(request),
             }
+        }
+        for change in self.collection.take_folder_changes() {
+            self.request(Request::ChangeFolder(change));
         }
         if let Some(opened) = self.report_unsaved(opened) {
             self.obey_click(ui.ctx(), opened, false);
@@ -1841,7 +1849,6 @@ mod tests {
     use super::{drawer::Contents, *};
     use crate::{
         collection::Click,
-        folders::SpotifyFolder,
         home,
         lyrics::{Line, Lyrics},
         model::{Artist, LibraryItem, Links, Release, ReleaseDate},
@@ -1849,6 +1856,7 @@ mod tests {
         queue::Queued,
         ratings::STARS,
         rgb::Rgb,
+        rootlist::{FolderChange, SpotifyFolder},
         settings::SIDEBAR_WIDTH,
         soloist::ApiKey,
         sound::Normalization,
@@ -2625,12 +2633,12 @@ mod tests {
             ..Playlist::default()
         });
         window.app.collection.set_playlists(playlists.into());
-        let folder = crate::folders::SpotifyFolder {
+        let folder = SpotifyFolder {
             id: "folder".into(),
             name: "Folded away".into(),
             playlists: vec!["two".into()],
         };
-        window.app.collection.import_folders(vec![folder]).unwrap();
+        window.app.collection.follow_folders(vec![folder]).unwrap();
         let artist = |name: &str| Artist {
             uri: format!("spotify:artist:{name}"),
             name: name.into(),
@@ -5833,6 +5841,41 @@ mod tests {
         window.settle();
         let last = window.find("Delete").expect("the end of the menu is seen");
         assert!(last.y < 700.0, "{last}");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_new_folder_goes_to_spotify_and_its_folders_are_read_again() {
+        let (store, mut window) = with_playlists("folder-to-spotify");
+        let (mut asked, _commands, events) = listen_to_all(&mut window.app);
+        let mut told = || {
+            let requests = std::iter::from_fn(|| asked.try_recv().ok());
+            let told = requests.filter_map(|request| match request {
+                Request::ChangeFolder(FolderChange::Create { playlists, .. }) => {
+                    Some(format!("create {}", playlists.concat()))
+                }
+                Request::ChangeFolder(FolderChange::Rename { name, .. }) => {
+                    Some(format!("rename {name}"))
+                }
+                Request::Playlists => Some("read".to_owned()),
+                _ => None,
+            });
+            told.collect::<Vec<_>>()
+        };
+        let holding = vec!["one".to_owned()];
+        let click = Click::CreateFolder { holding };
+        window.app.collection.obey(click).unwrap();
+        window.settle();
+        assert_eq!(told(), ["create one"]);
+        window.app.collection.naming.as_mut().unwrap().text = "Mood".into();
+        window.app.collection.finish_naming().unwrap();
+        window.settle();
+        assert_eq!(told(), ["rename Mood"]);
+        for expected in [&[][..], &["read"]] {
+            events.send(Event::FolderChangeIsOver).unwrap();
+            window.settle();
+            assert_eq!(told(), expected, "once both are done");
+        }
         fs::remove_dir_all(store.root()).unwrap();
     }
 

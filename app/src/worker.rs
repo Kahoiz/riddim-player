@@ -32,13 +32,13 @@ use crate::{
     covers::glow_of,
     crossfade::Crossfade,
     discord::{self, Listening},
-    folders::SpotifyFolder,
     installation::Installation,
     lyrics::Lyrics,
     media_keys::MediaKeys,
     model::{Account, Album, Artist, Found, LIKED_SONGS, LibraryItem, Playlist, Show, Track},
     player::{self, LastTime, Playback, UpNext},
     queue::Options,
+    rootlist::{FolderChange, SpotifyFolder},
     soloist::{self, Wanted},
     sound::{self, Device},
     spotify::{Place, Spotify, is_album, is_artist, is_show},
@@ -98,6 +98,7 @@ pub enum Request {
     DeletePlaylists(Vec<String>),
     /// After they were deleted.
     RestorePlaylists,
+    ChangeFolder(FolderChange),
     AddSong {
         playlist: String,
         song: String,
@@ -126,6 +127,8 @@ pub enum Request {
 pub enum Event {
     Playlists(Vec<Playlist>),
     SpotifyFolders(Vec<SpotifyFolder>),
+    /// Whether or not it worked.
+    FolderChangeIsOver,
     Albums(Vec<Album>),
     /// One that was opened without being saved.
     Album(Album),
@@ -328,7 +331,19 @@ async fn keep_updated(data: PathBuf, events: Events) {
 }
 
 async fn serve(library: Arc<Library>, mut requests: UnboundedReceiver<Request>) {
+    // One after the other, as a new folder is named and filled later.
+    let (folder_changes, mut changes) = unbounded_channel();
+    let changed_library = library.clone();
+    tokio::spawn(async move {
+        while let Some(change) = changes.recv().await {
+            changed_library.answer(change).await;
+        }
+    });
     while let Some(request) = requests.recv().await {
+        if matches!(request, Request::ChangeFolder(_)) {
+            let _ = folder_changes.send(request);
+            continue;
+        }
         let library = library.clone();
         tokio::spawn(async move { library.answer(request).await });
     }
@@ -446,6 +461,7 @@ impl Library {
             Request::CreatePlaylist { name, songs } => self.create_playlist(name, songs).await,
             Request::DeletePlaylists(playlists) => self.delete_playlists(playlists).await,
             Request::RestorePlaylists => self.restore_playlists().await,
+            Request::ChangeFolder(change) => self.change_folder(change).await,
             Request::AddSong { playlist, song } => self.add_song(playlist, song).await,
             Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
@@ -718,6 +734,14 @@ impl Library {
             return Err(error.context(Failed("The playlists were not put back.")));
         }
         self.playlists().await
+    }
+
+    async fn change_folder(&self, change: &FolderChange) -> Result<()> {
+        // What was read before it must not be shown after it.
+        let _turn = self.playlist_reads.lock().await;
+        let result = self.change(self.spotify.change_folders(change)).await;
+        self.events.send(Event::FolderChangeIsOver);
+        result.context(Failed("The folder was not changed in Spotify."))
     }
 
     fn show_saved_playlists(&self) {

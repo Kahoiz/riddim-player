@@ -27,10 +27,9 @@ way of that are left out.
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts
 
-**Synced with Spotify**: playlists, liked songs, albums, artists and podcasts.
+**Synced with Spotify**: playlists, folders, liked songs, albums, artists and podcasts.
 
-**Copied from Spotify once**: folders. After that they stay on your computer, as do Home
-and ratings.
+**Only on your computer**: Home and ratings.
 
 ### Playback
 
@@ -134,7 +133,7 @@ and offers to restart.
 Riddim does not collect, track or sell your data. It has no server, no accounts and no
 analytics.
 
-- **On your computer**: Home, Recents, ratings, folders, settings, API key and sign-in
+- **On your computer**: Home, Recents, ratings, settings, API key and sign-in
 - **Spotify**: gets what you play, search for and change, as with its own app. Its
   [privacy policy](https://www.spotify.com/legal/privacy-policy/) applies
 - **Discord**: gets what you play, only if you turn that on under Options
@@ -166,7 +165,7 @@ without a window. Riddim runs it hidden to make the sound.
   is saved. macOS asks whether Riddim may record system audio for that.
 - [egui](https://github.com/emilk/egui) draws the window.
 
-Settings, folders, ratings and saved lists live in `%LOCALAPPDATA%\riddim` on
+Settings, ratings and saved lists live in `%LOCALAPPDATA%\riddim` on
 Windows, and in `~/Library/Application Support/riddim` on a Mac.
 
 | Folder | What it is |

@@ -37,6 +37,7 @@ mod process_group;
 mod queue;
 mod ratings;
 mod rgb;
+mod rootlist;
 mod search;
 mod selection;
 mod settings;
