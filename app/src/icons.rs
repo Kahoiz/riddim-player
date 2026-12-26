@@ -205,7 +205,9 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
 /// Stands for the liked songs, which have no cover.
 pub fn paint_heart_tile(ui: &Ui, area: Rect, size: f32) {
     let tile = accent(ui).gamma_multiply(0.2);
-    ui.painter().rect_filled(area, CornerRadius::same(3), tile);
+pub const TILE_CORNERS: CornerRadius = CornerRadius::same(3);
+
+    ui.painter().rect_filled(area, TILE_CORNERS, tile);
     paint(ui.painter(), Icon::Heart(true), area, size, accent(ui));
 }
 

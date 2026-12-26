@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align, Align2, Color32, DragAndDrop, FontId, Frame, Id, Key, Layout, Popup, Pos2, Rect,
-    Response, RichText, Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder, Vec2,
-    WidgetInfo, lerp, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, DragAndDrop, FontId, Frame, Id, Key, Layout, Popup,
+    Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder,
+    Vec2, WidgetInfo, lerp, pos2, vec2,
 };
 
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
     motion, play_button,
     widgets::{
         accent, one_line, paint_cover, paint_covers, paint_focus, paint_picked, paint_portrait,
-        paint_row, pressed, title_line, two_lines,
+        paint_row, pressed, round, title_line, two_lines,
     },
     worker::Request,
 };
@@ -224,7 +224,7 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
     beside(ui, around.openness, |ui| {
         one_line(ui, text, RichText::new(name).size(14.0));
     });
-    let plays = is_play_button(ui, &response, picture, around);
+    let plays = is_play_button(ui, &response, picture, icons::TILE_CORNERS, around);
     let list = List::liked_songs();
     add_to_home_menu(&response, &Item::liked_songs());
     response
@@ -233,8 +233,14 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
 }
 
 /// Not when folded, as there is nothing else to click on.
-fn is_play_button(ui: &Ui, row: &Response, picture: Rect, around: &Around<'_>) -> bool {
-    around.openness >= 1.0 && play_button::over_cover(ui, row, picture)
+fn is_play_button(
+    ui: &Ui,
+    row: &Response,
+    picture: Rect,
+    corners: CornerRadius,
+    around: &Around<'_>,
+) -> bool {
+    around.openness >= 1.0 && play_button::over_cover(ui, row, picture, corners)
 }
 
 /// At the right end of a row.
@@ -418,7 +424,7 @@ fn playlist_row(
         beside(ui, around.openness, |ui| {
             one_line(ui, text, RichText::new(&playlist.name).size(14.0));
         });
-        plays = is_play_button(ui, &response, picture, around);
+        plays = is_play_button(ui, &response, picture, CornerRadius::ZERO, around);
     }
     collection.interact(ui, (&response, plays), playlist, shown, &mut around.click);
     area
@@ -806,11 +812,13 @@ fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>)
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
     add_to_home_menu(&response, &shown.item);
     let cover = shown.cover.and_then(&mut *around.cover);
-    if shown.item.kind() == Kind::Artists {
+    let corners = if shown.item.kind() == Kind::Artists {
         paint_portrait(ui, cover, picture);
+        round(picture)
     } else {
         paint_cover(ui, cover, picture);
-    }
+        CornerRadius::ZERO
+    };
     beside(ui, around.openness, |ui| {
         if shown.below.is_empty() {
             title_line(ui, text, shown.name, false);
@@ -818,7 +826,7 @@ fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>)
             two_lines(ui, text, shown.name, shown.below);
         }
     });
-    let plays = is_play_button(ui, &response, picture, around);
+    let plays = is_play_button(ui, &response, picture, corners, around);
     if response.clicked() {
         let list = List {
             uri: shown.uri.to_owned(),

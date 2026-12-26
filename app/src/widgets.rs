@@ -86,9 +86,14 @@ pub fn paint_cover(ui: &Ui, cover: Option<TextureId>, area: Rect) {
     }
 }
 
+/// The corners of a portrait.
+pub fn round(area: Rect) -> CornerRadius {
+    CornerRadius::from(area.width() / 2.0)
+}
+
 /// For artists.
 pub fn paint_portrait(ui: &Ui, portrait: Option<TextureId>, area: Rect) {
-    let round = CornerRadius::from(area.width() / 2.0);
+    let round = round(area);
     let shown = portrait.map_or(0.0, |portrait| opacity(ui, portrait));
     if shown < 1.0 {
         let fill = ui.visuals().faint_bg_color;

@@ -29,8 +29,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Align2, CursorIcon, FontData, FontFamily, FontId, Id, Key, Layout, Rect, Role,
-    ScrollArea, Sense, TextStyle, TextureId, Ui, UiBuilder, Vec2, WidgetInfo,
+    self, Align, Align2, CornerRadius, CursorIcon, FontData, FontFamily, FontId, Id, Key, Layout,
+    Rect, Role, ScrollArea, Sense, TextStyle, TextureId, Ui, UiBuilder, Vec2, WidgetInfo,
     epaint::text::{FontInsert, FontPriority, InsertFontFamily},
     pos2,
     scroll_area::ScrollBarVisibility,
@@ -1630,7 +1630,8 @@ fn song_row(
     let mut is_on_button = false;
     if let Some(place) = columns.cover {
         paint_cover(ui, cover, place);
-        is_on_button = look.can_be_played && play_button::over_cover(ui, &response, place);
+        is_on_button =
+            look.can_be_played && play_button::over_cover(ui, &response, place, CornerRadius::ZERO);
     }
     let names = (columns.title, columns.artists);
     // On the same line as the album they are as large.
