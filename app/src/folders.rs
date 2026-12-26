@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub struct Folders {
     created: u64,
     folders: Vec<Folder>,
+    /// The ids of the folders from Spotify that have been here.
+    #[serde(default)]
+    imported: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,6 +21,14 @@ pub struct Folder {
     /// Shows its items in the sidebar.
     #[serde(default)]
     pub open: bool,
+}
+
+/// A folder of Spotify's own apps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotifyFolder {
+    pub id: String,
+    pub name: String,
+    pub playlists: Vec<String>,
 }
 
 impl Folders {
@@ -49,6 +60,27 @@ impl Folders {
             open: false,
         });
         uri
+    }
+
+    /// Each comes only once, as it is the user's to change from then on. Playlists
+    /// that are in a folder already stay there. True if any was new.
+    pub fn import(&mut self, found: Vec<SpotifyFolder>) -> bool {
+        let known = self.imported.len();
+        for folder in found {
+            if folder.playlists.is_empty() || self.imported.contains(&folder.id) {
+                continue;
+            }
+            self.imported.push(folder.id);
+            let mut loose = folder.playlists;
+            loose.retain(|playlist| self.holding(playlist).is_none());
+            if loose.is_empty() {
+                continue;
+            }
+            let uri = self.create();
+            self.rename(&uri, &folder.name);
+            self.place(&loose, &uri, None);
+        }
+        self.imported.len() > known
     }
 
     /// A blank name leaves the old one.
@@ -144,6 +176,59 @@ mod tests {
 
         folders.put("playlist", None);
         assert!(folders.holding("playlist").is_none());
+    }
+
+    fn from_spotify(id: &str, playlists: &[&str]) -> SpotifyFolder {
+        SpotifyFolder {
+            id: id.into(),
+            name: id.to_uppercase(),
+            playlists: playlists.iter().map(|uri| (*uri).to_owned()).collect(),
+        }
+    }
+
+    fn listed(folders: &Folders) -> Vec<(&str, String)> {
+        let folders = folders.iter();
+        folders
+            .map(|folder| (folder.name.as_str(), folder.items.concat()))
+            .collect()
+    }
+
+    #[test]
+    fn folders_from_spotify_leave_the_users_own_alone() {
+        let mut folders = Folders::default();
+        let own = folders.create();
+        folders.put("a", Some(&own));
+        let found = vec![
+            from_spotify("rock", &["a", "b", "c"]),
+            from_spotify("sorted", &["a"]),
+            from_spotify("empty", &[]),
+        ];
+        assert!(folders.import(found));
+        let expected = [("New folder", "a".into()), ("ROCK", "bc".into())];
+        assert_eq!(listed(&folders), expected);
+    }
+
+    #[test]
+    fn a_folder_from_spotify_comes_only_once() {
+        let mut folders = Folders::default();
+        let found = || vec![from_spotify("rock", &["a"]), from_spotify("jazz", &["b"])];
+        assert!(folders.import(found()));
+        let rock = folders.holding("a").unwrap().uri.clone();
+        folders.remove(&rock);
+        folders.put("b", None);
+        assert!(!folders.import(found()));
+        assert_eq!(listed(&folders), [("JAZZ", String::new())]);
+
+        assert!(!folders.import(vec![from_spotify("new", &[])]));
+        assert!(folders.import(vec![from_spotify("new", &["a"])]), "filled");
+        assert_eq!(folders.holding("a").unwrap().name, "NEW");
+    }
+
+    #[test]
+    fn folders_saved_before_the_import_are_still_read() {
+        let saved = r#"{"created":1,"folders":[{"uri":"folder-1","name":"Mood","items":["a"]}]}"#;
+        let folders: Folders = serde_json::from_str(saved).unwrap();
+        assert_eq!(listed(&folders), [("Mood", "a".into())]);
     }
 
     #[test]

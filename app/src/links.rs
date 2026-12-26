@@ -87,7 +87,11 @@ pub fn names(
             if response.contains_pointer() {
                 pointed = Some(Pointed {
                     leads_to: list.clone(),
-                    response,
+                    response: if name.galley.elided {
+                        response.on_hover_text(&list.name)
+                    } else {
+                        response
+                    },
                 });
             }
         }

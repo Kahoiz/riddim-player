@@ -9,14 +9,14 @@ use std::{
 
 use anyhow::Result;
 use eframe::egui::{
-    self, DragAndDrop, FontId, Id, LayerId, Order, PointerButton, Rect, Response, Shape, Stroke,
-    StrokeKind, Ui, Vec2, vec2,
+    self, DragAndDrop, FontId, Id, LayerId, Order, PointerButton, Rect, Response, ScrollArea,
+    Shape, Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     add_to_home,
-    folders::{Folder, Folders},
+    folders::{Folder, Folders, SpotifyFolder},
     home::{Item, Kind},
     icons::{self, Icon},
     model::{Album, LibraryItem, List, Playlist, Show, Track},
@@ -24,7 +24,7 @@ use crate::{
     spotify::{FOUND_OF_EACH, is_episode},
     store::Store,
     unfolding::Unfolding,
-    widgets::{accent, pressed},
+    widgets::{MENU_HEIGHT, accent, pressed},
     worker::{ALBUMS, PLAYLISTS, SHOWS, with_saved},
 };
 
@@ -169,6 +169,13 @@ impl Collection {
 
     pub fn set_playlists(&mut self, playlists: Vec<Playlist>) {
         self.playlists = playlists;
+    }
+
+    pub fn import_folders(&mut self, folders: Vec<SpotifyFolder>) -> Result<()> {
+        if self.folders.import(folders) {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn set_albums(&mut self, albums: Vec<Album>) {
@@ -488,15 +495,19 @@ impl Collection {
             1 => "Move".to_owned(),
             count => format!("Move {count} playlists"),
         };
-        for folder in self.folders.iter() {
-            let is_inside = items.iter().all(|item| folder.items.contains(item));
-            if !is_inside && ui.button(format!("{what} to {}", folder.name)).clicked() {
-                *click = Some(Click::Move {
-                    items: items.to_vec(),
-                    folder: Some(folder.uri.clone()),
-                });
-            }
-        }
+        ScrollArea::vertical()
+            .max_height(MENU_HEIGHT)
+            .show(ui, |ui| {
+                for folder in self.folders.iter() {
+                    let is_inside = items.iter().all(|item| folder.items.contains(item));
+                    if !is_inside && ui.button(format!("{what} to {}", folder.name)).clicked() {
+                        *click = Some(Click::Move {
+                            items: items.to_vec(),
+                            folder: Some(folder.uri.clone()),
+                        });
+                    }
+                }
+            });
         if ui.button(format!("{what} to a new folder")).clicked() {
             *click = Some(Click::CreateFolder {
                 holding: items.to_vec(),

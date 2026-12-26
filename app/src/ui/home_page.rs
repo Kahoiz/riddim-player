@@ -553,7 +553,9 @@ impl App {
         let look = icons::toggle_response(ui, Icon::Look, TOOL_SIZE, "Look", is_open);
         self.look_menu(&look, look_id, module);
         // The whole heading can be held, and this tells so.
-        let (_, grip) = ui.allocate_space(Vec2::splat(TOOL_SIZE + 2.0 * TOOL_MARGIN));
+        let size = Vec2::splat(TOOL_SIZE + 2.0 * TOOL_MARGIN);
+        let (grip, response) = ui.allocate_exact_size(size, Sense::hover());
+        response.on_hover_text("Drag to move");
         let color = ui.visuals().weak_text_color();
         icons::paint(ui.painter(), Icon::Grip, grip, TOOL_SIZE, color);
     }
@@ -578,7 +580,8 @@ impl App {
         let id = Id::unique(("module", module.id)).with("corner");
         let response = ui
             .interact(place, id, Sense::drag())
-            .on_hover_cursor(CursorIcon::ResizeNwSe);
+            .on_hover_cursor(CursorIcon::ResizeNwSe)
+            .on_hover_text("Drag to resize");
         let held = self.home_page.held.as_ref();
         let is_held =
             held.is_some_and(|held| held.module == module.id && held.by == Handle::Corner);

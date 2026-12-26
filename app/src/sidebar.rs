@@ -429,7 +429,9 @@ fn arrow(ui: &Ui, is_open: bool, folder: &Folder, row: Rect) -> bool {
     };
     let openness = ui.ctx().animate_bool_responsive(id, is_open);
     icons::paint(ui.painter(), Icon::Arrow(openness), area, 10.0, color);
-    pressed(ui, &response)
+    let is_pressed = pressed(ui, &response);
+    response.on_hover_text(if is_open { "Close" } else { "Open" });
+    is_pressed
 }
 
 /// True while a song is held over it.
@@ -487,6 +489,7 @@ fn new_playlist_or_folder(ui: &mut Ui, collection: &mut Collection, around: &mut
     let Some(mut playlist) = collection.new_playlist.take() else {
         let (area, response) = row(ui, "new", "New", 0.0, around);
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New"));
+        let response = response.on_hover_text("New playlist or folder");
         let color = ui.visuals().weak_text_color();
         icons::paint(ui.painter(), Icon::Plus, area, 12.0, color);
         Popup::menu(&response).show(|ui| {

@@ -10,8 +10,8 @@ way of that are left out.
 
 | | |
 | --- | --- |
-| ![Lyrics that follow the song](docs/screenshots/lyrics.png) | ![The queue](docs/screenshots/queue.png) |
-| ![An album in the light theme](docs/screenshots/light.png) | ![A playlist in the Catppuccin theme](docs/screenshots/catppuccin.png) |
+| ![Home as a board, in the Catppuccin theme](docs/screenshots/home.png) | ![Lyrics that follow the song](docs/screenshots/lyrics.png) |
+| ![The queue](docs/screenshots/queue.png) | ![An album in the light theme](docs/screenshots/light.png) |
 
 <sub>The music in the screenshots is made up.</sub>
 
@@ -22,12 +22,13 @@ way of that are left out.
 - **Home**: your own page of albums, artists, songs, playlists, podcasts and recents
 - **Star ratings**: half stars, sortable
 - **Playlists**: create, delete, drag songs in
-- **Folders** for playlists
+- **Folders** for playlists, brought over from Spotify
 - **Favourites**: songs, albums and podcasts
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts
 
-Home, ratings and folders stay on your computer.
+Folders come over from Spotify once. What you change in them stays on your computer,
+as do Home and ratings.
 
 ### Playback
 
