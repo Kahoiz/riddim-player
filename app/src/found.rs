@@ -1,6 +1,6 @@
 //! Artists, albums, playlists and podcasts next to the songs of a search.
 
-use eframe::egui::{Id, Rect, RichText, Sense, TextureId, Ui, Vec2, pos2, vec2};
+use eframe::egui::{CornerRadius, Id, Rect, RichText, Sense, TextureId, Ui, Vec2, pos2, vec2};
 
 use crate::{
     add_to_home,
@@ -149,7 +149,7 @@ fn entry_at(
     paint_cover(ui, entry.cover.and_then(cover), picture);
     let text = Rect::from_min_max(pos2(picture.right() + 8.0, inside.top()), inside.max);
     two_lines(ui, text, entry.name, entry.below);
-    let plays = play_button::over_cover(ui, &response, picture);
+    let plays = play_button::over_cover(ui, &response, picture, CornerRadius::ZERO);
     let item = &entry.item;
     response.context_menu(|ui| add_to_home::menu(ui, item.kind(), || vec![item.clone()]));
     let list = || List {

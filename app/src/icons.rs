@@ -48,6 +48,8 @@ pub enum Icon {
     Minimize,
     /// To make the window as large as the screen, or as it was before.
     Window(bool),
+    /// To make a thing smaller, or larger.
+    Resize(bool),
 }
 
 /// Draws `icon` in the middle of `area`, `size` points high.
@@ -129,6 +131,7 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
             canvas.line(&[(-0.75, -0.75), (0.75, 0.75)]);
             canvas.line(&[(-0.75, 0.75), (0.75, -0.75)]);
         }
+        Icon::Resize(is_large) => canvas.arrows_across(is_large),
         Icon::Minimize => canvas.line(&[(-0.85, 0.0), (0.85, 0.0)]),
         Icon::Window(is_maximized) => {
             let (left, top) = if is_maximized {
@@ -202,10 +205,12 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
     }
 }
 
+pub const TILE_CORNERS: CornerRadius = CornerRadius::same(3);
+
 /// Stands for the liked songs, which have no cover.
 pub fn paint_heart_tile(ui: &Ui, area: Rect, size: f32) {
     let tile = accent(ui).gamma_multiply(0.2);
-    ui.painter().rect_filled(area, CornerRadius::same(3), tile);
+    ui.painter().rect_filled(area, TILE_CORNERS, tile);
     paint(ui.painter(), Icon::Heart(true), area, size, accent(ui));
 }
 
@@ -250,6 +255,23 @@ impl Canvas<'_> {
     fn arrow(&self, (x, y): (f32, f32), direction: f32) {
         let back = x - 0.45 * direction;
         self.polygon(&[(x, y), (back, y + 0.35), (back, y - 0.35)], 0.05);
+    }
+
+    /// Two of them, to the corners or to the middle.
+    fn arrows_across(&self, is_inwards: bool) {
+        const OUTER: f32 = 0.85;
+        const INNER: f32 = 0.15;
+        const HEAD: f32 = 0.55;
+        let (tip, end, head) = if is_inwards {
+            (INNER, OUTER, HEAD)
+        } else {
+            (OUTER, INNER, -HEAD)
+        };
+        for side in [1.0, -1.0] {
+            let at = |across: f32, up: f32| (side * across, -side * up);
+            self.line(&[at(end, end), at(tip, tip)]);
+            self.line(&[at(tip + head, tip), at(tip, tip), at(tip, tip + head)]);
+        }
     }
 
     fn loop_around(&self) {
@@ -469,6 +491,18 @@ fn colored_button(ui: &mut Ui, icon: Icon, size: f32, name: &str, color: Color32
     };
     paint(ui.painter(), icon, response.rect, size, color);
     response
+}
+
+/// Without room around it, for the corner of a picture.
+pub fn small_button(ui: &mut Ui, icon: Icon, size: f32, name: &str) -> bool {
+    let response = target(ui, ui.available_size(), name);
+    let color = if response.hovered() {
+        accent(ui)
+    } else {
+        ui.visuals().strong_text_color()
+    };
+    paint(ui.painter(), icon, response.rect, size, color);
+    pressed(ui, &response)
 }
 
 /// The one button that stands out: a disc in the colour of titles. True when pressed.

@@ -15,13 +15,13 @@ const RADIUS: f32 = 20.0;
 const MARGIN: f32 = 8.0;
 const SHADE: Color32 = Color32::from_black_alpha(150);
 
-/// The whole of a small cover.
-pub fn over_cover(ui: &Ui, response: &Response, cover: Rect) -> bool {
+/// The whole of a small cover, whose corners are as round as `corners`.
+pub fn over_cover(ui: &Ui, response: &Response, cover: Rect, corners: CornerRadius) -> bool {
     if !is_pointed_at(ui, response, cover) {
         return false;
     }
     let painter = ui.painter();
-    painter.rect_filled(cover, CornerRadius::same(3), SHADE);
+    painter.rect_filled(cover, corners, SHADE);
     paint_sign(ui, cover, cover.width() * 0.42, Color32::WHITE);
     true
 }

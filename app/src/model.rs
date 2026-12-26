@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::spotify::is_episode;
+
 /// Stands in for a playlist URI: Spotify keeps liked songs in the collection.
 pub const LIKED_SONGS: &str = "liked-songs";
 
@@ -214,13 +216,16 @@ impl Track {
     }
 
     /// A copy, with what only the player knows. The length of an episode depends
-    /// on the adverts in it.
+    /// on the adverts in it, while that of a song leaves out the crossfade at times.
     pub fn as_played(&self, played: Self) -> Self {
+        let is_song = !is_episode(&self.uri);
+        let is_known = played.duration_ms == 0 || (is_song && self.duration_ms > 0);
         Self {
             links: self.links.clone().or(played.links),
-            duration_ms: match played.duration_ms {
-                0 => self.duration_ms,
-                known => known,
+            duration_ms: if is_known {
+                self.duration_ms
+            } else {
+                played.duration_ms
             },
             ..self.clone()
         }
@@ -232,4 +237,25 @@ impl Track {
 pub struct Links {
     pub artists: Vec<List>,
     pub album: List,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_song_keeps_its_length_when_the_player_leaves_out_the_crossfade() {
+        let lasts = |uri: &str, known: u64, played: u64| {
+            let track = |duration_ms: u64| Track {
+                uri: uri.into(),
+                duration_ms,
+                ..Track::default()
+            };
+            track(known).as_played(track(played)).duration_ms
+        };
+        assert_eq!(lasts("spotify:track:a", 275_932, 270_932), 275_932);
+        assert_eq!(lasts("spotify:track:a", 0, 270_932), 270_932);
+        assert_eq!(lasts("spotify:episode:a", 900_000, 960_000), 960_000);
+        assert_eq!(lasts("spotify:episode:a", 900_000, 0), 900_000);
+    }
 }

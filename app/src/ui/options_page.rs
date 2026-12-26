@@ -3,12 +3,13 @@
 
 use eframe::egui::{
     Align, Align2, ComboBox, Context, FontId, Key, Label, Layout, RichText, ScrollArea, Sense,
-    TextEdit, Ui, ViewportCommand, vec2,
+    TextEdit, Ui, UiBuilder, ViewportCommand, vec2,
 };
 
-use super::{App, Page, SMALLEST_WINDOW, header};
+use super::{App, SMALLEST_WINDOW, drawer::Contents, header};
 use crate::{
     color_picker::{self, own_swatch, swatch},
+    crossfade::Crossfade,
     home::{self, Background, HomeOptions},
     icons::{self, Icon},
     settings::{self, Settings},
@@ -29,17 +30,22 @@ const OPTION_HEIGHT: f32 = 34.0;
 const SECTION_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 18.0;
 const FACT_HEIGHT: f32 = 24.0;
-const DEVICE_WIDTH: f32 = 320.0;
+const DEVICE_WIDTH: f32 = 300.0;
 const PRESET_WIDTH: f32 = 160.0;
 /// All of them, without scrolling.
 const THEMES_HEIGHT: f32 = 400.0;
+const CROSSFADES_HEIGHT: f32 = 400.0;
 /// Two rows of them, if there is room.
 const SAMPLES_IN_ROW: usize = 8;
 pub(super) const RECORDING_SETTINGS: &str =
     "System Settings > Privacy & Security > Screen & System Audio Recording.";
 /// Between the equalizer and the next option.
 const GRAPH_GAP: f32 = 12.0;
-const KEY_WIDTH: f32 = 300.0;
+const KEY_WIDTH: f32 = 240.0;
+/// The button beside it, and the room around them.
+const SAVE_WIDTH: f32 = 80.0;
+/// All colors of a vinyl fit in one row.
+const SWATCH_GAP: f32 = 1.0;
 /// Stands for the key, which Riddim does not know.
 const SAVED_KEY: &str = "••••••••••••••••";
 const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
@@ -54,18 +60,57 @@ const SIZES: [(f32, &str); 6] = [
     (1.5, "150%"),
 ];
 /// What a name does not tell, for the pointer on it.
-const EXPLAINED: [(&str, &str); 11] = [
-    ("Accent", "Color of what is on or playing"),
-    ("Song list", "Compact leaves out the covers"),
-    ("Picture", "In the middle of the record"),
-    ("Pickup", "Follows the song across the record"),
-    ("Random per album", "Another record for each album"),
-    ("Random per playlist", "Another record for each playlist"),
-    ("Discord status", "Shows others what you play"),
-    ("Background", "Behind each module"),
-    ("Even out volume", "Songs play about equally loud"),
-    ("Exclusive sound", "Only Riddim uses the sound device"),
-    ("Song cache", "Played songs kept on this computer"),
+pub(super) const EXPLAINED: [(&str, &str); 17] = [
+    ("Accent color", "Marks what is selected or playing"),
+    ("Song list", "Compact fits more songs, without covers"),
+    ("Label", "The picture in the middle of the record"),
+    ("Tonearm", "Moves across the record as the song plays"),
+    (
+        "Flip and swap",
+        "Flips the record between songs, or swaps it for another album",
+    ),
+    (
+        "Random per album",
+        "Each album gets its own color and finish",
+    ),
+    (
+        "Random per playlist",
+        "Each playlist gets its own color and finish",
+    ),
+    ("Zoom", "The size of everything in the window"),
+    (
+        "Double-click plays",
+        "What starts playing when you double-click it",
+    ),
+    (
+        "Discord status",
+        "Shows the song you play on your Discord profile",
+    ),
+    (
+        "Open at startup",
+        "Starts Riddim when you sign in to your computer",
+    ),
+    (
+        "Layout",
+        "Shelves are rows that scroll sideways. A board is a grid you arrange yourself.",
+    ),
+    ("Background", "What is behind the modules on Home"),
+    (
+        "Crossfade",
+        "How long songs overlap. Spotify's own apps use the same setting.",
+    ),
+    (
+        "Volume leveling",
+        "Plays every song at about the same volume",
+    ),
+    (
+        "Exclusive mode",
+        "Keeps other apps from using the output device",
+    ),
+    (
+        "Cache size",
+        "Space for songs kept on your computer after you play them",
+    ),
 ];
 
 /// The API key of Soloist, until it is saved.
@@ -87,25 +132,26 @@ enum KeyState {
 }
 
 impl App {
-    /// Opens the page and closes it again.
+    /// Opens the options and closes them again.
     pub(super) fn options_button(&mut self, ui: &mut Ui) {
-        let is_open = matches!(self.page, Page::Options);
+        let is_open = self.drawer.shows(Contents::Options);
         if !icons::toggle(ui, Icon::Gear, 16.0, "Options", is_open) {
             return;
         }
         if is_open {
-            self.go_back();
+            self.drawer.close();
             return;
         }
         if self.account.is_none() || self.soloist_version.is_none() {
             self.request(Request::About);
         }
         self.request(Request::SoundDevices);
-        self.open_from_here(Page::Options);
+        self.request(Request::Crossfade);
+        self.drawer.open(Contents::Options);
     }
 
-    pub(super) fn options_page(&mut self, ui: &mut Ui) {
-        header::name_row(ui, self.name_ends_at, |ui| header::name(ui, "Options"));
+    pub(super) fn options_page(&mut self, ui: &mut Ui, name_ends_at: f32) {
+        header::name_row(ui, name_ends_at, |ui| header::name(ui, "Options"));
         self.problems(ui);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             self.options(ui);
@@ -116,11 +162,12 @@ impl App {
 
     fn options(&mut self, ui: &mut Ui) {
         let mut chosen = self.settings.clone();
-        section(ui, "Visuals");
+        section(ui, "Appearance");
         visuals(ui, &mut chosen);
         section(ui, "Vinyl");
-        vinyl(ui, &mut chosen);
-        section(ui, "Usability");
+        let overlaps_long = self.crossfade.is_some_and(Crossfade::is_long);
+        vinyl(ui, &mut chosen, overlaps_long);
+        section(ui, "General");
         usability(ui, &mut chosen);
         section(ui, "Home");
         home(ui, &mut chosen.home);
@@ -129,6 +176,7 @@ impl App {
             let is_exclusive = self.sound_in_use.exclusive;
             equalizer(ui, &mut chosen.tone, is_exclusive, self.equalizer_is_deaf);
         }
+        self.crossfade_choice(ui);
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
         self.api_key(ui);
@@ -153,6 +201,32 @@ impl App {
         }
     }
 
+    fn crossfade_choice(&mut self, ui: &mut Ui) {
+        let shown = self.crossfade;
+        let name = shown.map_or("Unknown".to_owned(), Crossfade::name);
+        let mut chosen = shown;
+        ui.add_enabled_ui(shown.is_some(), |ui| {
+            row(ui, OPTION_HEIGHT, "Crossfade", |ui| {
+                ComboBox::from_id_salt("crossfade")
+                    .selected_text(name)
+                    .width(PRESET_WIDTH)
+                    .height(CROSSFADES_HEIGHT)
+                    .show_ui(ui, |ui| {
+                        for crossfade in Crossfade::all() {
+                            let name = crossfade.name();
+                            ui.selectable_value(&mut chosen, Some(crossfade), name);
+                        }
+                    });
+            });
+        });
+        if chosen != shown
+            && let Some(crossfade) = chosen
+        {
+            self.crossfade = chosen;
+            self.request(Request::SetCrossfade(crossfade));
+        }
+    }
+
     fn sound_options(&mut self, ui: &mut Ui, chosen: &mut Sound) {
         let levels = [
             (Some(Normalization::Off), "Off"),
@@ -160,9 +234,9 @@ impl App {
             (Some(Normalization::Normal), "Normal"),
             (Some(Normalization::Loud), "Loud"),
         ];
-        choice(ui, "Even out volume", &mut chosen.normalization, &levels);
+        choice(ui, "Volume leveling", &mut chosen.normalization, &levels);
         device_choice(ui, &mut chosen.device, &self.sound_devices);
-        on_or_off(ui, "Exclusive sound", &mut chosen.exclusive);
+        on_or_off(ui, "Exclusive mode", &mut chosen.exclusive);
         if chosen.exclusive {
             hint(ui, "Other apps may be silent while Riddim plays.");
         }
@@ -187,7 +261,7 @@ impl App {
         ui.add_enabled_ui(!chosen.is_unlimited, |ui| {
             self.song_cache_limit(ui, &mut chosen.limit);
         });
-        on_or_off(ui, "No limit", &mut chosen.is_unlimited);
+        on_or_off(ui, "Unlimited cache", &mut chosen.is_unlimited);
         if *chosen == self.settings.song_cache {
             return;
         }
@@ -207,7 +281,7 @@ impl App {
         } else {
             chosen.gigabytes().to_string()
         };
-        let field = row(ui, OPTION_HEIGHT, "Song cache", |ui| {
+        let field = row(ui, OPTION_HEIGHT, "Cache size", |ui| {
             let field = ui.add(
                 TextEdit::singleline(&mut text)
                     .margin(vec2(10.0, 5.0))
@@ -237,7 +311,7 @@ impl App {
                     // One more, so that a key that is too long is not cut short.
                     .char_limit(LONGEST_KEY + 1)
                     .margin(vec2(10.0, 5.0))
-                    .desired_width(KEY_WIDTH),
+                    .desired_width(KEY_WIDTH.min(ui.available_width() - SAVE_WIDTH)),
             );
             if field.changed() {
                 self.typed_key.state = KeyState::Typed;
@@ -255,11 +329,13 @@ impl App {
                 row(ui, FACT_HEIGHT, "", |ui| {
                     ui.add_space(ui.spacing().button_padding.x);
                     ui.hyperlink_to("Get one from Spotify", KEY_PAGE);
-                    ui.weak("Do not share it.");
+                    ui.weak("Keep it to yourself.");
                 });
                 return;
             }
-            KeyState::Odd => "That is not a key. A key has no spaces or special letters.".into(),
+            KeyState::Odd => {
+                "This does not look like a key. Check that you copied all of it.".into()
+            }
             KeyState::Saving => "Saving…".into(),
         };
         hint(ui, state);
@@ -312,7 +388,7 @@ impl App {
 
     fn about(&self, ui: &mut Ui) {
         fact(ui, "Riddim", env!("CARGO_PKG_VERSION"));
-        fact(ui, "Files", &self.store.root().display().to_string());
+        fact(ui, "Data folder", &self.store.root().display().to_string());
         // The rest comes later, and must not move what is there.
         if let Some(version) = &self.soloist_version {
             fact(ui, "Soloist", version);
@@ -359,7 +435,7 @@ fn visuals(ui: &mut Ui, chosen: &mut Settings) {
                 }
             });
     });
-    row(ui, OPTION_HEIGHT, "Accent", |ui| {
+    row(ui, OPTION_HEIGHT, "Accent color", |ui| {
         accents(ui, &mut chosen.accent);
     });
     let songs = [(false, "Normal"), (true, "Compact")];
@@ -394,22 +470,30 @@ fn home(ui: &mut Ui, chosen: &mut HomeOptions) {
     });
 }
 
-fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
+fn vinyl(ui: &mut Ui, chosen: &mut Settings, overlaps_long: bool) {
     let places = [
         (Place::Player, "Player"),
         (Place::Sidebar, "Sidebar"),
         (Place::Off, "Off"),
     ];
-    choice(ui, "Place", &mut chosen.record, &places);
+    choice(ui, "Position", &mut chosen.record, &places);
     if chosen.record == Place::Off {
         return;
     }
     let pictures = [
-        (LabelPicture::Album, "Album"),
-        (LabelPicture::Playlist, "Playlist"),
+        (LabelPicture::Album, "Album cover"),
+        (LabelPicture::Playlist, "Playlist cover"),
     ];
-    choice(ui, "Picture", &mut chosen.label, &pictures);
-    on_or_off(ui, "Pickup", &mut chosen.shows_pickup);
+    choice(ui, "Label", &mut chosen.label, &pictures);
+    on_or_off(ui, "Tonearm", &mut chosen.shows_pickup);
+    row(ui, OPTION_HEIGHT, "Flip and swap", |ui| {
+        ui.add_enabled_ui(overlaps_long, |ui| {
+            switch::show(ui, "Flip and swap", &mut chosen.changes_record);
+        });
+    });
+    if !overlaps_long {
+        hint(ui, "Needs a crossfade of 5 seconds or more.");
+    }
     let random = match chosen.label {
         LabelPicture::Album => "Random per album",
         LabelPicture::Playlist => "Random per playlist",
@@ -449,6 +533,7 @@ fn finishes(ui: &mut Ui, look: &mut Look) {
 fn vinyl_color(ui: &mut Ui, name: &str, chosen: &mut VinylColor) {
     row(ui, OPTION_HEIGHT, name, |ui| {
         ui.add_space(ui.spacing().button_padding.x);
+        ui.spacing_mut().item_spacing.x = SWATCH_GAP;
         for color in VinylColor::ALL {
             if swatch(ui, color.name(), color.color(), *chosen == color) {
                 *chosen = color;
@@ -472,14 +557,14 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
         sizes.push((chosen.size, &size));
         sizes.sort_by(|one, other| one.0.total_cmp(&other.0));
     }
-    choice(ui, "Size", &mut chosen.size, &sizes);
-    let played = [(false, "Songs"), (true, "Songs and lists")];
+    choice(ui, "Zoom", &mut chosen.size, &sizes);
+    let played = [(false, "Songs"), (true, "Songs, albums and playlists")];
     let plays_lists = &mut chosen.double_click_plays_lists;
-    choice(ui, "Double click plays", plays_lists, &played);
+    choice(ui, "Double-click plays", plays_lists, &played);
     if chosen.double_click_plays_lists {
         hint(
             ui,
-            "Lists open a moment later, as a second click may follow.",
+            "Opening one takes a moment longer, as Riddim waits for a second click.",
         );
     }
     on_or_off(ui, "Discord status", &mut chosen.shows_in_discord);
@@ -491,12 +576,11 @@ fn equalizer(ui: &mut Ui, chosen: &mut Tone, is_exclusive: bool, is_deaf: bool) 
     ui.add_enabled_ui(!is_exclusive, |ui| {
         preset_choice(ui, chosen);
         row(ui, tone_graph::HEIGHT, "", |ui| {
-            ui.add_space(ui.spacing().button_padding.x);
-            tone_graph::show(ui, chosen);
+            below_names(ui, |ui| tone_graph::show(ui, chosen));
         });
     });
     if is_exclusive {
-        hint(ui, "Not with exclusive sound.");
+        hint(ui, "Not available in exclusive mode.");
     } else if is_deaf && !chosen.is_flat() {
         hint(
             ui,
@@ -537,11 +621,11 @@ fn on_or_off(ui: &mut Ui, name: &str, chosen: &mut bool) {
 }
 
 fn device_choice(ui: &mut Ui, chosen: &mut Option<Device>, devices: &[Device]) {
-    row(ui, OPTION_HEIGHT, "Sound device", |ui| {
+    row(ui, OPTION_HEIGHT, "Output device", |ui| {
         let name = chosen.as_ref().map(|device| device.name.clone());
         ComboBox::from_id_salt("sound device")
             .selected_text(name.unwrap_or_else(|| SYSTEM_DEVICE.to_owned()))
-            .width(DEVICE_WIDTH)
+            .width(DEVICE_WIDTH.min(ui.available_width()))
             .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(chosen, None, SYSTEM_DEVICE);
@@ -554,9 +638,18 @@ fn device_choice(ui: &mut Ui, chosen: &mut Option<Device>, devices: &[Device]) {
 
 fn hint(ui: &mut Ui, text: impl Into<RichText>) {
     row(ui, FACT_HEIGHT, "", |ui| {
-        ui.add_space(ui.spacing().button_padding.x);
-        ui.weak(text);
+        below_names(ui, |ui| {
+            ui.add(Label::new(text.into().weak()).wrap());
+        });
     });
+}
+
+/// All of it starts below the names on the buttons, also when it wraps.
+fn below_names(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let space = ui.available_rect_before_wrap();
+    let inside = space.with_min_x(space.left() + ui.spacing().button_padding.x);
+    let layout = Layout::top_down(Align::Min);
+    ui.scope_builder(UiBuilder::new().max_rect(inside).layout(layout), content);
 }
 
 fn accents(ui: &mut Ui, chosen: &mut Accent) {
@@ -564,6 +657,7 @@ fn accents(ui: &mut Ui, chosen: &mut Accent) {
     if pressed(ui, &own) {
         *chosen = Accent::OfTheme;
     }
+    ui.spacing_mut().item_spacing.x = SWATCH_GAP;
     for accent in Accent::ALL {
         let Some(color) = accent.color(ui.visuals().dark_mode) else {
             continue;
@@ -605,7 +699,10 @@ fn row<Answer>(
                 label.on_hover_text(*explanation);
             }
         });
-        content(ui)
+        // In a narrow drawer.
+        let wrapped = Layout::left_to_right(Align::Center).with_main_wrap(true);
+        let size = vec2(ui.available_width(), height);
+        ui.allocate_ui_with_layout(size, wrapped, content).inner
     })
     .inner
 }

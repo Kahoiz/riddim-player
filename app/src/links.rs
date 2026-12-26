@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use crate::{
     model::{List, Track},
-    widgets::{one_line, title_line},
+    widgets::{TITLE_SIZE, one_line, title_line},
 };
 
 /// Below a title.
@@ -33,6 +33,42 @@ pub fn title_and_artists(
     highlighted: bool,
 ) -> Option<Pointed> {
     title_line(ui, title_area, &track.title, highlighted);
+    artists(ui, id, artists_area, artists_size, track, shown)
+}
+
+/// The name of the song that plays, which leads to its album.
+pub fn title(ui: &mut Ui, id: Id, area: Rect, track: &Track, shown: &str) -> Option<Pointed> {
+    let album = track.links.as_ref().map(|links| &links.album);
+    let leads_away = |album: &&List| !album.uri.is_empty() && album.uri != shown;
+    let Some(album) = album.filter(leads_away) else {
+        title_line(ui, area, &track.title, false);
+        return None;
+    };
+    let name = lay_out(ui, area, area.left(), &track.title, TITLE_SIZE);
+    let response = link(
+        ui,
+        id.with("title"),
+        &name,
+        ui.visuals().strong_text_color(),
+    );
+    response.contains_pointer().then(|| Pointed {
+        leads_to: album.clone(),
+        response: if name.galley.elided {
+            response.on_hover_text(&track.title)
+        } else {
+            response
+        },
+    })
+}
+
+pub fn artists(
+    ui: &mut Ui,
+    id: Id,
+    artists_area: Rect,
+    artists_size: f32,
+    track: &Track,
+    shown: &str,
+) -> Option<Pointed> {
     let Some(links) = &track.links else {
         let names = RichText::new(&track.artists).size(artists_size).weak();
         one_line(ui, artists_area, names);
@@ -83,7 +119,7 @@ pub fn names(
         if list.uri.is_empty() || list.uri == shown {
             paint(ui, &name, ui.visuals().weak_text_color());
         } else {
-            let response = link(ui, id.with(index), &name);
+            let response = link(ui, id.with(index), &name, ui.visuals().weak_text_color());
             if response.contains_pointer() {
                 pointed = Some(Pointed {
                     leads_to: list.clone(),
@@ -113,13 +149,13 @@ fn paint(ui: &Ui, text: &Text, color: Color32) {
 }
 
 /// Lies on top of the row, which still takes drags that start on the name.
-fn link(ui: &Ui, id: Id, name: &Text) -> Response {
+fn link(ui: &Ui, id: Id, name: &Text, color: Color32) -> Response {
     let response = ui
         .interact(name.place, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name.galley.text()));
     if !response.hovered() {
-        paint(ui, name, ui.visuals().weak_text_color());
+        paint(ui, name, color);
         return response;
     }
     let color = ui.visuals().strong_text_color();

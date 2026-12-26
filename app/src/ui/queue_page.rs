@@ -1,10 +1,12 @@
-//! The page that shows what plays now and after it.
+//! What plays now and after it.
 
 use eframe::egui::{
     Align2, Context, FontId, Id, Rect, ScrollArea, Sense, Ui, UiBuilder, Vec2, vec2,
 };
 
-use super::{App, Page, RowLook, SongClick, SongRow, cover, header, song_menu, song_row};
+use super::{
+    App, RowLook, SongClick, SongRow, cover, drawer::Contents, header, song_menu, song_row,
+};
 use crate::{
     collection::{DraggedSong, QUEUE, Side, held_beside, paint_drop_target, paint_empty_slot},
     icons::{self, Icon},
@@ -36,7 +38,7 @@ enum Row {
 impl App {
     /// Opens the queue and closes it again. Takes songs dropped on it.
     pub(super) fn queue_button(&mut self, ui: &mut Ui) {
-        let is_open = matches!(self.page, Page::Queue);
+        let is_open = self.drawer.shows(Contents::Queue);
         let is_lit = is_open || is_song_dragged(ui);
         let response = icons::toggle_response(ui, Icon::Queue, 16.0, "Queue", is_lit);
         self.queue_badge(ui, response.rect);
@@ -53,9 +55,9 @@ impl App {
             return;
         }
         if is_open {
-            self.go_back();
+            self.drawer.close();
         } else {
-            self.open_from_here(Page::Queue);
+            self.drawer.open(Contents::Queue);
         }
     }
 
@@ -85,8 +87,8 @@ impl App {
         );
     }
 
-    pub(super) fn queue_page(&mut self, ui: &mut Ui) {
-        header::name_row(ui, self.name_ends_at, |ui| {
+    pub(super) fn queue_page(&mut self, ui: &mut Ui, name_ends_at: f32) {
+        header::name_row(ui, name_ends_at, |ui| {
             header::name(ui, "Queue");
             if !self.up_next.queued.is_empty() && icons::button(ui, Icon::Bin, 13.0, "Clear") {
                 self.command(Command::ClearQueue);
@@ -221,7 +223,7 @@ impl App {
                 },
             });
         }
-        if response.double_clicked() && !is_on_button && !self.is_page_new(ui) {
+        if response.double_clicked() && !is_on_button {
             click = Some(SongClick::Play);
         }
         response.context_menu(|ui| {

@@ -61,7 +61,7 @@ impl Accent {
             Self::Pink => "Pink",
             Self::Orange => "Orange",
             Self::Green => "Green",
-            Self::Own(_) => "Any color",
+            Self::Own(_) => "Custom color",
         }
     }
 

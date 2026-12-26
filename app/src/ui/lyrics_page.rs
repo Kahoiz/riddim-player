@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    Align, CursorIcon, FontId, Id, Label, Rect, RichText, Role, ScrollArea, Sense, Ui, WidgetInfo,
+    Align, Color32, CursorIcon, FontId, Id, Label, Mesh, Pos2, Rect, RichText, Role, ScrollArea,
+    Sense, Ui, WidgetInfo, emath::TSTransform, epaint::TextShape, lerp, pos2,
     style::ScrollAnimation, vec2,
 };
 
@@ -19,7 +20,14 @@ use crate::{
 };
 
 const LINE_SIZE: f32 = 22.0;
-const LINE_GAP: f32 = 14.0;
+/// Of the line that is sung.
+const SUNG_SIZE: f32 = 30.0;
+/// Every line has the room of a sung one, so that nothing moves as they grow.
+const LINE_GAP: f32 = 8.0;
+/// How well the lines can be seen, by how far they are from the sung one.
+const FADED: [f32; 4] = [1.0, 0.95, 0.8, 0.65];
+/// How much of the cover's color is at the top of the page.
+const COVER_SHARE: f32 = 0.35;
 const MARGIN: f32 = 6.0;
 /// How long the page stays where the user has scrolled to.
 const LEFT_ALONE_FOR: Duration = Duration::from_secs(4);
@@ -86,6 +94,28 @@ impl App {
             self.seek(start);
         }
     }
+
+    /// Behind the whole page, where it fades out towards the bottom.
+    pub(super) fn color_from_cover(&self, ui: &Ui) {
+        let cover = self
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.track.cover.as_ref());
+        let Some((cover, color)) = cover.and_then(|id| Some((id, self.covers.color(id)?))) else {
+            return;
+        };
+        let shown = motion::fade_in(ui.ctx(), Id::unique(("behind lyrics", cover)));
+        let color = color.gamma_multiply(COVER_SHARE * shown);
+        let page = ui.clip_rect();
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(page.left_top(), color);
+        mesh.colored_vertex(page.right_top(), color);
+        mesh.colored_vertex(page.left_bottom(), Color32::TRANSPARENT);
+        mesh.colored_vertex(page.right_bottom(), Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 2, 3);
+        ui.painter().add(mesh);
+    }
 }
 
 impl LyricsPage {
@@ -139,7 +169,13 @@ impl LyricsPage {
             .is_none_or(|at| clock.playing && at.elapsed() > LEFT_ALONE_FOR);
         let current = lyrics.line_at(position);
         let target = current.unwrap_or_default();
+        let is_read_ahead = !may_follow;
+        let sung = Id::unique(("sung line", &self.song));
+        let pace = ui.style().animation_time;
+        let sung = ui.ctx().animate_value_with_time(sung, target as f32, pace);
         let mut clicked = None;
+        // It would hide the color of the cover.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
         ScrollArea::vertical()
             .id_salt(("lyrics", &self.song))
             .auto_shrink(false)
@@ -150,6 +186,11 @@ impl LyricsPage {
                     let look = Look {
                         is_timed: lyrics.is_timed,
                         is_current: current == Some(index),
+                        strength: if is_read_ahead {
+                            1.0
+                        } else {
+                            strength((index as f32 - sung).abs())
+                        },
                     };
                     let (area, is_clicked) = show_line(ui, id, line, look);
                     if is_clicked {
@@ -193,21 +234,47 @@ fn is_moved_by_user(ui: &Ui, page: Rect) -> bool {
 struct Look {
     is_timed: bool,
     is_current: bool,
+    strength: f32,
+}
+
+/// `distance` is in lines.
+fn strength(distance: f32) -> f32 {
+    let nearer = (distance as usize).min(FADED.len() - 1);
+    let farther = (nearer + 1).min(FADED.len() - 1);
+    lerp(FADED[nearer]..=FADED[farther], distance.fract())
 }
 
 /// Returns where it is, and whether it was clicked.
 fn show_line(ui: &mut Ui, id: Id, line: &Line, look: Look) -> (Rect, bool) {
     let lit = ui.ctx().animate_bool_responsive(id, look.is_current);
-    let font = FontId::proportional(LINE_SIZE);
     let width = ui.available_width() - 2.0 * MARGIN;
-    let words = line.words.clone();
-    let galley = ui.fonts_mut(|fonts| fonts.layout_delayed_color(words, font, width));
-    let size = vec2(ui.available_width(), galley.size().y);
+    let lay_out = |size: f32| {
+        let (words, font) = (line.words.clone(), FontId::proportional(size));
+        // Broken at the same words in both sizes.
+        let width = width * size / SUNG_SIZE;
+        ui.fonts_mut(|fonts| fonts.layout_delayed_color(words, font, width))
+    };
+    let is_idle = lit == 0.0;
+    let galley = lay_out(if is_idle { LINE_SIZE } else { SUNG_SIZE });
+    let height = if is_idle {
+        galley.size().y * SUNG_SIZE / LINE_SIZE
+    } else {
+        galley.size().y
+    };
+    let size = vec2(ui.available_width(), height);
     let (_, area) = ui.allocate_space(size);
     if !ui.is_rect_visible(area) {
         return (area, false);
     }
-    let place = area.min + vec2(MARGIN, 0.0);
+    // Between both sizes the large words are drawn smaller, as letters in every
+    // size on the way would fill the memory.
+    let scale = if is_idle {
+        1.0
+    } else {
+        lerp(LINE_SIZE / SUNG_SIZE..=1.0, lit)
+    };
+    let top = area.center().y - scale * galley.size().y / 2.0;
+    let place = pos2(area.left() + MARGIN, top);
     if !look.is_timed {
         let color = ui.visuals().text_color();
         ui.painter().galley(place, galley, color);
@@ -219,10 +286,12 @@ fn show_line(ui: &mut Ui, id: Id, line: &Line, look: Look) -> (Rect, bool) {
     let idle = if response.hovered() {
         ui.visuals().strong_text_color()
     } else {
-        ui.visuals().weak_text_color()
+        ui.visuals().text_color().gamma_multiply(look.strength)
     };
     let color = idle.lerp_to_gamma(accent(ui), lit);
-    ui.painter().galley(place, galley, color);
+    let mut words = TextShape::new(Pos2::ZERO, galley, color);
+    words.transform(TSTransform::new(place.to_vec2(), scale));
+    ui.painter().add(words);
     let is_clicked = pressed(ui, &response);
     response.on_hover_cursor(CursorIcon::PointingHand);
     (area, is_clicked)

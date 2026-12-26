@@ -7,6 +7,7 @@ mod banner;
 mod collection;
 mod color_picker;
 mod covers;
+mod crossfade;
 mod discord;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
@@ -23,6 +24,8 @@ mod liking;
 mod links;
 mod lyrics;
 mod media_keys;
+#[cfg(windows)]
+mod memory;
 mod model;
 mod motion;
 #[cfg(any(windows, test))]
@@ -34,6 +37,7 @@ mod process_group;
 mod queue;
 mod ratings;
 mod rgb;
+mod rootlist;
 mod search;
 mod selection;
 mod settings;
@@ -84,6 +88,9 @@ fn main() -> Result<()> {
     if let Some(drawing) = env::args().nth(1) {
         return smoothness::run(&drawing, store);
     }
+
+    #[cfg(windows)]
+    memory::give_back_after_start();
 
     let window = WindowSize::saved_in(&store);
     let options = eframe::NativeOptions {

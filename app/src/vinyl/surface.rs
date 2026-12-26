@@ -78,7 +78,7 @@ impl VinylColor {
             Self::Gold => "Gold",
             Self::Silver => "Silver",
             Self::Neon => "Neon",
-            Self::Own(_) => "Any color",
+            Self::Own(_) => "Custom color",
         }
     }
 

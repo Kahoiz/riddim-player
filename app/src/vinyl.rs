@@ -1,22 +1,27 @@
 //! The playing song as a record, with its cover or that of its playlist as the
 //! label.
 
+mod change;
 mod heart;
+mod metal;
 mod pattern;
 mod pickup;
+mod platter;
 mod surface;
 
 use std::{f32::consts::TAU, ops::Range, time::Duration};
 
 use eframe::egui::{
-    Color32, Context, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureFilter, TextureHandle,
-    TextureId, TextureOptions, Ui, Vec2, epaint::Vertex, pos2,
+    Color32, Context, Id, Mesh, Pos2, Rect, Shape, Stroke, TextureFilter, TextureHandle, TextureId,
+    TextureOptions, Ui, Vec2, epaint::Vertex, pos2,
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{model::Track, widgets::accent};
 
+pub use change::Change;
+use change::Disc;
 pub use pickup::Pickup;
 pub use surface::{Finish, Look, VinylColor};
 
@@ -86,11 +91,13 @@ pub enum LabelPicture {
     Playlist,
 }
 
-/// `None` is for a picture that is missing.
+/// `None` is for a picture that is missing. The others are kept as long as the
+/// record is drawn.
+#[derive(Clone)]
 pub enum Label {
-    Picture(Option<TextureId>),
+    Picture(Option<TextureHandle>),
     /// In the order they are read.
-    Collage([Option<TextureId>; 4]),
+    Collage([Option<TextureHandle>; 4]),
 }
 
 #[derive(Default)]
@@ -101,7 +108,26 @@ pub struct Vinyl {
     /// In the colour it was made for.
     heart: Option<(Color32, TextureHandle)>,
     rolled: Option<Rolled>,
+    /// What was drawn last.
+    shown: Option<Side>,
+    changing: Option<Changing>,
     pub pickup: Pickup,
+}
+
+/// Of a record, as it is seen from above.
+#[derive(Clone)]
+struct Side {
+    look: Look,
+    /// Kept as long as it is drawn.
+    surface: TextureHandle,
+    label: Label,
+}
+
+struct Changing {
+    change: Change,
+    from: Side,
+    /// In seconds.
+    until_landed: f32,
 }
 
 /// A random look, and what it was first for.
@@ -113,23 +139,82 @@ struct Rolled {
 }
 
 impl Vinyl {
-    pub fn show(&mut self, ui: &Ui, area: Rect, look: Look, label: &Label, playing: bool) {
+    /// From what is shown to what comes next. `false` if it is too early for
+    /// that, or too late to begin with it.
+    pub fn change(&mut self, change: Change, until_landed: f32) -> bool {
+        if let Some(changing) = &mut self.changing
+            && !Change::is_early(until_landed)
+        {
+            changing.until_landed = until_landed;
+            return true;
+        }
+        let from = self.shown.clone().filter(|_| Change::begins(until_landed));
+        self.changing = from.map(|from| Changing {
+            change,
+            from,
+            until_landed,
+        });
+        self.changing.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_changing(&self) -> bool {
+        self.changing.is_some()
+    }
+
+    pub fn end_change(&mut self) {
+        self.changing = None;
+    }
+
+    pub fn show(&mut self, ui: &Ui, area: Rect, look: Look, label: Label, playing: bool) {
+        let changing = self.changing.as_ref();
+        let pose = changing.map(|changing| changing.change.pose(changing.until_landed));
+        let is_in_place = changing.is_none_or(|changing| changing.until_landed <= 0.0);
+        let turns = playing && is_in_place;
         let speed =
             ui.ctx()
-                .animate_bool_with_time(Id::unique("vinyl"), playing, SECONDS_TO_FULL_SPEED);
+                .animate_bool_with_time(Id::unique("vinyl"), turns, SECONDS_TO_FULL_SPEED);
         // A frame after a long wait must not make the record jump.
         let elapsed = ui.input(|input| input.stable_dt).min(0.1);
         self.angle = (self.angle + speed * elapsed * TAU / SECONDS_PER_TURN) % TAU;
         if playing {
-            ui.ctx().request_repaint_after(FRAME);
+            // A change is too fast to leave out frames.
+            let wait = if is_in_place { FRAME } else { Duration::ZERO };
+            ui.ctx().request_repaint_after(wait);
         }
-        let surface = self.surface(ui, look);
-        let record = Record {
+        let side = Side {
+            look,
+            surface: self.surface(ui, look),
+            label,
+        };
+        let mut record = Record {
             center: area.center(),
             radius: area.size().min_elem() / 2.0,
             angle: self.angle,
         };
-        record.paint(ui.painter(), look, surface, label);
+        if let Some(pose) = pose {
+            let opacity = pose.opacity_below;
+            platter::paint(ui, record.center, record.radius, self.angle, opacity);
+        }
+        platter::paint_pin(ui, record.center, record.radius);
+        if let Some(pose) = pose {
+            // Out at the left edge of the window.
+            let way = area.right() - ui.clip_rect().left() + 0.2 * record.radius;
+            record.center = pose.center(record.center, record.radius, way);
+            pose.paint_shadow(ui.painter(), record.center, record.radius);
+            record.radius *= pose.growth();
+            let from = self.changing.as_ref().map(|changing| &changing.from);
+            let seen = from.filter(|_| !pose.is_next).unwrap_or(&side);
+            let disc = Disc {
+                center: record.center,
+                radius: record.radius,
+                edge: seen.look.color.color().blend(seen.look.groove(0.14)),
+            };
+            ui.painter().extend(pose.turned(record.shapes(seen), disc));
+        } else {
+            ui.painter().extend(record.shapes(&side));
+        }
+        self.shown = Some(side);
     }
 
     /// The same for every song on an album, until one from another album plays.
@@ -152,31 +237,29 @@ impl Vinyl {
     }
 
     /// For the label while Liked Songs plays.
-    pub fn heart(&mut self, ui: &Ui) -> TextureId {
+    pub fn heart(&mut self, ui: &Ui) -> TextureHandle {
         let color = accent(ui);
         if let Some((made_for, texture)) = &self.heart
             && *made_for == color
         {
-            return texture.id();
+            return texture.clone();
         }
         let texture = ui
             .ctx()
             .load_texture("vinyl heart", heart::image(color), SURFACE);
-        let id = texture.id();
-        self.heart = Some((color, texture));
-        id
+        self.heart = Some((color, texture.clone()));
+        texture
     }
 
-    fn surface(&mut self, ui: &Ui, look: Look) -> TextureId {
+    fn surface(&mut self, ui: &Ui, look: Look) -> TextureHandle {
         if let Some((made_for, texture)) = &self.surface
             && *made_for == look
         {
-            return texture.id();
+            return texture.clone();
         }
         let texture = ui.ctx().load_texture("vinyl", look.image(), SURFACE);
-        let id = texture.id();
-        self.surface = Some((look, texture));
-        id
+        self.surface = Some((look, texture.clone()));
+        texture
     }
 }
 
@@ -187,59 +270,64 @@ struct Record {
 }
 
 impl Record {
-    /// Nothing is painted in the hole, so what is behind the record shows.
-    fn paint(&self, painter: &Painter, look: Look, surface: TextureId, shown: &Label) {
+    /// There is nothing in the hole, so the pin behind the record shows.
+    fn shapes(&self, side: &Side) -> Vec<Shape> {
+        let look = side.look;
+        let mut shapes = Vec::new();
         // Its width is outside of its radius.
         let circle = |radius: f32, width: f32, color: Color32| {
-            painter.circle_stroke(self.center, radius, Stroke::new(width, color));
+            Shape::circle_stroke(self.center, radius, Stroke::new(width, color))
         };
         let edge = self.radius - 1.0;
         let label = LABEL * self.radius;
         let hole = HOLE * self.radius;
 
-        painter.add(self.ring((label, edge), edge, surface));
-        self.grooves(look, circle);
+        shapes.push(self.ring((label, edge), edge, side.surface.id()));
+        shapes.extend(self.grooves(look, circle));
         if look.shine() > 0 {
             for direction in [-0.8, -0.8 + TAU / 2.0] {
-                painter.add(self.shine(direction, look.shine()));
+                shapes.push(self.shine(direction, look.shine()));
             }
         }
-        let covers = match shown {
+        let covers = match &side.label {
             Label::Picture(cover) => std::slice::from_ref(cover),
             Label::Collage(covers) => covers.as_slice(),
         };
-        if covers.contains(&None) {
-            circle(hole, label - hole, NO_COVER);
+        if covers.iter().any(Option::is_none) {
+            shapes.push(circle(hole, label - hole, NO_COVER));
         }
-        match shown {
+        match &side.label {
             Label::Picture(Some(cover)) => {
-                painter.add(self.ring((hole, label), label, *cover));
+                shapes.push(self.ring((hole, label), label, cover.id()));
             }
             Label::Picture(None) => {}
             Label::Collage(covers) => {
                 for (quarter, cover) in QUARTERS.into_iter().zip(covers) {
                     if let Some(cover) = cover {
-                        painter.add(self.quarter_ring((hole, label), quarter, *cover));
+                        shapes.push(self.quarter_ring((hole, label), quarter, cover.id()));
                     }
                 }
             }
         }
         // These hide the hard edges of the pictures.
-        circle(edge - 0.5, 1.0, look.groove(0.25));
-        circle(label - 0.5, 1.5, look.groove(0.15));
-        circle(hole, 1.0, look.groove(0.25));
+        shapes.push(circle(edge - 0.5, 1.0, look.groove(0.25)));
+        shapes.push(circle(label - 0.5, 1.5, look.groove(0.15)));
+        shapes.push(circle(hole, 1.0, look.groove(0.25)));
+        shapes
     }
 
-    fn grooves(&self, look: Look, circle: impl Fn(f32, f32, Color32)) {
+    fn grooves(&self, look: Look, circle: impl Fn(f32, f32, Color32) -> Shape) -> Vec<Shape> {
+        let mut shapes = Vec::new();
         let fine = look.groove(0.1).gamma_multiply(0.7);
         let mut groove = FIRST_GROOVE * self.radius;
         while groove < LAST_GROOVE * self.radius {
-            circle(groove, 0.6, fine);
+            shapes.push(circle(groove, 0.6, fine));
             groove += GROOVE_DISTANCE;
         }
         for gap in GAPS {
-            circle(gap * self.radius, 1.2, look.groove(0.25));
+            shapes.push(circle(gap * self.radius, 1.2, look.groove(0.25)));
         }
+        shapes
     }
 
     /// Light on the grooves. It stays put while the record turns.
@@ -309,20 +397,14 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{RawInput, epaint::Primitive, vec2};
+    use eframe::egui::{ColorImage, RawInput, epaint::Primitive, vec2};
 
     use super::*;
     use crate::model::{Links, List};
 
-    /// Whether anything is painted at `place` when a record 200 points wide is
-    /// around `CENTER`.
-    fn is_painted(place: Pos2, look: Look, label: &Label) -> bool {
+    fn is_painted(place: Pos2, mut paint: impl FnMut(&Ui)) -> bool {
         let context = Context::default();
-        let mut vinyl = Vinyl::default();
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
-            vinyl.show(ui, area, look, label, false);
-        });
+        let mut output = context.run_ui(RawInput::default(), |ui| paint(ui));
         output.textures_delta.clear();
         let shapes = context.tessellate(output.shapes, 1.0);
         shapes.iter().any(|shape| {
@@ -382,6 +464,31 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_is_taken_off_keeps_its_label() {
+        let context = Context::default();
+        let mut vinyl = Vinyl::default();
+        let show = |vinyl: &mut Vinyl, label: Label| {
+            let mut output = context.run_ui(RawInput::default(), |ui| {
+                let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
+                vinyl.show(ui, area, Look::default(), label.clone(), true);
+            });
+            output.textures_delta.clear();
+        };
+        let cover = context.load_texture("cover", ColorImage::example(), SURFACE);
+        let id = cover.id();
+        show(&mut vinyl, Label::Picture(Some(cover)));
+        let is_there = || context.tex_manager().read().meta(id).is_some();
+        assert!(vinyl.change(Change::Swap, 3.0));
+        for _ in 0..3 {
+            show(&mut vinyl, Label::Picture(None));
+            assert!(is_there(), "although nothing else has it any more");
+        }
+        vinyl.end_change();
+        show(&mut vinyl, Label::Picture(None));
+        assert!(!is_there());
+    }
+
+    #[test]
     fn a_collage_has_each_cover_in_its_quarter() {
         let record = Record {
             center: CENTER,
@@ -409,22 +516,55 @@ mod tests {
 
     #[test]
     fn the_hole_goes_all_the_way_through() {
+        let context = Context::default();
+        let cover = context.load_texture("cover", ColorImage::example(), SURFACE);
+        let cover = || Some(cover.clone());
         for finish in Finish::ALL {
             let look = Look {
                 finish,
                 ..Look::default()
             };
-            let cover = Some(TextureId::User(1));
             for label in [
                 Label::Picture(None),
-                Label::Picture(cover),
-                Label::Collage([None, cover, cover, cover]),
+                Label::Picture(cover()),
+                Label::Collage([None, cover(), cover(), cover()]),
             ] {
-                assert!(!is_painted(CENTER + vec2(0.3, 0.2), look, &label));
-                assert!(!is_painted(CENTER + vec2(4.0, 1.0), look, &label));
-                assert!(is_painted(CENTER + vec2(-30.0, -1.0), look, &label));
-                assert!(is_painted(CENTER + vec2(80.0, 1.0), look, &label));
+                let record = Record {
+                    center: CENTER,
+                    radius: 100.0,
+                    angle: 0.0,
+                };
+                let is_covered = |from_center: Vec2| {
+                    is_painted(CENTER + from_center, |ui| {
+                        let side = Side {
+                            look,
+                            surface: Vinyl::default().surface(ui, look),
+                            label: label.clone(),
+                        };
+                        ui.painter().extend(record.shapes(&side));
+                    })
+                };
+                assert!(!is_covered(vec2(0.3, 0.2)));
+                assert!(!is_covered(vec2(4.0, 1.0)));
+                assert!(is_covered(vec2(-30.0, -1.0)));
+                assert!(is_covered(vec2(80.0, 1.0)));
             }
         }
+    }
+
+    #[test]
+    fn the_pin_is_seen_through_the_hole() {
+        let mut vinyl = Vinyl::default();
+        let mut is_seen = |begins_change: bool| {
+            is_painted(CENTER + vec2(0.3, 0.2), |ui| {
+                if begins_change {
+                    assert!(vinyl.change(Change::Swap, 3.0));
+                }
+                let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
+                vinyl.show(ui, area, Look::default(), Label::Picture(None), true);
+            })
+        };
+        assert!(is_seen(false), "while the record lies there");
+        assert!(is_seen(true), "before the platter is seen");
     }
 }

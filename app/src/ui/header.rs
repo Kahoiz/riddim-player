@@ -26,16 +26,32 @@ pub(super) const SEARCH_SHORTCUT: KeyboardShortcut =
 
 /// The page draws its name in the same row. Gives where that has to end.
 pub(super) fn show(app: &mut App, ui: &mut Ui) -> f32 {
+    buttons(ui, |ui| {
+        buttons_of_drawer(app, ui);
+        app.lyrics_button(ui);
+        app.search_button(ui);
+    })
+}
+
+/// Only what can be shown there, in the same place as on the page.
+pub(super) fn show_in_drawer(app: &mut App, ui: &mut Ui) -> f32 {
+    buttons(ui, |ui| buttons_of_drawer(app, ui))
+}
+
+fn buttons_of_drawer(app: &mut App, ui: &mut Ui) {
+    app.options_button(ui);
+    divider(ui);
+    app.queue_button(ui);
+}
+
+/// From the right, on top of what comes next. Gives where they end.
+fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> f32 {
     let area = ui.available_rect_before_wrap();
     let row = area.with_max_y(area.top() + HEIGHT);
     let from_the_right = Layout::right_to_left(Align::Center);
     let place = UiBuilder::new().max_rect(row).layout(from_the_right);
     let mut buttons = ui.new_child(place.id_salt("header"));
-    app.options_button(&mut buttons);
-    divider(&mut buttons);
-    app.queue_button(&mut buttons);
-    app.lyrics_button(&mut buttons);
-    app.search_button(&mut buttons);
+    add(&mut buttons);
     buttons.min_rect().left() - GAP
 }
 
@@ -100,6 +116,9 @@ impl App {
         let is_called = ui.input_mut(|input| input.consume_shortcut(&SEARCH_SHORTCUT));
         let is_closed = is_clicked && was_open;
         let is_opened = is_called || (is_clicked && !was_open);
+        if is_opened {
+            self.drawer.close();
+        }
         if is_opened || was_open {
             self.search_field(ui, field, text, is_opened, is_closed);
         }

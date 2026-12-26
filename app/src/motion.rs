@@ -11,8 +11,8 @@ const PACE: f32 = 0.25;
 const SAME_PLACE: f32 = 0.5;
 /// Two things happen one after the other.
 const LEAVING_PACE: f32 = 1.8;
-/// Up, across and down again.
-const SWING_PACE: f32 = 1.4;
+/// Up, across and down again, in seconds.
+pub const SWING: f32 = 0.35;
 /// How far a page slides.
 const SLIDE: f32 = 48.0;
 
@@ -39,7 +39,11 @@ pub fn leaving(context: &Context, age: f64) -> f32 {
 /// From 0 to 1, for a pickup that was lifted at `since`.
 pub fn swing(context: &Context, since: f64) -> f32 {
     let age = context.input(|input| input.time) - since;
-    let progress = progress(age as f32, pace(context) * SWING_PACE);
+    let progress = if is_animated(context) {
+        progress(age as f32, SWING)
+    } else {
+        1.0
+    };
     if progress < 1.0 {
         context.request_repaint();
     }

@@ -1,34 +1,28 @@
-//! The user's own folders of playlists. They are kept on this computer.
+//! The user's folders of playlists, the same as in Spotify's own apps.
 
 use serde::{Deserialize, Serialize};
+
+use crate::rootlist::{FolderChange, SpotifyFolder};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Folders {
     created: u64,
     folders: Vec<Folder>,
-    /// The ids of the folders from Spotify that have been here.
-    #[serde(default)]
-    imported: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     /// Never reused, as the folder's songs are saved under it.
     pub uri: String,
+    /// In Spotify. None if it is from before folders were synced.
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     /// Playlists. Each is in one folder at most.
     pub items: Vec<String>,
     /// Shows its items in the sidebar.
     #[serde(default)]
     pub open: bool,
-}
-
-/// A folder of Spotify's own apps.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpotifyFolder {
-    pub id: String,
-    pub name: String,
-    pub playlists: Vec<String>,
 }
 
 impl Folders {
@@ -51,10 +45,10 @@ impl Folders {
     }
 
     pub fn create(&mut self) -> String {
-        self.created += 1;
-        let uri = format!("folder-{}", self.created);
+        let uri = self.new_uri();
         self.folders.push(Folder {
             uri: uri.clone(),
+            id: Some(new_id()),
             name: "New folder".into(),
             items: Vec::new(),
             open: false,
@@ -62,25 +56,73 @@ impl Folders {
         uri
     }
 
-    /// Each comes only once, as it is the user's to change from then on. Playlists
-    /// that are in a folder already stay there. True if any was new.
-    pub fn import(&mut self, found: Vec<SpotifyFolder>) -> bool {
-        let known = self.imported.len();
-        for folder in found {
-            if folder.playlists.is_empty() || self.imported.contains(&folder.id) {
-                continue;
-            }
-            self.imported.push(folder.id);
-            let mut loose = folder.playlists;
-            loose.retain(|playlist| self.holding(playlist).is_none());
-            if loose.is_empty() {
-                continue;
-            }
-            let uri = self.create();
-            self.rename(&uri, &folder.name);
-            self.place(&loose, &uri, None);
+    fn new_uri(&mut self) -> String {
+        self.created += 1;
+        format!("folder-{}", self.created)
+    }
+
+    /// Takes over the folders of Spotify. Gives what is to change there: folders
+    /// from before they were synced go there as the user arranged them here.
+    pub fn follow(&mut self, found: Vec<SpotifyFolder>) -> Vec<FolderChange> {
+        let mut known = std::mem::take(&mut self.folders);
+        let mut changes = Vec::new();
+        for found in found {
+            let folder = match counterpart(&mut known, &found) {
+                Some(folder) if folder.id.is_some() => Folder {
+                    id: Some(found.id),
+                    name: found.name,
+                    items: found.playlists,
+                    ..folder
+                },
+                Some(folder) => {
+                    changes.extend(differences(&folder, &found));
+                    let mut items = found.playlists;
+                    let only_here = folder.items.iter().filter(|item| !items.contains(item));
+                    let only_here: Vec<String> = only_here.cloned().collect();
+                    items.extend(only_here);
+                    Folder {
+                        id: Some(found.id),
+                        items,
+                        ..folder
+                    }
+                }
+                None => Folder {
+                    uri: self.new_uri(),
+                    id: Some(found.id),
+                    name: found.name,
+                    items: found.playlists,
+                    open: false,
+                },
+            };
+            self.folders.push(folder);
         }
-        self.imported.len() > known
+        // Those with an id were removed in Spotify.
+        for mut folder in known.into_iter().filter(|folder| folder.id.is_none()) {
+            let id = new_id();
+            changes.push(FolderChange::Create {
+                id: id.clone(),
+                name: folder.name.clone(),
+                playlists: folder.items.clone(),
+            });
+            folder.id = Some(id);
+            self.folders.push(folder);
+        }
+        for change in &changes {
+            if let FolderChange::Create { id, playlists, .. }
+            | FolderChange::Place { id, playlists, .. } = change
+            {
+                self.keep_only_in(id, playlists);
+            }
+        }
+        changes
+    }
+
+    fn keep_only_in(&mut self, id: &str, playlists: &[String]) {
+        for folder in &mut self.folders {
+            if folder.id.as_deref() != Some(id) {
+                folder.items.retain(|item| !playlists.contains(item));
+            }
+        }
     }
 
     /// A blank name leaves the old one.
@@ -149,8 +191,54 @@ impl Folders {
     }
 }
 
+/// As Spotify's own apps make them.
+fn new_id() -> String {
+    format!("{:016x}", fastrand::u64(..))
+}
+
+/// The same folder, taken out of `known`. One from before they were synced goes by
+/// its name, or by what is in it.
+fn counterpart(known: &mut Vec<Folder>, found: &SpotifyFolder) -> Option<Folder> {
+    let has_id = |folder: &Folder| folder.id.as_deref() == Some(found.id.as_str());
+    let has_name = |folder: &Folder| folder.id.is_none() && folder.name == found.name;
+    let holds_the_same = |folder: &Folder| {
+        folder.id.is_none()
+            && !folder.items.is_empty()
+            && folder.items.len() == found.playlists.len()
+            && folder.items.iter().all(|it| found.playlists.contains(it))
+    };
+    let index = known
+        .iter()
+        .position(has_id)
+        .or_else(|| known.iter().position(has_name))
+        .or_else(|| known.iter().position(holds_the_same))?;
+    Some(known.remove(index))
+}
+
+/// What the user changed here since the folder came from Spotify.
+fn differences(folder: &Folder, found: &SpotifyFolder) -> Vec<FolderChange> {
+    let id = &found.id;
+    let mut changes = Vec::new();
+    if folder.name != found.name {
+        changes.push(FolderChange::Rename {
+            id: id.clone(),
+            name: folder.name.clone(),
+        });
+    }
+    let mut playlists = folder.items.clone();
+    playlists.retain(|playlist| !found.playlists.contains(playlist));
+    if !playlists.is_empty() {
+        changes.push(FolderChange::Place {
+            playlists,
+            id: id.clone(),
+            before: None,
+        });
+    }
+    changes
+}
+
 /// `before`, or what follows it when that is itself on the move.
-fn first_staying<'a>(
+pub fn first_staying<'a>(
     order: impl Iterator<Item = &'a String>,
     before: Option<&str>,
     moves: impl Fn(&String) -> bool,
@@ -194,39 +282,94 @@ mod tests {
     }
 
     #[test]
-    fn folders_from_spotify_leave_the_users_own_alone() {
+    fn folders_follow_those_of_spotify() {
         let mut folders = Folders::default();
-        let own = folders.create();
-        folders.put("a", Some(&own));
-        let found = vec![
-            from_spotify("rock", &["a", "b", "c"]),
-            from_spotify("sorted", &["a"]),
-            from_spotify("empty", &[]),
-        ];
-        assert!(folders.import(found));
-        let expected = [("New folder", "a".into()), ("ROCK", "bc".into())];
-        assert_eq!(listed(&folders), expected);
-    }
-
-    #[test]
-    fn a_folder_from_spotify_comes_only_once() {
-        let mut folders = Folders::default();
-        let found = || vec![from_spotify("rock", &["a"]), from_spotify("jazz", &["b"])];
-        assert!(folders.import(found()));
+        let found = vec![from_spotify("rock", &["a", "b"]), from_spotify("jazz", &[])];
+        assert!(folders.follow(found).is_empty());
+        assert_eq!(
+            listed(&folders),
+            [("ROCK", "ab".into()), ("JAZZ", String::new())]
+        );
         let rock = folders.holding("a").unwrap().uri.clone();
-        folders.remove(&rock);
-        folders.put("b", None);
-        assert!(!folders.import(found()));
-        assert_eq!(listed(&folders), [("JAZZ", String::new())]);
+        folders.open_or_close(&rock);
 
-        assert!(!folders.import(vec![from_spotify("new", &[])]));
-        assert!(folders.import(vec![from_spotify("new", &["a"])]), "filled");
-        assert_eq!(folders.holding("a").unwrap().name, "NEW");
+        let renamed = SpotifyFolder {
+            name: "Loud".into(),
+            ..from_spotify("rock", &["b", "c"])
+        };
+        let found = vec![from_spotify("new", &["a"]), renamed];
+        assert!(folders.follow(found).is_empty());
+        assert_eq!(
+            listed(&folders),
+            [("NEW", "a".into()), ("Loud", "bc".into())]
+        );
+        let loud = folders.holding("b").unwrap();
+        assert!(loud.uri == rock && loud.open, "it is the same one");
+        assert_ne!(folders.holding("a").unwrap().uri, rock);
+    }
+
+    fn from_before(folders: &[(&str, &[&str])]) -> Folders {
+        let mut before = Folders::default();
+        for (name, items) in folders {
+            let uri = before.create();
+            before.rename(&uri, name);
+            for item in *items {
+                before.put(item, Some(&uri));
+            }
+            before.get_mut(&uri).unwrap().id = None;
+        }
+        before
     }
 
     #[test]
-    fn folders_saved_before_the_import_are_still_read() {
-        let saved = r#"{"created":1,"folders":[{"uri":"folder-1","name":"Mood","items":["a"]}]}"#;
+    fn folders_from_before_go_to_spotify_once() {
+        let mut folders = from_before(&[("Mood", &["a", "x"]), ("ROCK", &["b", "d"])]);
+        let found = vec![from_spotify("rock", &["a", "b", "c"])];
+        let changes = folders.follow(found);
+        let expected = [("ROCK", "bcd".into()), ("Mood", "ax".into())];
+        assert_eq!(listed(&folders), expected);
+        let mood = folders.holding("a").unwrap().id.clone().unwrap();
+        assert_eq!(mood.len(), 16);
+        let owned = |uris: &[&str]| uris.iter().map(|uri| (*uri).to_owned()).collect();
+        assert_eq!(
+            changes,
+            [
+                FolderChange::Place {
+                    playlists: owned(&["d"]),
+                    id: "rock".into(),
+                    before: None,
+                },
+                FolderChange::Create {
+                    id: mood.clone(),
+                    name: "Mood".into(),
+                    playlists: owned(&["a", "x"]),
+                },
+            ]
+        );
+        let now = vec![
+            from_spotify("rock", &["b", "c", "d"]),
+            from_spotify(&mood, &["a", "x"]),
+        ];
+        assert!(folders.follow(now).is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_was_renamed_before_is_renamed_in_spotify() {
+        let mut folders = from_before(&[("Loud", &["b", "a"])]);
+        let changes = folders.follow(vec![from_spotify("rock", &["a", "b"])]);
+        assert_eq!(
+            changes,
+            [FolderChange::Rename {
+                id: "rock".into(),
+                name: "Loud".into(),
+            }]
+        );
+        assert_eq!(listed(&folders), [("Loud", "ab".into())]);
+    }
+
+    #[test]
+    fn folders_from_before_they_were_synced_are_still_read() {
+        let saved = r#"{"created":1,"folders":[{"uri":"folder-1","name":"Mood","items":["a"]}],"imported":["1"]}"#;
         let folders: Folders = serde_json::from_str(saved).unwrap();
         assert_eq!(listed(&folders), [("Mood", "a".into())]);
     }

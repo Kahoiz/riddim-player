@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use http::{
     HeaderMap, HeaderValue, Method, Request,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
@@ -26,19 +26,19 @@ use librespot_protocol::{
         op::Kind,
     },
 };
-use percent_encoding::percent_decode_str;
 use prost::Message as _;
 use protobuf::{EnumOrUnknown, Message as _};
 use tokio::{sync::Mutex, time::timeout};
 
 use crate::{
     banner,
-    folders::SpotifyFolder,
+    crossfade::Crossfade,
     lyrics::Lyrics,
     model::{
         Account, Album, Artist, Found, LIKED_SONGS, Links, List, Playlist, Release, ReleaseDate,
         Show, Track,
     },
+    rootlist::{FolderChange, PLAYLIST, SpotifyFolder, folders_in},
     search,
 };
 
@@ -51,6 +51,8 @@ pub struct Place {
     added_at: Option<i64>,
 }
 
+const PLAYBACK_SETTINGS: &str =
+    "/playback-settings/spotify.playbacksettings.PlaybackSettingsService";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const COLLECTION_CONTENT_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 /// Holds both the liked songs and the saved albums.
@@ -59,10 +61,6 @@ const FOLLOWED_ARTISTS_SET: &str = "artist";
 const FOLLOWED_SHOWS_SET: &str = "show";
 const SAVED_PAGE_SIZE: i32 = 300;
 const LIST_PAGE_SIZE: usize = 500;
-const PLAYLIST: &str = "spotify:playlist:";
-/// Its id and name follow.
-const FOLDER_START: &str = "spotify:start-group:";
-const FOLDER_END: &str = "spotify:end-group:";
 /// Enough to find four albums among, unless one fills the start.
 const SONGS_PER_COLLAGE: usize = 40;
 const COVERS_PER_COLLAGE: usize = 4;
@@ -387,14 +385,24 @@ impl Spotify {
     /// With a query that Spotify has stored for its own apps.
     async fn ask_as_app(&self, query: &serde_json::Value) -> Result<Vec<u8>> {
         let session = self.session().await?;
-        let token = session.login5().auth_token().await?;
-        let request = Request::post(search::ADDRESS)
-            .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
-            .header("client-token", session.spclient().client_token().await?)
-            .header(CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(query)?.into())?;
-        let answer = session.http_client().request_body(request).await?;
-        Ok(answer.to_vec())
+        let body = serde_json::to_vec(query)?;
+        post(&session, search::ADDRESS, "application/json", body).await
+    }
+
+    pub async fn crossfade(&self) -> Result<Crossfade> {
+        let session = self.session().await?;
+        let request = Crossfade::request(session.device_id(), &session.client_id());
+        let answer = playback_settings(&session, "GetSettings", request).await;
+        Crossfade::read(&answer.context("asking for the crossfade")?)
+    }
+
+    /// For everything that plays with this account.
+    pub async fn set_crossfade(&self, crossfade: Crossfade) -> Result<()> {
+        let session = self.session().await?;
+        let change = crossfade.change(SystemTime::now())?;
+        let answer = playback_settings(&session, "WriteUserSettingValue", change).await;
+        answer.context("changing the crossfade")?;
+        Ok(())
     }
 
     async fn search_songs(&self, query: &str) -> Result<Vec<String>> {
@@ -539,7 +547,8 @@ impl Spotify {
     /// Spotify's own apps delete a playlist the same way: it still exists, but is
     /// no longer among those of the user. Gives where they were.
     pub async fn delete_playlists(&self, playlists: &[String]) -> Result<Vec<Place>> {
-        let places = places_of(playlists, &self.all_playlist_items().await?);
+        let (items, _) = self.all_playlist_items().await?;
+        let places = places_of(playlists, &items);
         self.change_playlists(|_| playlists.iter().map(|uri| remove(uri)).collect())
             .await
             .context("deleting playlists")?;
@@ -552,10 +561,31 @@ impl Spotify {
             .context("putting playlists back")
     }
 
-    /// With the folders of Spotify's own apps, which count for the places.
-    async fn all_playlist_items(&self) -> Result<Vec<Item>> {
+    /// Everything in one change of the list as it was just read.
+    pub async fn change_folders(&self, change: &FolderChange) -> Result<()> {
+        let (items, revision) = self.all_playlist_items().await?;
+        let mut list: Vec<String> = items.iter().map(|item| item.uri().to_owned()).collect();
+        let moved = change.apply(&mut list);
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let endpoint = self.playlists_endpoint().await?;
+        self.change(&endpoint, &revision, rearrange(&items, &list, &moved))
+            .await
+            .context("changing a folder")
+    }
+
+    async fn playlists_endpoint(&self) -> Result<String> {
+        let username = self.session().await?.username();
+        Ok(format!("/playlist/v2/user/{username}/rootlist"))
+    }
+
+    /// With the marks of the folders, which count for the places. Also gives the
+    /// revision they are from.
+    async fn all_playlist_items(&self) -> Result<(Vec<Item>, Vec<u8>)> {
         let session = self.session().await?;
         let mut items = Vec::new();
+        let mut revision = None;
         loop {
             let body = session
                 .spclient()
@@ -563,11 +593,13 @@ impl Spotify {
                 .await
                 .context("reading your playlists")?;
             let mut page = SelectedListContent::parse_from_bytes(&body)?;
+            let is_same = *revision.get_or_insert(page.revision().to_vec()) == page.revision();
+            ensure!(is_same, "the playlists changed while they were read");
             let added = std::mem::take(&mut page.contents.mut_or_insert_default().items);
             let is_last = added.is_empty();
             items.extend(added);
             if is_last || items.len() >= page.length() as usize {
-                return Ok(items);
+                return Ok((items, page.revision().to_vec()));
             }
         }
     }
@@ -577,7 +609,7 @@ impl Spotify {
         let session = self.session().await?;
         let body = session.spclient().get_rootlist(0, Some(1)).await?;
         let list = SelectedListContent::parse_from_bytes(&body)?;
-        let endpoint = format!("/playlist/v2/user/{}/rootlist", session.username());
+        let endpoint = self.playlists_endpoint().await?;
         let changes = changes(list.length() as usize);
         self.change(&endpoint, list.revision(), changes).await
     }
@@ -729,6 +761,29 @@ impl Spotify {
     }
 }
 
+async fn playback_settings(session: &Session, method: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+    let server = session.spclient().base_url().await?;
+    let address = format!("{server}{PLAYBACK_SETTINGS}/{method}");
+    post(session, &address, "application/x-protobuf", body).await
+}
+
+/// Without what librespot adds to an address, which not every service takes.
+async fn post(
+    session: &Session,
+    address: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let token = session.login5().auth_token().await?;
+    let request = Request::post(address)
+        .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
+        .header("client-token", session.spclient().client_token().await?)
+        .header(CONTENT_TYPE, content_type)
+        .body(body.into())?;
+    let answer = session.http_client().request_body(request).await?;
+    Ok(answer.to_vec())
+}
+
 async fn sign_in() -> Result<Credentials> {
     let client_id = SessionConfig::default().client_id;
     let token = OAuthClientBuilder::new(&client_id, REDIRECT_URI, vec!["streaming"])
@@ -757,42 +812,6 @@ fn playlists_in(page: &SelectedListContent) -> Vec<Playlist> {
         })
         .filter(|playlist| !playlist.name.is_empty())
         .collect()
-}
-
-/// The list has a mark where a folder starts and one where it ends. A folder in
-/// another one becomes a folder of its own, named after both.
-fn folders_in(uris: &[String]) -> Vec<SpotifyFolder> {
-    let mut folders: Vec<SpotifyFolder> = Vec::new();
-    let mut around = Vec::new();
-    for uri in uris {
-        let innermost = around.last().copied();
-        if let Some(folder) = uri.strip_prefix(FOLDER_START) {
-            let (id, name) = folder.split_once(':').unwrap_or((folder, ""));
-            let name = folder_name(name);
-            around.push(folders.len());
-            folders.push(SpotifyFolder {
-                id: id.to_owned(),
-                name: match innermost {
-                    Some(outer) => format!("{} / {name}", folders[outer].name),
-                    None => name,
-                },
-                playlists: Vec::new(),
-            });
-        } else if uri.starts_with(FOLDER_END) {
-            around.pop();
-        } else if let (Some(folder), true) = (innermost, uri.starts_with(PLAYLIST)) {
-            folders[folder].playlists.push(uri.clone());
-        }
-    }
-    folders
-}
-
-/// Written as in the address of a web page.
-fn folder_name(encoded: &str) -> String {
-    let with_spaces = encoded.replace('+', " ");
-    percent_decode_str(&with_spaces)
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 fn playlist_endpoint(uri: &str) -> Result<String> {
@@ -861,6 +880,27 @@ fn put_back(places: &[Place], length: usize) -> Vec<Op> {
         op
     };
     places.iter().enumerate().map(put_back).collect()
+}
+
+/// Makes `list` of `items`, by taking out what is `moved` and putting it where it
+/// is to be.
+fn rearrange(items: &[Item], list: &[String], moved: &[String]) -> Vec<Op> {
+    let known = places_of(moved, items);
+    let added_at = |uri: &String| known.iter().find(|place| place.uri == *uri)?.added_at;
+    let places: Vec<Place> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, uri)| moved.contains(uri))
+        .map(|(index, uri)| Place {
+            uri: uri.clone(),
+            index,
+            added_at: added_at(uri),
+        })
+        .collect();
+    let removed = known.iter().map(|place| remove(&place.uri));
+    removed
+        .chain(put_back(&places, list.len() - places.len()))
+        .collect()
 }
 
 fn remove(uri: &str) -> Op {
@@ -1217,69 +1257,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_change_of_a_folder_makes_the_list_that_is_wanted() {
+        let uri = |id: &str| format!("{PLAYLIST}{id}");
+        let list = [
+            uri("a"),
+            "spotify:start-group:1:Rock".into(),
+            uri("b"),
+            uri("c"),
+            "spotify:end-group:1".into(),
+            uri("d"),
+        ];
+        let mut items: Vec<Item> = list.iter().map(|uri| item(uri)).collect();
+        items[0].attributes.mut_or_insert_default().set_timestamp(5);
+        for change in [
+            FolderChange::Place {
+                playlists: vec![uri("d"), uri("a")],
+                id: "1".into(),
+                before: Some(uri("c")),
+            },
+            FolderChange::Rename {
+                id: "1".into(),
+                name: "Jazz".into(),
+            },
+            FolderChange::Create {
+                id: "2".into(),
+                name: "New".into(),
+                playlists: vec![uri("a"), uri("c")],
+            },
+            FolderChange::Remove { id: "1".into() },
+        ] {
+            let mut wanted = list.to_vec();
+            let moved = change.apply(&mut wanted);
+            let mut made = items.clone();
+            for op in rearrange(&items, &wanted, &moved) {
+                if op.kind() == Kind::REM {
+                    assert!(op.rem.items_as_key());
+                    made.retain(|item| item.uri() != op.rem.items[0].uri());
+                } else {
+                    let at = usize::try_from(op.add.from_index()).unwrap();
+                    made.insert(at, op.add.items[0].clone());
+                }
+            }
+            let uris: Vec<&str> = made.iter().map(Item::uri).collect();
+            assert_eq!(uris, wanted, "{change:?}");
+            let first = made.iter().find(|item| item.uri() == uri("a")).unwrap();
+            assert_eq!(first.attributes.timestamp(), 5, "keeps its date");
+        }
+    }
+
+    #[test]
     fn cover_ids_survive_the_round_trip() {
         let id = "ab67616d00004851b33d46dfa2635a47eebf63b2";
         assert_eq!(file_id(id).unwrap().to_base16().unwrap(), id);
-    }
-
-    fn folders(uris: &[&str]) -> Vec<(String, String, String)> {
-        let uris: Vec<String> = uris.iter().map(|uri| (*uri).to_owned()).collect();
-        let folders = folders_in(&uris).into_iter();
-        folders
-            .map(|folder| {
-                let ids = folder.playlists.iter().map(|uri| &uri[PLAYLIST.len()..]);
-                (folder.id, folder.name, ids.collect())
-            })
-            .collect()
-    }
-
-    fn folder(id: &str, name: &str, playlists: &str) -> (String, String, String) {
-        (id.into(), name.into(), playlists.into())
-    }
-
-    #[test]
-    fn folders_hold_what_is_between_their_marks() {
-        let found = folders(&[
-            "spotify:playlist:a",
-            "spotify:start-group:1:Rock+%26+Roll",
-            "spotify:playlist:b",
-            "spotify:start-group:2:80%27s",
-            "spotify:playlist:c",
-            "spotify:end-group:2",
-            "spotify:playlist:d",
-            "spotify:end-group:1",
-            "spotify:playlist:e",
-            "spotify:start-group:3:R%C3%B8d%3A+gr%C3%B8d",
-            "spotify:playlist:f",
-            "spotify:end-group:3",
-        ]);
-        let expected = [
-            folder("1", "Rock & Roll", "bd"),
-            folder("2", "Rock & Roll / 80's", "c"),
-            folder("3", "Rød: grød", "f"),
-        ];
-        assert_eq!(found, expected);
-    }
-
-    #[test]
-    fn odd_marks_of_folders_do_no_harm() {
-        let found = folders(&[
-            "spotify:end-group:0",
-            "",
-            "spotify:start-group:",
-            "spotify:playlist:a",
-            "spotify:end-group:",
-            "spotify:start-group:1:a:b%",
-            "spotify:show:x",
-            "spotify:start-group:2:%FF",
-            "spotify:playlist:b",
-        ]);
-        let expected = [
-            folder("", "", "a"),
-            folder("1", "a:b%", ""),
-            folder("2", "a:b% / \u{fffd}", "b"),
-        ];
-        assert_eq!(found, expected);
     }
 
     #[test]

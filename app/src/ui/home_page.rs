@@ -27,7 +27,8 @@ use crate::{
     stars,
     themes::adapt,
     widgets::{
-        accent, one_line, paint_cover, paint_portrait, paint_row, pressed, quarters, title_line,
+        accent, one_line, paint_cover, paint_portrait, paint_row, pressed, quarters, round,
+        title_line,
     },
     worker::Request,
 };
@@ -161,6 +162,9 @@ impl Grid {
 
 impl App {
     pub(super) fn home_page(&mut self, ui: &mut Ui) {
+        // Below all that is on the page, which has menus of its own.
+        let page = ui.interact(ui.max_rect(), Id::unique("home page"), Sense::CLICK);
+        page.context_menu(|ui| self.kinds(ui));
         header::name_row(ui, self.name_ends_at, |ui| {
             header::name(ui, "Home");
             let plus = icons::toggle_response(ui, Icon::Plus, TOOL_SIZE, "New module", false);
@@ -767,7 +771,7 @@ impl App {
         }
         self.item_names(ui, item, text, tiles);
         let plays = if tiles.is_row {
-            play_button::over_cover(ui, &response, picture)
+            play_button::over_cover(ui, &response, picture, corners_of(item, picture))
         } else {
             play_button::in_corner(ui, &response, picture)
         };
@@ -979,4 +983,15 @@ fn gliding(ui: &Ui, id: impl Hash + Debug, place: Rect) -> Rect {
             glide("height", place.height()),
         ),
     )
+}
+
+/// As round as `item_picture` draws them.
+fn corners_of(item: &Item, picture: Rect) -> CornerRadius {
+    if item.is_liked_songs() {
+        icons::TILE_CORNERS
+    } else if item.kind() == Kind::Artists {
+        round(picture)
+    } else {
+        CornerRadius::ZERO
+    }
 }

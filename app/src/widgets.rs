@@ -20,7 +20,7 @@ pub fn accent(ui: &Ui) -> Color32 {
 
 /// Reacts when the button goes down, a moment sooner than a full click.
 pub fn pressed(ui: &Ui, response: &Response) -> bool {
-    let is_pointed_at = response.contains_pointer();
+    let is_pointed_at = response.enabled() && response.contains_pointer();
     let with_pointer = is_pointed_at && ui.input(|input| input.pointer.primary_pressed());
     with_pointer || pressed_with_keys(ui, response)
 }
@@ -86,9 +86,14 @@ pub fn paint_cover(ui: &Ui, cover: Option<TextureId>, area: Rect) {
     }
 }
 
+/// The corners of a portrait.
+pub fn round(area: Rect) -> CornerRadius {
+    CornerRadius::from(area.width() / 2.0)
+}
+
 /// For artists.
 pub fn paint_portrait(ui: &Ui, portrait: Option<TextureId>, area: Rect) {
-    let round = CornerRadius::from(area.width() / 2.0);
+    let round = round(area);
     let shown = portrait.map_or(0.0, |portrait| opacity(ui, portrait));
     if shown < 1.0 {
         let fill = ui.visuals().faint_bg_color;
@@ -146,8 +151,10 @@ pub fn two_lines(ui: &mut Ui, area: Rect, title: &str, below: &str) {
     one_line(ui, bottom, RichText::new(below).size(12.0).weak());
 }
 
+pub const TITLE_SIZE: f32 = 14.0;
+
 pub fn title_line(ui: &mut Ui, area: Rect, title: &str, highlighted: bool) {
-    let title = RichText::new(title).size(14.0);
+    let title = RichText::new(title).size(TITLE_SIZE);
     let title = if highlighted {
         title.color(accent(ui))
     } else {

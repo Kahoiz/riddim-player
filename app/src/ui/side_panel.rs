@@ -2,7 +2,7 @@
 
 use eframe::egui::{Context, Id, Panel, Rect, Ui, UiBuilder, Vec2, lerp};
 
-use super::{App, SIDEBAR_WIDTH};
+use super::{App, resizing};
 use crate::{
     icons::{self, Icon},
     sidebar,
@@ -10,6 +10,10 @@ use crate::{
 };
 
 const FOLDED_WIDTH: f32 = 62.0;
+const NARROWEST: f32 = 200.0;
+const WIDEST: f32 = 420.0;
+/// In the smallest window, beside a sidebar that was not resized.
+const LEAST_PAGE: f32 = 550.0;
 const BUTTON_SIZE: f32 = 34.0;
 
 impl App {
@@ -29,10 +33,25 @@ impl App {
     }
 
     pub(super) fn side_panel_width(&self, context: &Context) -> f32 {
-        lerp(
-            FOLDED_WIDTH..=SIDEBAR_WIDTH,
-            self.side_panel_openness(context),
-        )
+        let widest = WIDEST.min(context.content_rect().width() - LEAST_PAGE);
+        let open = self.settings.sidebar_width.min(widest).max(NARROWEST);
+        lerp(FOLDED_WIDTH..=open, self.side_panel_openness(context))
+    }
+
+    /// After the page beside it.
+    pub(super) fn resize_side_panel(&mut self, ui: &Ui, page: Rect) {
+        if self.side_panel_openness(ui.ctx()) < 1.0 {
+            return;
+        }
+        let id = Id::unique("side panel edge");
+        let edge = resizing::edge(ui, id, page.left(), page.y_range());
+        if let Some(pointer) = edge.interact_pointer_pos().filter(|_| edge.dragged()) {
+            let left = ui.ctx().content_rect().left();
+            self.settings.sidebar_width = (pointer.x - left).clamp(NARROWEST, WIDEST);
+        }
+        if edge.drag_stopped() {
+            self.save_settings();
+        }
     }
 
     /// From 0 when folded to 1.

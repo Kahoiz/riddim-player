@@ -8,6 +8,8 @@ use eframe::egui::{Rect, Ui, emath::easing, lerp};
 
 use crate::motion;
 
+/// A place beside the record, counted like those of a song.
+const BESIDE: f32 = -0.25;
 /// Of the song. The pickup is lifted for any further way.
 const JUMP: f32 = 0.02;
 
@@ -22,7 +24,7 @@ pub struct Pickup {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Needle {
-    /// From 0 at the edge to 1 at the label.
+    /// From 0 at the edge to 1 at the label, or `BESIDE` the record.
     place: f32,
     /// From 0 on the record to 1.
     height: f32,
@@ -35,9 +37,10 @@ struct Swing {
 }
 
 impl Pickup {
-    /// `area` is that of the record.
-    pub fn show(&mut self, ui: &Ui, area: Rect, song: Option<&str>, progress: f32) {
-        let needle = self.follow(ui, song, progress.clamp(0.0, 1.0));
+    /// `area` is that of the record. Without `progress` the needle is beside it.
+    pub fn show(&mut self, ui: &Ui, area: Rect, song: Option<&str>, progress: Option<f32>) {
+        let place = progress.map_or(BESIDE, |progress| progress.clamp(0.0, 1.0));
+        let needle = self.follow(ui, song, place);
         let radius = area.size().min_elem() / 2.0;
         arm::paint(ui, area.center(), radius, needle.place, needle.height);
     }

@@ -23,6 +23,8 @@ pub(super) const HEART_WIDTH: f32 = 22.0;
 const ALBUM_START: f32 = 0.55;
 /// Of the title and the artists together, where they share a line.
 const ARTISTS_START: f32 = 0.6;
+/// A row that is not as wide has no room for the album.
+const LEAST_WITH_ALBUM: f32 = 520.0;
 const ARROW_SIZE: f32 = 7.0;
 
 /// Where the parts of a song lie in its row.
@@ -35,6 +37,7 @@ pub(super) struct Columns {
     pub heart: Rect,
     pub stars: Rect,
     pub duration: Rect,
+    pub has_album: bool,
 }
 
 impl Columns {
@@ -48,17 +51,19 @@ impl Columns {
         let duration_left = inside.right() - DURATION_WIDTH;
         let stars_left = duration_left - GAP - stars::WIDTH;
         let heart_left = stars_left - GAP - HEART_WIDTH;
+        let has_album = row.width() >= LEAST_WITH_ALBUM;
         let album_left = inside.left() + inside.width() * ALBUM_START;
+        let names_right = if has_album { album_left } else { heart_left } - GAP;
         let cover = Rect::from_min_size(inside.min, Vec2::splat(COVER_SIZE));
         let (title, artists) = if is_compact {
-            let names = between(inside.left(), album_left - GAP);
+            let names = between(inside.left(), names_right);
             let artists_left = names.left() + names.width() * ARTISTS_START;
             (
                 between(names.left(), artists_left - GAP),
                 between(artists_left, names.right()),
             )
         } else {
-            between(cover.right() + GAP, album_left - GAP).split_top_bottom_at_fraction(0.5)
+            between(cover.right() + GAP, names_right).split_top_bottom_at_fraction(0.5)
         };
         Self {
             cover: (!is_compact).then_some(cover),
@@ -68,6 +73,7 @@ impl Columns {
             heart: between(heart_left, heart_left + HEART_WIDTH),
             stars: between(stars_left, stars_left + stars::WIDTH),
             duration: between(duration_left, inside.right()),
+            has_album,
         }
     }
 }

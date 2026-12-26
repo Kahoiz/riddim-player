@@ -17,6 +17,8 @@ use crate::{
 pub const NAME: &str = "settings";
 /// Where versions without other settings kept the theme.
 const THEME: &str = "theme";
+pub const SIDEBAR_WIDTH: f32 = 270.0;
+const DRAWER_WIDTH: f32 = 520.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,12 +38,17 @@ pub struct Settings {
     pub random_vinyl: bool,
     /// On the record, following the song.
     pub shows_pickup: bool,
+    /// While songs overlap for long enough.
+    pub changes_record: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
     /// second click.
     pub double_click_plays_lists: bool,
     /// Beside the timeline, instead of the length of the song.
     pub shows_time_left: bool,
     pub is_sidebar_folded: bool,
+    pub sidebar_width: f32,
+    /// Of the panel with the queue or the options.
+    pub drawer_width: f32,
     /// What plays, to others.
     pub shows_in_discord: bool,
     /// When the user signs in to the computer.
@@ -67,9 +74,12 @@ impl Default for Settings {
             label: LabelPicture::default(),
             random_vinyl: false,
             shows_pickup: false,
+            changes_record: false,
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,
+            sidebar_width: SIDEBAR_WIDTH,
+            drawer_width: DRAWER_WIDTH,
             shows_in_discord: false,
             opens_at_startup: false,
             home: HomeOptions::default(),
