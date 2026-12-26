@@ -1,5 +1,5 @@
-//! The button that puts a song among the liked songs, or an album or a podcast in
-//! the library, and takes it away.
+//! The button that puts a song among the liked songs, or an album, an artist or a
+//! podcast in the library, and takes it away.
 
 use eframe::egui::{CursorIcon, Id, Rect, Role, Sense, Ui, WidgetInfo};
 

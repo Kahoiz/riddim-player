@@ -23,11 +23,11 @@ way of that are left out.
 - **Star ratings**: half stars, sortable
 - **Playlists**: create, delete, drag songs in
 - **Folders** for playlists
-- **Favourites**: songs, albums and podcasts
+- **Favourites**: songs, albums, artists and podcasts
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts
 
-**Synced with Spotify**: playlists, liked songs, albums and podcasts.
+**Synced with Spotify**: playlists, liked songs, albums, artists and podcasts.
 
 **Copied from Spotify once**: folders. After that they stay on your computer, as do Home
 and ratings.

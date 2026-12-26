@@ -55,6 +55,7 @@ const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const COLLECTION_CONTENT_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 /// Holds both the liked songs and the saved albums.
 const SAVED_SET: &str = "collection";
+const FOLLOWED_ARTISTS_SET: &str = "artist";
 const FOLLOWED_SHOWS_SET: &str = "show";
 const SAVED_PAGE_SIZE: i32 = 300;
 const LIST_PAGE_SIZE: usize = 500;
@@ -247,6 +248,10 @@ impl Spotify {
         self.saved(FOLLOWED_SHOWS_SET, is_show).await
     }
 
+    pub async fn followed_artists(&self) -> Result<Vec<String>> {
+        self.saved(FOLLOWED_ARTISTS_SET, is_artist).await
+    }
+
     async fn show(&self, uri: &str) -> Result<metadata::Show> {
         let uris = [uri.to_owned()];
         let mut details = self.details(&uris, ExtensionKind::SHOW_V4).await?;
@@ -272,12 +277,16 @@ impl Spotify {
     }
 
     pub async fn portrayed(&self, uri: &str) -> Result<Artist> {
-        let artist = self.artist(uri).await?;
-        Ok(Artist {
-            uri: uri.to_owned(),
-            name: artist.name().to_owned(),
-            cover: portrait(&artist),
-        })
+        let details = self.artist(uri).await?;
+        Ok(artist(uri.to_owned(), &details))
+    }
+
+    pub async fn artists(&self, uris: &[String]) -> Result<HashMap<String, Artist>> {
+        let details = self.details(uris, ExtensionKind::ARTIST_V4).await?;
+        Ok(details
+            .into_iter()
+            .map(|(uri, details)| (uri.clone(), artist(uri, &details)))
+            .collect())
     }
 
     /// Albums first, then singles.
@@ -285,6 +294,23 @@ impl Spotify {
         let uris = releases(&self.artist(artist).await?)?;
         let mut albums = self.albums(&uris).await?;
         Ok(uris.iter().filter_map(|uri| albums.remove(uri)).collect())
+    }
+
+    /// The popular ones first, then those of each release.
+    pub async fn songs_by(&self, artist: &str) -> Result<Vec<Track>> {
+        let artist = self.artist(artist).await?;
+        let mut uris = popular_songs(&artist)?;
+        let releases = releases(&artist)?;
+        let albums = self.details(&releases, ExtensionKind::ALBUM_V4).await?;
+        for album in releases.iter().filter_map(|uri| albums.get(uri)) {
+            uris.extend(album_songs(album)?);
+        }
+        keep_first(&mut uris);
+        let mut details = self.details(&uris, ExtensionKind::TRACK_V4).await?;
+        let songs = uris.iter().filter_map(|uri| details.remove_entry(uri));
+        Ok(each_recording(songs)
+            .map(|(uri, details)| track(uri, &details))
+            .collect())
     }
 
     /// When only the songs can be found, the artists and albums are those the
@@ -1013,6 +1039,18 @@ fn releases(artist: &metadata::Artist) -> Result<Vec<String>> {
         .collect()
 }
 
+/// A single is often on an album too, as another song to Spotify.
+fn each_recording(
+    songs: impl Iterator<Item = (String, metadata::Track)>,
+) -> impl Iterator<Item = (String, metadata::Track)> {
+    let mut seen = HashSet::new();
+    songs.filter(move |(_, song)| {
+        let mut ids = song.external_id.iter();
+        let recording = ids.find(|id| id.type_() == "isrc");
+        recording.is_none_or(|recording| seen.insert(recording.id().to_owned()))
+    })
+}
+
 fn albums_of(songs: &[(String, metadata::Track)]) -> Result<Vec<Album>> {
     let mut albums = Vec::new();
     for (_, song) in songs {
@@ -1096,6 +1134,14 @@ fn large_portrait(artist: &metadata::Artist) -> Option<String> {
     Some(hex(image.file_id()))
 }
 
+fn artist(uri: String, details: &metadata::Artist) -> Artist {
+    Artist {
+        uri,
+        name: details.name().to_owned(),
+        cover: portrait(details),
+    }
+}
+
 fn portrait(artist: &metadata::Artist) -> Option<String> {
     image(&artist.portrait_group.image, Size::SMALL)
 }
@@ -1127,6 +1173,8 @@ pub fn is_album(uri: &str) -> bool {
 fn set_with(uri: &str) -> &'static str {
     if is_show(uri) {
         FOLLOWED_SHOWS_SET
+    } else if is_artist(uri) {
+        FOLLOWED_ARTISTS_SET
     } else {
         SAVED_SET
     }
@@ -1431,6 +1479,41 @@ mod tests {
         };
         let expected = [1, 3, 4].map(|id| uri_of("album", &[id; 16]).unwrap());
         assert_eq!(releases(&artist).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_recording_counts_once_however_many_releases_it_is_on() {
+        let song = |uri: &str, ids: &[(&str, &str)]| {
+            let external_id = ids.iter().map(|(kind, id)| metadata::ExternalId {
+                type_: Some((*kind).into()),
+                id: Some((*id).into()),
+                ..Default::default()
+            });
+            let details = metadata::Track {
+                external_id: external_id.collect(),
+                ..Default::default()
+            };
+            (uri.to_owned(), details)
+        };
+        let songs = [
+            song("single", &[("isrc", "one")]),
+            song("on the album", &[("upc", "x"), ("isrc", "one")]),
+            song("another", &[("upc", "x"), ("isrc", "two")]),
+            song("unknown", &[]),
+            song("unknown too", &[]),
+        ];
+        let kept: Vec<String> = each_recording(songs.into_iter())
+            .map(|(uri, _)| uri)
+            .collect();
+        assert_eq!(kept, ["single", "another", "unknown", "unknown too"]);
+    }
+
+    #[test]
+    fn what_is_saved_goes_where_spotify_keeps_its_kind() {
+        assert_eq!(set_with("spotify:artist:x"), "artist");
+        assert_eq!(set_with("spotify:show:x"), "show");
+        assert_eq!(set_with("spotify:album:x"), "collection");
+        assert_eq!(set_with("spotify:track:x"), "collection");
     }
 
     #[test]

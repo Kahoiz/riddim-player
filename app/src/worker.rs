@@ -48,6 +48,7 @@ use crate::{
 
 pub const PLAYLISTS: &str = "playlists";
 pub const ALBUMS: &str = "albums";
+pub const ARTISTS: &str = "artists";
 pub const SHOWS: &str = "shows";
 /// The folder Soloist is in.
 const SOLOIST: &str = "soloist";
@@ -64,9 +65,13 @@ const LONGEST_CHANGE: Duration = Duration::from_secs(20);
 pub enum Request {
     Playlists,
     Albums,
+    /// Those the user follows.
+    Artists,
     /// The podcasts the user follows.
     Shows,
     List(String),
+    /// Every song of an artist.
+    SongsBy(String),
     Search {
         list: String,
         query: String,
@@ -121,12 +126,17 @@ pub enum Event {
     Albums(Vec<Album>),
     /// One that was opened without being saved.
     Album(Album),
+    Artists(Vec<Artist>),
     Shows(Vec<Show>),
     /// One that was opened without being followed.
     Show(Show),
     Tracks {
         list: String,
         tracks: Vec<Track>,
+    },
+    SongsBy {
+        artist: String,
+        songs: Vec<Track>,
     },
     /// A playlist that already has the song it was to get.
     Refused(String),
@@ -413,6 +423,7 @@ impl Library {
             Request::Playlists => self.playlists().await,
             Request::About => self.about().await,
             Request::Albums => self.albums().await,
+            Request::Artists => self.artists().await,
             Request::Shows => self.shows().await,
             Request::List(uri) if is_artist(uri) => self.artist(uri).await,
             Request::List(uri) if is_album(uri) => self.album(uri).await,
@@ -422,6 +433,7 @@ impl Library {
                 self.list(uri).await
             }
             Request::List(uri) => self.list(uri).await,
+            Request::SongsBy(artist) => self.songs_by(artist).await,
             Request::Search { list, query } => self.search(list, query).await,
             Request::CreatePlaylist { name, songs } => self.create_playlist(name, songs).await,
             Request::DeletePlaylists(playlists) => self.delete_playlists(playlists).await,
@@ -473,6 +485,16 @@ impl Library {
         let albums: Vec<Album> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
         self.store.write(ALBUMS, &albums)?;
         self.events.send(Event::Albums(albums));
+        Ok(())
+    }
+
+    async fn artists(&self) -> Result<()> {
+        let _turn = self.library.lock().await;
+        let uris = self.spotify.followed_artists().await?;
+        let mut details = self.spotify.artists(&uris).await?;
+        let artists: Vec<Artist> = uris.iter().filter_map(|uri| details.remove(uri)).collect();
+        self.store.write(ARTISTS, &artists)?;
+        self.events.send(Event::Artists(artists));
         Ok(())
     }
 
@@ -558,6 +580,15 @@ impl Library {
         music
     }
 
+    async fn songs_by(&self, artist: &str) -> Result<()> {
+        let songs = self.spotify.songs_by(artist).await?;
+        self.events.send(Event::SongsBy {
+            artist: artist.to_owned(),
+            songs,
+        });
+        Ok(())
+    }
+
     /// Waits for earlier changes, but not for ever.
     async fn change<T>(&self, change: impl Future<Output = Result<T>>) -> Result<T> {
         in_turn(&self.playlist_changes, change).await
@@ -575,6 +606,12 @@ impl Library {
                     let albums = with_saved(albums, album, saved, |album| &album.uri);
                     self.store.write(ALBUMS, &albums)
                 }
+                LibraryItem::Artist(artist) => {
+                    self.spotify.set_saved(&artist.uri, saved).await?;
+                    let artists = self.store.read(ARTISTS).unwrap_or_default();
+                    let artists = with_saved(artists, artist, saved, |artist| &artist.uri);
+                    self.store.write(ARTISTS, &artists)
+                }
                 LibraryItem::Show(show) => {
                     self.spotify.set_saved(&show.uri, saved).await?;
                     let shows = self.store.read(SHOWS).unwrap_or_default();
@@ -587,6 +624,8 @@ impl Library {
         if self.saves_under_way.fetch_sub(1, Ordering::Relaxed) == 1 {
             let albums = self.store.read(ALBUMS).unwrap_or_default();
             self.events.send(Event::Albums(albums));
+            let artists = self.store.read(ARTISTS).unwrap_or_default();
+            self.events.send(Event::Artists(artists));
             let shows = self.store.read(SHOWS).unwrap_or_default();
             self.events.send(Event::Shows(shows));
         }

@@ -5,20 +5,20 @@ use std::{collections::HashMap, ops::RangeInclusive};
 
 use eframe::{
     egui::{
-        Color32, Id, Mesh, Rect, RichText, Sense, TextureId, Ui, UiBuilder, Vec2, epaint::Vertex,
-        lerp, pos2, vec2,
+        Color32, FontId, Id, Mesh, Rect, RichText, Sense, TextureId, Ui, UiBuilder, Vec2,
+        epaint::Vertex, lerp, pos2, vec2,
     },
     emath::TSTransform,
 };
 
-use super::{App, Page};
+use super::{App, Page, heart};
 use crate::{
     add_to_home,
     collection::Opened,
     covers::{glow_of, small_portrait},
     folder_page,
     home::{Item, Kind},
-    model::{Album, Artist, List, Release},
+    model::{Album, Artist, LibraryItem, List, Release},
     motion::{self, Entrance, Way},
     spotify::is_artist,
     widgets::{accent, one_line, pressed, tab},
@@ -29,6 +29,8 @@ const BANNER_HEIGHT: f32 = 200.0;
 const NAME_SIZE: f32 = 34.0;
 const NAME_HEIGHT: f32 = 44.0;
 const MARGIN: f32 = 12.0;
+/// Behind the name.
+const HEART_GAP: f32 = 12.0;
 /// The part of a folded banner that fades, so that the name on it can be read.
 const FADING: f32 = 0.7;
 /// What to show of a picture that is too high, from its top. Faces are near it.
@@ -133,19 +135,17 @@ impl App {
 
     /// The one whose page this is, for the front page. The banner may be a
     /// portrait. Without one, the cover of a song has to do.
-    pub(super) fn artist_shown(&self, uri: &str) -> Option<Item> {
+    pub(super) fn artist_shown(&self, uri: &str) -> Option<Artist> {
         let Page::Songs(artist) = &self.page else {
             return None;
         };
         let banner = self.artist_pages.banners.get(uri);
         let portrait = banner.and_then(|id| small_portrait(id));
         let of_song = || self.tracks.first()?.cover.clone();
-        (artist.uri == uri && is_artist(uri)).then(|| {
-            Item::from(&Artist {
-                uri: uri.to_owned(),
-                name: artist.name.clone(),
-                cover: portrait.or_else(of_song),
-            })
+        (artist.uri == uri && is_artist(uri)).then(|| Artist {
+            uri: uri.to_owned(),
+            name: artist.name.clone(),
+            cover: portrait.or_else(of_song),
         })
     }
 
@@ -172,7 +172,8 @@ impl App {
         let unfolded = self.artist_pages.unfolded();
         let size = vec2(ui.available_width(), self.artist_pages.banner_height());
         let (area, response) = ui.allocate_exact_size(size, Sense::click());
-        if let Some(item) = self.artist_shown(&artist.uri) {
+        let shown_artist = self.artist_shown(&artist.uri);
+        if let Some(item) = shown_artist.as_ref().map(Item::from) {
             response.context_menu(|ui| {
                 add_to_home::menu(ui, Kind::Artists, || vec![item.clone()]);
             });
@@ -195,8 +196,20 @@ impl App {
             let mut on_top = ui.new_child(UiBuilder::new().max_rect(area));
             on_top.multiply_opacity(1.0 - unfolded);
             let name = Rect::from_min_max(pos2(area.left(), area.bottom() - NAME_HEIGHT), area.max);
+            let mut name = name.shrink2(vec2(MARGIN, 0.0));
+            if let Some(shown_artist) = shown_artist.filter(|_| unfolded < 1.0) {
+                name.max.x -= HEART_GAP + heart::SIZE;
+                let font = FontId::proportional(NAME_SIZE);
+                let text = artist.name.clone();
+                let text = ui
+                    .painter()
+                    .layout_no_wrap(text, font, Color32::PLACEHOLDER);
+                let left = name.left() + text.size().x.min(name.width()) + HEART_GAP;
+                let area = Rect::from_x_y_ranges(left..=left + heart::SIZE, name.y_range());
+                self.heart_of(&on_top, LibraryItem::Artist(shown_artist), area);
+            }
             let text = RichText::new(&artist.name).size(NAME_SIZE).strong();
-            one_line(&mut on_top, name.shrink2(vec2(MARGIN, 0.0)), text);
+            one_line(&mut on_top, name, text);
         }
         if unfolded < 1.0 {
             ui.multiply_opacity(1.0 - unfolded);

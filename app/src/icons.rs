@@ -29,6 +29,7 @@ pub enum Icon {
     Queue,
     Playlists,
     Albums,
+    Artists,
     Podcasts,
     Bin,
     Star,
@@ -177,6 +178,11 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         Icon::Albums => {
             canvas.arc((0.0, 0.0), 0.95, 0.0, TAU);
             canvas.dot((0.0, 0.0), 0.3);
+        }
+        Icon::Artists => {
+            canvas.arc((0.0, -0.45), 0.42, 0.0, TAU);
+            canvas.arc((0.0, 0.9), 0.8, PI, TAU);
+            canvas.line(&[(-0.8, 0.9), (0.8, 0.9)]);
         }
         Icon::Podcasts => canvas.antenna(),
         Icon::Sidebar(is_open) => {

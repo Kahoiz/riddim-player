@@ -29,6 +29,7 @@ const GLOW: f32 = 0.35;
 pub enum Goal {
     LikedSongs,
     Albums,
+    Artists,
     Podcasts,
 }
 

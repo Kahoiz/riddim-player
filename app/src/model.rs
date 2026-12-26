@@ -55,6 +55,7 @@ pub struct Show {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LibraryItem {
     Album(Album),
+    Artist(Artist),
     Show(Show),
 }
 
@@ -132,7 +133,7 @@ impl Release {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Artist {
     pub uri: String,
     pub name: String,

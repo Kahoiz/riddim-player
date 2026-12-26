@@ -300,6 +300,7 @@ impl App {
         };
         app.request(Request::Playlists);
         app.request(Request::Albums);
+        app.request(Request::Artists);
         app.request(Request::Shows);
         if app.settings.opens_at_startup {
             // It may have been moved since.
@@ -500,6 +501,10 @@ impl App {
         self.awaited = None;
         let list = list.to_owned();
         self.show_at_once(track, Some(list.clone()));
+        if is_artist(&list) {
+            // Only the popular ones are here.
+            self.request(Request::SongsBy(list.clone()));
+        }
         self.command(Command::Play { list, songs, index });
     }
 
@@ -595,6 +600,7 @@ impl App {
                     self.report_unsaved(imported.map(|()| None));
                 }
                 Event::Albums(albums) => self.collection.set_albums(albums),
+                Event::Artists(artists) => self.collection.set_artists(artists),
                 Event::Shows(shows) => self.collection.set_shows(shows),
                 Event::Show(show) => {
                     self.opened_shows.insert(show.uri.clone(), show);
@@ -627,6 +633,12 @@ impl App {
                     if matches!(self.arrival, Arrival::Awaited) {
                         self.arrival = Arrival::Later(Entrance::new(Way::AtOnce));
                     }
+                }
+                Event::SongsBy { artist, songs } => {
+                    self.command(Command::Extend {
+                        list: artist,
+                        songs,
+                    });
                 }
                 Event::Found { list, mut found } if self.page.shows(&list) => {
                     if let Some(query) = list.strip_prefix(SEARCH) {
@@ -2067,7 +2079,8 @@ mod tests {
         assert!(window.find("l").unwrap().x < title.x - 200.0);
         assert!(window.app.record_place() == Place::Player);
         assert!(button(&window).x < 62.0, "to open it again");
-        let picture = pos2(31.0, two.y + 3.0 * 32.0);
+        // Four tabs come above it, and the filter is gone.
+        let picture = pos2(31.0, two.y + 4.0 * 32.0 - 34.0);
         window.click(picture);
         window.settle();
         assert!(window.app.page.shows("two"), "its picture is still there");
@@ -2423,6 +2436,143 @@ mod tests {
             assert_eq!(window.drawn(size)[0].center(), heart, "it can be undone");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_artist_is_followed_on_the_banner_and_is_then_in_the_sidebar() {
+        let (store, mut window) = with_playlists("follow");
+        let (mut asked, events) = listen(&mut window.app);
+        let mut saved = move || -> Vec<(LibraryItem, bool)> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::Save { item, saved } => Some((item, saved)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let joni = Artist {
+            uri: "spotify:artist:joni".into(),
+            name: "Joni".into(),
+            cover: None,
+        };
+        window.app.open(Page::Songs(List {
+            uri: joni.uri.clone(),
+            name: joni.name.clone(),
+        }));
+        window.settle();
+        let heart = || Id::unique("save");
+        let place = window.context.read_response(heart()).unwrap().rect;
+        let name = window.find("Joni").unwrap();
+        assert!(place.left() > name.x && place.y_range().contains(name.y));
+        window.click(place.center());
+        window.settle();
+        assert_eq!(saved(), [(LibraryItem::Artist(joni.clone()), true)]);
+
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.click(window.tab("Artists"));
+        window.settle();
+        let row = window.find("Joni").unwrap();
+        assert!(row.x < SIDEBAR_WIDTH);
+        window.click(row);
+        window.settle();
+        assert!(window.app.page.shows(&joni.uri));
+        window.click(place.center());
+        window.settle();
+        assert_eq!(saved(), [(LibraryItem::Artist(joni.clone()), false)]);
+        assert!(window.app.collection.artists().is_empty());
+
+        events.send(Event::Artists(vec![joni])).unwrap();
+        window.settle();
+        assert_eq!(window.app.collection.artists().len(), 1);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn every_tab_has_room_for_its_name() {
+        let (store, mut window) = with_playlists("tab-names");
+        window.context.add_font(font());
+        window.settle();
+        for name in ["Playlists", "Albums", "Artists", "Podcasts"] {
+            window.click(window.tab(name));
+            window.settle();
+            let tab = window.context.read_response(Id::unique(("tab", name)));
+            let tab = tab.unwrap().rect;
+            let text = window.context.fonts_mut(|fonts| {
+                let font = eframe::egui::FontId::proportional(14.0);
+                fonts.layout_no_wrap(name.to_owned(), font, eframe::egui::Color32::WHITE)
+            });
+            // It is centered together with its icon.
+            let left = window.find(name).unwrap().x - text.size().x / 2.0;
+            let right = left + text.size().x;
+            assert!(right <= tab.right(), "{name} ends at {right} of {tab}");
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_tab_shows_only_what_the_user_looks_for() {
+        let (store, mut window) = with_playlists("filter");
+        let playlists = ["One", "Two"].map(|name| Playlist {
+            uri: name.to_lowercase(),
+            name: name.into(),
+            ..Playlist::default()
+        });
+        window.app.collection.set_playlists(playlists.into());
+        let folder = crate::folders::SpotifyFolder {
+            id: "folder".into(),
+            name: "Folded away".into(),
+            playlists: vec!["two".into()],
+        };
+        window.app.collection.import_folders(vec![folder]).unwrap();
+        let artist = |name: &str| Artist {
+            uri: format!("spotify:artist:{name}"),
+            name: name.into(),
+            cover: None,
+        };
+        window
+            .app
+            .collection
+            .set_artists(["Joni", "Ella"].map(artist).into());
+        window.settle();
+        let field = window.find("Filter").unwrap();
+        let look_for = |window: &mut Window, text: &str| {
+            window.click(field);
+            window.draw(vec![Input::Text(text.into())]);
+            window.settle();
+        };
+        look_for(&mut window, "tW");
+        assert!(window.find("Two").is_some(), "also from a folder");
+        for gone in ["One", "Home", "Liked Songs", "Folded away", "Filter"] {
+            let is_there = |(text, place): &(String, Pos2)| text == gone && place.x < SIDEBAR_WIDTH;
+            assert!(!window.texts.iter().any(is_there), "{gone}");
+        }
+
+        window.click(window.tab("Artists"));
+        window.settle();
+        assert!(window.find("Joni").is_some() && window.find("Ella").is_some());
+        look_for(&mut window, " ell");
+        assert!(window.find("Ella").is_some());
+        assert_eq!(window.find("Joni"), None);
+        let escape = Input::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        window.draw(vec![escape]);
+        window.settle();
+        assert!(window.find("Joni").is_some() && window.find("Filter").is_some());
+
+        look_for(&mut window, "?*");
+        assert_eq!(window.find("Ella"), None);
+        window.app.settings.is_sidebar_folded = true;
+        window.settle();
+        assert!(
+            window.app.collection.filter.is_empty(),
+            "nothing would tell of it"
+        );
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]
@@ -4757,6 +4907,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn an_artist_goes_on_with_every_song_after_the_popular_ones() {
+        let (store, mut window) = with_playlists("whole-artist");
+        let (mut asked, mut commands, events) = listen_to_all(&mut window.app);
+        let mut all_asked = move || -> Vec<String> {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter_map(|request| match request {
+                    Request::SongsBy(artist) => Some(artist),
+                    _ => None,
+                })
+                .collect()
+        };
+        window
+            .app
+            .play_songs("spotify:album:x", vec![named("a")], 0);
+        assert!(all_asked().is_empty(), "an album is whole");
+
+        let artist = "spotify:artist:x".to_owned();
+        window.app.play_songs(&artist, vec![named("a")], 0);
+        assert_eq!(all_asked(), [artist.as_str()]);
+        assert_eq!(played(&mut commands).len(), 2, "without waiting");
+
+        let songs = vec![named("a"), named("b")];
+        let every_song = Event::SongsBy {
+            artist: artist.clone(),
+            songs: songs.clone(),
+        };
+        events.send(every_song).unwrap();
+        window.settle();
+        let is_extended = std::iter::from_fn(|| commands.try_recv().ok()).any(|command| {
+            matches!(command, Command::Extend { list, songs: more } if list == artist && more == songs)
+        });
+        assert!(is_extended);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     fn with_playlists(name: &str) -> (Store, Window) {

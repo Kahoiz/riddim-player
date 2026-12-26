@@ -312,7 +312,9 @@ impl App {
 
     /// Something on this page may be known from nowhere else.
     fn known_item(&self, uri: &str) -> Option<Item> {
-        let elsewhere = self.item_of(uri).or_else(|| self.artist_shown(uri));
+        let elsewhere = self
+            .item_of(uri)
+            .or_else(|| self.artist_shown(uri).as_ref().map(Item::from));
         elsewhere.or_else(|| {
             let picked = self.home.modules.iter().flat_map(|module| &module.items);
             let played = Recents::KINDS
