@@ -2,20 +2,22 @@
 //! what there is to know about it.
 
 use eframe::egui::{
-    Align, Align2, CornerRadius, FontId, Id, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
-    pos2, vec2,
+    Align, Align2, FontId, Id, Layout, Rect, RichText, Sense, TextureId, Ui, UiBuilder, Vec2, pos2,
+    vec2,
 };
 
 use super::{App, Page, ROW_PADDING, arrival::Arrival, cover, header, heart};
 use crate::{
+    add_to_home,
     covers::large_version,
-    icons::{self, Icon},
+    home::Item,
+    icons,
     liking::{self, Goal},
     links::{self, Pointed},
     model::{Album, LIKED_SONGS, LibraryItem, List, Playlist, Show, Track},
     play_button,
     spotify::{is_album, is_show},
-    widgets::{accent, is_fully_shown, one_line, paint_cover, quarters},
+    widgets::{is_fully_shown, one_line, paint_cover, quarters},
     worker::Request,
 };
 
@@ -124,6 +126,17 @@ impl App {
         followed.or_else(|| self.opened_shows.get(uri))
     }
 
+    /// For the front page.
+    pub(super) fn item_of(&self, list: &str) -> Option<Item> {
+        if list == LIKED_SONGS {
+            return Some(Item::liked_songs());
+        }
+        let playlist = self.known_playlist(list).map(Item::from);
+        let album = || self.known_album(list).map(Item::from);
+        let show = || self.known_show(list).map(Item::from);
+        playlist.or_else(album).or_else(show)
+    }
+
     pub(super) fn known_playlist(&self, uri: &str) -> Option<&Playlist> {
         let own = self.collection.playlist(uri);
         own.or_else(|| self.found_playlists.get(uri))
@@ -132,49 +145,59 @@ impl App {
     fn list_picture(&mut self, ui: &mut Ui, list: &List, area: Rect) {
         let response = ui.interact(area, Id::unique("picture"), Sense::click());
         if list.uri == LIKED_SONGS {
-            let tile = accent(ui).gamma_multiply(0.2);
-            ui.painter().rect_filled(area, CornerRadius::same(3), tile);
-            icons::paint(
-                ui.painter(),
-                Icon::Heart(true),
-                area,
-                HEART_SIZE,
-                accent(ui),
-            );
+            icons::paint_heart_tile(ui, area, HEART_SIZE);
         } else if is_album(&list.uri) || is_show(&list.uri) {
             let album = self.known_album(&list.uri).map(|album| &album.large_cover);
             let show = self.known_show(&list.uri).map(|show| &show.large_cover);
             let large = album.or(show).cloned().flatten();
             let small = self.tracks.first().and_then(|track| track.cover.clone());
-            self.large_cover(ui, small.as_deref(), large.as_deref(), area);
+            self.large_cover(ui, small.as_deref(), large.as_deref(), area, paint_cover);
         } else {
             let covers = self.known_playlist(&list.uri);
             let covers = covers.map_or_else(Vec::new, |playlist| playlist.covers.clone());
             if let [_, _, _, _] = covers.as_slice() {
                 for (id, area) in covers.iter().zip(quarters(area)) {
-                    self.large_cover(ui, Some(id), large_version(id).as_deref(), area);
+                    self.large_cover(
+                        ui,
+                        Some(id),
+                        large_version(id).as_deref(),
+                        area,
+                        paint_cover,
+                    );
                 }
             } else {
                 let id = covers.first().map(String::as_str);
                 let large = id.and_then(large_version);
-                self.large_cover(ui, id, large.as_deref(), area);
+                self.large_cover(ui, id, large.as_deref(), area, paint_cover);
             }
         }
         if play_button::in_corner(ui, &response, area) && response.clicked() {
             self.play(0);
         }
+        if let Some(item) = self.item_of(&list.uri) {
+            let menu = |ui: &mut Ui| add_to_home::menu(ui, item.kind(), || vec![item.clone()]);
+            response.context_menu(menu);
+        }
     }
 
     /// The small one fills in until the large one is here.
-    fn large_cover(&mut self, ui: &Ui, small: Option<&str>, large: Option<&str>, area: Rect) {
+    /// `paint` gives it its shape.
+    pub(super) fn large_cover(
+        &mut self,
+        ui: &Ui,
+        small: Option<&str>,
+        large: Option<&str>,
+        area: Rect,
+        paint: fn(&Ui, Option<TextureId>, Rect),
+    ) {
         let large = cover(&mut self.covers, &self.worker, large);
         let is_large_there = large.is_some_and(|large| is_fully_shown(ui, large));
         if !is_large_there {
             let small = cover(&mut self.covers, &self.worker, small);
-            paint_cover(ui, small, area);
+            paint(ui, small, area);
         }
         if large.is_some() {
-            paint_cover(ui, large, area);
+            paint(ui, large, area);
         }
     }
 

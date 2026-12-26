@@ -1,6 +1,6 @@
 [package]
 name = "riddim"
-version = "1.0.0"
+version = "1.2.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -34,9 +34,10 @@ wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"], 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
-# For the equalizer. The first builds on the second, which can also set volumes.
+# For the equalizer. The first builds on the second, which can also set volumes,
+# and makes the buttons at the taskbar.
 wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Lists the sound devices.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

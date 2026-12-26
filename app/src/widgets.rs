@@ -2,10 +2,13 @@
 
 use eframe::egui::{
     Align, Align2, Color32, CornerRadius, FontId, Id, Label, Layout, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder, pos2,
+    RichText, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder, epaint::RectShape, pos2,
 };
 
 use crate::motion;
+
+/// Of a picture.
+const WHOLE: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
 
 /// For what is on, chosen or playing. egui has it as the colour of links.
 pub fn accent(ui: &Ui) -> Color32 {
@@ -73,11 +76,25 @@ pub fn paint_cover(ui: &Ui, cover: Option<TextureId>, area: Rect) {
             if shown < 1.0 {
                 paint_no_cover(ui, area);
             }
-            let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            let tint = Color32::WHITE.gamma_multiply(shown);
-            ui.painter().image(texture, area, whole, tint);
+            ui.painter()
+                .image(texture, area, WHOLE, Color32::WHITE.gamma_multiply(shown));
         }
         None => paint_no_cover(ui, area),
+    }
+}
+
+/// For artists.
+pub fn paint_portrait(ui: &Ui, portrait: Option<TextureId>, area: Rect) {
+    let round = CornerRadius::from(area.width() / 2.0);
+    let shown = portrait.map_or(0.0, |portrait| opacity(ui, portrait));
+    if shown < 1.0 {
+        let fill = ui.visuals().faint_bg_color;
+        ui.painter().rect_filled(area, round, fill);
+    }
+    if let Some(portrait) = portrait {
+        let tint = Color32::WHITE.gamma_multiply(shown);
+        let shape = RectShape::filled(area, round, tint).with_texture(portrait, WHOLE);
+        ui.painter().add(shape);
     }
 }
 

@@ -5,6 +5,8 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::rgb::{Rgb, legible};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
@@ -25,6 +27,7 @@ pub enum Accent {
     Pink,
     Orange,
     Green,
+    Own(Rgb),
 }
 
 impl Accent {
@@ -45,6 +48,7 @@ impl Accent {
             Self::Pink => "Pink",
             Self::Orange => "Orange",
             Self::Green => "Green",
+            Self::Own(_) => "Any color",
         }
     }
 
@@ -53,6 +57,7 @@ impl Accent {
     pub fn color(self, is_dark: bool) -> Option<Color32> {
         let (on_dark, on_light) = match self {
             Self::OfTheme => return None,
+            Self::Own(color) => (color.into(), color.into()),
             Self::Blue => (DARK.accent, LIGHT.accent),
             Self::Purple => (
                 Color32::from_rgb(190, 140, 255),
@@ -196,6 +201,10 @@ impl Theme {
 
 /// How much of a chosen accent is behind the choice that is made.
 const CHOSEN_SHARE: f32 = 0.3;
+/// How far things are from the background towards the strongest text.
+const WEAK_SHARE: f32 = 0.62;
+const TEXT_SHARE: f32 = 0.75;
+const HOVERED_SHARE: f32 = 0.1;
 
 fn visuals(colors: &Colors, accent: Accent) -> Visuals {
     let mut visuals = if colors.is_dark {
@@ -245,9 +254,11 @@ fn visuals(colors: &Colors, accent: Accent) -> Visuals {
     visuals.selection.stroke.color = colors.chosen_text;
     visuals.hyperlink_color = colors.accent;
     if let Some(accent) = accent.color(colors.is_dark) {
+        let accent = legible(accent, colors.background);
+        let chosen = colors.background.lerp_to_gamma(accent, CHOSEN_SHARE);
         visuals.hyperlink_color = accent;
-        visuals.selection.bg_fill = colors.background.lerp_to_gamma(accent, CHOSEN_SHARE);
-        visuals.selection.stroke.color = colors.strong;
+        visuals.selection.bg_fill = chosen;
+        visuals.selection.stroke.color = legible(colors.strong, chosen);
     }
     visuals.weak_text_color = Some(colors.weak);
     visuals.warn_fg_color = colors.problem;
@@ -260,19 +271,26 @@ fn visuals(colors: &Colors, accent: Accent) -> Visuals {
     visuals
 }
 
+/// For what lies on another colour than that of the page.
+pub fn adapt(visuals: &mut Visuals, background: Color32) {
+    let strong = legible(visuals.strong_text_color(), background);
+    let between = |share: f32| background.lerp_to_gamma(strong, share);
+    visuals.weak_text_color = Some(legible(between(WEAK_SHARE), background));
+    visuals.hyperlink_color = legible(visuals.hyperlink_color, background);
+    visuals.widgets.noninteractive.fg_stroke.color = legible(between(TEXT_SHARE), background);
+    visuals.widgets.hovered.fg_stroke.color = strong;
+    visuals.widgets.active.fg_stroke.color = strong;
+    visuals.widgets.hovered.weak_bg_fill = between(HOVERED_SHARE);
+    visuals.widgets.active.weak_bg_fill = between(HOVERED_SHARE);
+    visuals.faint_bg_color = between(HOVERED_SHARE);
+    // What is on an accent has the colour behind it.
+    visuals.panel_fill = background;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// As in <https://www.w3.org/TR/WCAG21/#dfn-contrast-ratio>.
-    fn contrast(one: Color32, other: Color32) -> f32 {
-        let brightness = |color: Color32| {
-            let [red, green, blue, _] = egui::Rgba::from(color).to_array();
-            0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05
-        };
-        let (one, other) = (brightness(one), brightness(other));
-        one.max(other) / one.min(other)
-    }
+    use crate::rgb::contrast;
 
     #[test]
     fn everything_can_be_read_in_every_theme() {
@@ -281,9 +299,12 @@ mod tests {
             ("light", &LIGHT),
             ("catppuccin", &CATPPUCCIN),
         ];
+        let own = [[0, 0, 0], [255, 255, 255], [255, 255, 0], [0, 0, 255]];
+        let own = own.map(|color| Accent::Own(Rgb(color)));
+        let accents: Vec<Accent> = Accent::ALL.into_iter().chain(own).collect();
         let looks = sets
             .iter()
-            .flat_map(|set| Accent::ALL.map(|accent| (set.0, set.1, accent)));
+            .flat_map(|set| accents.iter().map(|accent| (set.0, set.1, *accent)));
         for (theme, colors, accent) in looks {
             let visuals = visuals(colors, accent);
             let behind = visuals.panel_fill;
@@ -324,6 +345,32 @@ mod tests {
                     contrast >= enough,
                     "{what}, {accent:?} in {theme}: {contrast}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn everything_can_be_read_on_any_color() {
+        for background in [
+            Color32::BLACK,
+            Color32::WHITE,
+            Color32::from_gray(118),
+            Color32::from_rgb(255, 255, 0),
+            Color32::from_rgb(0, 0, 255),
+            Color32::from_rgb(200, 60, 60),
+        ] {
+            for colors in [&DARK, &LIGHT, &CATPPUCCIN] {
+                let mut visuals = visuals(colors, Accent::OfTheme);
+                adapt(&mut visuals, background);
+                for front in [
+                    visuals.strong_text_color(),
+                    visuals.text_color(),
+                    visuals.weak_text_color(),
+                    visuals.hyperlink_color,
+                ] {
+                    let contrast = contrast(front, background);
+                    assert!(contrast >= 4.5, "{front:?} on {background:?}: {contrast}");
+                }
             }
         }
     }

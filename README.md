@@ -19,6 +19,7 @@ way of that are left out.
 
 ### Library
 
+- **Home**: your own page of albums, artists, songs, playlists, podcasts and recents
 - **Star ratings**: half stars, sortable
 - **Playlists**: create, delete, drag songs in
 - **Folders** for playlists
@@ -26,7 +27,7 @@ way of that are left out.
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts
 
-Ratings and folders stay on your computer.
+Home, ratings and folders stay on your computer.
 
 ### Playback
 
@@ -38,9 +39,9 @@ Ratings and folders stay on your computer.
 
 ### Look
 
-- **Themes**: dark, light, Catppuccin, five accent colours
-- **Layout**: compact list, folding side panel
-- **Vinyl**: spins with the song, eight colours, four finishes
+- **Themes**: dark, light, Catppuccin, any accent colour
+- **Layout**: shelves or a board for Home, compact list, folding side panel
+- **Vinyl**: spins with the song, any colour, four finishes
 
 ## Numbers
 
@@ -129,7 +130,7 @@ and offers to restart.
 Riddim does not collect, track or sell your data. It has no server, no accounts and no
 analytics.
 
-- **On your computer**: ratings, folders, settings, API key and sign-in
+- **On your computer**: Home, Recents, ratings, folders, settings, API key and sign-in
 - **Spotify**: gets what you play, search for and change, as with its own app. Its
   [privacy policy](https://www.spotify.com/legal/privacy-policy/) applies
 - **GitHub**: asked for updates, told nothing about you beyond what any download does

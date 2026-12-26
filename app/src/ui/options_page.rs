@@ -2,12 +2,14 @@
 //! app and the account.
 
 use eframe::egui::{
-    Align, Align2, Color32, ComboBox, Context, FontId, Key, Label, Layout, RichText, Role,
-    ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, ViewportCommand, WidgetInfo, vec2,
+    Align, Align2, ComboBox, Context, FontId, Key, Label, Layout, RichText, ScrollArea, Sense,
+    TextEdit, Ui, ViewportCommand, vec2,
 };
 
 use super::{App, Page, SMALLEST_WINDOW, header};
 use crate::{
+    color_picker::{own_swatch, swatch},
+    home::{self, Background, HomeOptions},
     icons::{self, Icon},
     settings::{self, Settings},
     soloist::{ApiKey, LONGEST_KEY},
@@ -18,7 +20,7 @@ use crate::{
     tone::{self, Tone},
     tone_graph,
     vinyl::{Finish, LabelPicture, Place, VinylColor},
-    widgets::{accent, paint_focus, pressed},
+    widgets::{accent, pressed},
     worker::Request,
 };
 
@@ -39,8 +41,6 @@ const SAVED_KEY: &str = "••••••••••••••••";
 const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
 const SYSTEM_DEVICE: &str = "System default";
 const CACHE_WIDTH: f32 = 52.0;
-const SWATCH_SIZE: f32 = 26.0;
-const SWATCH_RADIUS: f32 = 8.0;
 const SIZES: [(f32, &str); 6] = [
     (0.8, "80%"),
     (0.9, "90%"),
@@ -104,6 +104,8 @@ impl App {
         vinyl(ui, &mut chosen);
         section(ui, "Usability");
         usability(ui, &mut chosen);
+        section(ui, "Home");
+        home(ui, &mut chosen.home);
         section(ui, "Sound");
         if crate::equalizer::is_offered() {
             let is_exclusive = self.sound_in_use.exclusive;
@@ -121,6 +123,10 @@ impl App {
         if chosen != self.settings {
             self.settings = chosen;
             self.settings.apply(ui.ctx());
+            self.settings_are_unsaved = true;
+        }
+        // Once, and not all along a drag.
+        if self.settings_are_unsaved && !ui.input(|input| input.pointer.any_down()) {
             self.save_settings();
         }
     }
@@ -274,6 +280,7 @@ impl App {
     }
 
     pub(super) fn save_settings(&mut self) {
+        self.settings_are_unsaved = false;
         if let Err(error) = self.store.write(settings::NAME, &self.settings) {
             log::error!("settings: {error:#}");
             self.library_problem =
@@ -329,6 +336,33 @@ fn visuals(ui: &mut Ui, chosen: &mut Settings) {
     on_or_off(ui, "Animations", &mut chosen.animations);
 }
 
+fn home(ui: &mut Ui, chosen: &mut HomeOptions) {
+    let layouts = [
+        (home::Layout::Shelves, "Shelves"),
+        (home::Layout::Board, "Board"),
+    ];
+    choice(ui, "Layout", &mut chosen.layout, &layouts);
+    row(ui, OPTION_HEIGHT, "Background", |ui| {
+        for (background, name) in [
+            (Background::None, "None"),
+            (Background::Panel, "Panel"),
+            (Background::FromCovers, "From covers"),
+        ] {
+            let response = ui.selectable_label(*chosen.background() == background, name);
+            if pressed(ui, &response) {
+                *chosen.background() = background;
+            }
+        }
+        let own = match *chosen.background() {
+            Background::Own(own) => Some(own),
+            _ => None,
+        };
+        if let Some(own) = own_swatch(ui, "home", own, ui.visuals().panel_fill) {
+            *chosen.background() = Background::Own(own);
+        }
+    });
+}
+
 fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
     let places = [
         (Place::Player, "Player"),
@@ -359,6 +393,13 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings) {
             if swatch(ui, color.name(), color.color(), is_chosen) {
                 chosen.vinyl.color = color;
             }
+        }
+        let own = match chosen.vinyl.color {
+            VinylColor::Own(own) => Some(own),
+            _ => None,
+        };
+        if let Some(own) = own_swatch(ui, "vinyl", own, chosen.vinyl.color.color()) {
+            chosen.vinyl.color = VinylColor::Own(own);
         }
     });
     let finishes = Finish::ALL.map(|finish| (finish, finish.name()));
@@ -471,29 +512,13 @@ fn accents(ui: &mut Ui, chosen: &mut Accent) {
             *chosen = accent;
         }
     }
-}
-
-/// Whether it was chosen just now.
-fn swatch(ui: &mut Ui, name: &str, color: Color32, is_chosen: bool) -> bool {
-    let (area, response) = ui.allocate_exact_size(Vec2::splat(SWATCH_SIZE), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, name));
-    let painter = ui.painter();
-    // Some are close to the color behind them.
-    let outline = ui.visuals().widgets.noninteractive.bg_stroke;
-    painter.circle(area.center(), SWATCH_RADIUS, color, outline);
-    paint_focus(ui, &response);
-    if is_chosen || response.hovered() {
-        let ring = if is_chosen {
-            ui.visuals().strong_text_color()
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        let stroke = Stroke::new(1.5, ring);
-        painter.circle_stroke(area.center(), SWATCH_RADIUS + 3.0, stroke);
+    let own = match *chosen {
+        Accent::Own(own) => Some(own),
+        _ => None,
+    };
+    if let Some(own) = own_swatch(ui, "accent", own, accent(ui)) {
+        *chosen = Accent::Own(own);
     }
-    let is_pressed = pressed(ui, &response);
-    response.on_hover_text(name);
-    is_pressed
 }
 
 fn fact(ui: &mut Ui, name: &str, value: &str) {

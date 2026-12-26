@@ -1,5 +1,5 @@
 //! Offers to put back a song that was just removed from a playlist, or playlists
-//! that were just deleted.
+//! that were just deleted, or a module of the front page.
 
 use eframe::egui::{
     Align2, Area, Context, Frame, Id, Label, Order, RichText, TextWrapMode, Ui, pos2,
@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use super::{App, PLAYER_HEIGHT, Page};
 use crate::{
+    home::Module,
     model::{List, Playlist, Track},
     motion::{self, Way},
     widgets::{accent, pressed},
@@ -32,6 +33,8 @@ enum What {
         index: usize,
     },
     Playlists(Vec<(usize, Playlist)>),
+    /// Off the front page.
+    Module(usize, Box<Module>),
 }
 
 impl Removed {
@@ -47,6 +50,8 @@ impl Removed {
     fn told(&self) -> String {
         match &self.what {
             What::Song { song, .. } => format!("Removed \"{}\"", song.title),
+            What::Module(_, module) if module.name.is_empty() => "Removed the module".to_owned(),
+            What::Module(_, module) => format!("Removed \"{}\"", module.name),
             What::Playlists(deleted) => match deleted.as_slice() {
                 [(_, playlist)] => format!("Deleted \"{}\"", playlist.name),
                 deleted => format!("Deleted {} playlists", deleted.len()),
@@ -84,6 +89,11 @@ impl App {
         self.request(Request::DeletePlaylists(uris));
         self.removed = Some(Removed::new(context, What::Playlists(deleted)));
         context.request_repaint();
+    }
+
+    pub(super) fn offer_module_back(&mut self, context: &Context, index: usize, module: Module) {
+        let what = What::Module(index, Box::new(module));
+        self.removed = Some(Removed::new(context, what));
     }
 
     pub(super) fn offer_undo(&mut self, context: &Context) {
@@ -146,6 +156,7 @@ impl App {
                 self.collection.put_back(deleted);
                 self.request(Request::RestorePlaylists);
             }
+            What::Module(index, module) => self.put_module_back(index, *module),
         }
     }
 

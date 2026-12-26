@@ -5,8 +5,14 @@ use std::f32::consts::PI;
 use eframe::egui::{Color32, ColorImage};
 use serde::{Deserialize, Serialize};
 
+use crate::rgb::{Rgb, brightness};
+
 /// In pixels, each way. Sharp enough for the largest record.
 const SIZE: usize = 256;
+/// Lines on a record darker than this are light, and veins on one brighter than
+/// this are dark.
+const DARK: f32 = 0.03;
+const BRIGHT: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,6 +32,7 @@ pub enum VinylColor {
     Blue,
     Purple,
     Pink,
+    Own(Rgb),
 }
 
 impl VinylColor {
@@ -50,6 +57,7 @@ impl VinylColor {
             Self::Blue => "Blue",
             Self::Purple => "Purple",
             Self::Pink => "Pink",
+            Self::Own(_) => "Any color",
         }
     }
 
@@ -63,6 +71,7 @@ impl VinylColor {
             Self::Blue => Color32::from_rgb(26, 84, 190),
             Self::Purple => Color32::from_rgb(108, 46, 168),
             Self::Pink => Color32::from_rgb(226, 94, 150),
+            Self::Own(color) => color.into(),
         }
     }
 }
@@ -101,11 +110,13 @@ impl Look {
 
     /// Grooves and edges have to stand out from the rest.
     pub fn groove(self, strength: f32) -> Color32 {
-        let line = match self.color {
-            VinylColor::Black => Color32::WHITE,
-            _ => Color32::BLACK,
+        let color = self.color.color();
+        let line = if brightness(color) < DARK {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
         };
-        self.color.color().lerp_to_gamma(line, strength)
+        color.lerp_to_gamma(line, strength)
     }
 
     /// How brightly it mirrors a light, up to 255.
@@ -139,9 +150,10 @@ impl Look {
                 color.lerp_to_gamma(Color32::WHITE, dust)
             }
             Finish::Marble => {
-                let vein_color = match self.color {
-                    VinylColor::White => Color32::from_gray(95),
-                    _ => Color32::from_gray(240),
+                let vein_color = if brightness(color) > BRIGHT {
+                    Color32::from_gray(95)
+                } else {
+                    Color32::from_gray(240)
                 };
                 let bend = 2.4 * noise(x * 3.0, y * 3.0 + 5.0) + 0.5 * clouds(x * 7.0, y * 7.0);
                 let wave = (PI * (1.6 * x + y + bend)).sin().abs();
@@ -190,9 +202,28 @@ fn random(x: u32, y: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rgb::contrast;
 
     fn pixels(finish: Finish, color: VinylColor) -> Vec<Color32> {
         Look { color, finish }.image().pixels().to_vec()
+    }
+
+    #[test]
+    fn lines_can_be_seen_on_every_record() {
+        let own = [[0, 0, 0], [30, 0, 0], [128, 128, 128], [255, 255, 255]];
+        let own = own.map(|color| VinylColor::Own(Rgb(color)));
+        for color in VinylColor::ALL.into_iter().chain(own) {
+            let look = Look {
+                color,
+                finish: Finish::Marble,
+            };
+            let difference = contrast(look.groove(0.25), color.color());
+            assert!(difference > 1.2, "{color:?}: {difference}");
+            let shades = pixels(Finish::Marble, color);
+            let mut shades: Vec<f32> = shades.into_iter().map(brightness).collect();
+            shades.sort_by(f32::total_cmp);
+            assert!(shades[shades.len() - 1] - shades[0] > 0.2, "{color:?}");
+        }
     }
 
     #[test]

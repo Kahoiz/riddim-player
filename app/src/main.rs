@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod add_to_home;
 mod banner;
 mod collection;
+mod color_picker;
 mod covers;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
@@ -11,6 +13,7 @@ mod equalizer;
 mod folder_page;
 mod folders;
 mod found;
+mod home;
 mod icons;
 mod installation;
 mod liking;
@@ -19,12 +22,15 @@ mod lyrics;
 mod media_keys;
 mod model;
 mod motion;
+#[cfg(any(windows, test))]
+mod pictures;
 mod play_button;
 mod player;
 #[cfg_attr(unix, path = "process_group_unix.rs")]
 mod process_group;
 mod queue;
 mod ratings;
+mod rgb;
 mod search;
 mod selection;
 mod settings;
@@ -39,6 +45,8 @@ mod spotify;
 mod stars;
 mod store;
 mod switch;
+#[cfg(windows)]
+mod taskbar;
 mod themes;
 mod tone;
 mod tone_graph;

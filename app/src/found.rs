@@ -3,7 +3,9 @@
 use eframe::egui::{Id, Rect, RichText, Sense, TextureId, Ui, Vec2, pos2, vec2};
 
 use crate::{
+    add_to_home,
     collection::Opened,
+    home::Item,
     model::{Found, List},
     play_button,
     widgets::{one_line, paint_cover, paint_row, two_lines},
@@ -22,6 +24,7 @@ struct Entry<'a> {
     name: &'a str,
     below: &'a str,
     cover: Option<&'a str>,
+    item: Item,
 }
 
 /// Several kinds stand side by side, as far as there is room. Returns the one
@@ -86,24 +89,28 @@ fn groups(found: &Found) -> Vec<(&'static str, Vec<Entry<'_>>)> {
         name: &artist.name,
         below: "Artist",
         cover: artist.cover.as_deref(),
+        item: Item::from(artist),
     });
     let albums = found.albums.iter().map(|album| Entry {
         uri: &album.uri,
         name: &album.name,
         below: &album.artists,
         cover: album.cover.as_deref(),
+        item: Item::from(album),
     });
     let playlists = found.playlists.iter().map(|playlist| Entry {
         uri: &playlist.uri,
         name: &playlist.name,
         below: playlist.owner.as_deref().unwrap_or("Your playlist"),
         cover: playlist.covers.first().map(String::as_str),
+        item: Item::from(playlist),
     });
     let shows = found.shows.iter().map(|show| Entry {
         uri: &show.uri,
         name: &show.name,
         below: &show.publisher,
         cover: show.cover.as_deref(),
+        item: Item::from(show),
     });
     let mut groups = vec![
         ("Artists", artists.collect::<Vec<_>>()),
@@ -143,6 +150,8 @@ fn entry_at(
     let text = Rect::from_min_max(pos2(picture.right() + 8.0, inside.top()), inside.max);
     two_lines(ui, text, entry.name, entry.below);
     let plays = play_button::over_cover(ui, &response, picture);
+    let item = &entry.item;
+    response.context_menu(|ui| add_to_home::menu(ui, item.kind(), || vec![item.clone()]));
     let list = || List {
         uri: entry.uri.to_owned(),
         name: entry.name.to_owned(),

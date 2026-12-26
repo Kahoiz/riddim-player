@@ -4,8 +4,10 @@ use anyhow::Result;
 use eframe::egui::{Id, Rect, ScrollArea, Sense, TextureId, Ui, Vec2, pos2, vec2};
 
 use crate::{
+    add_to_home,
     collection::{Collection, Opened, paint_empty_slot},
     folders::Folder,
+    home::{Item, Kind},
     model::{Album, List, Playlist},
     play_button,
     widgets::{paint_cover, paint_covers, paint_picked, paint_row, two_lines},
@@ -103,6 +105,7 @@ fn release(
     let below = text_below(picture, tile);
     two_lines(ui, below, &album.name, &released.unwrap_or_default());
     let plays = play_button::in_corner(ui, &response, picture);
+    response.context_menu(|ui| add_to_home::menu(ui, Kind::Albums, || vec![Item::from(album)]));
     if !response.clicked() {
         return None;
     }

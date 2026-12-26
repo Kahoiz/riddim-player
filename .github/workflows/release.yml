@@ -75,4 +75,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" Riddim-Windows.zip Riddim-Mac.zip licences.txt --verify-tag --generate-notes --title "Riddim ${TAG#v}"
+        # The message of the tag tells users what is new.
+        run: |
+          tag=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          gh api "repos/$GH_REPO/git/tags/$tag" --jq .message > notes.md
+          gh release create "$TAG" Riddim-Windows.zip Riddim-Mac.zip licences.txt --verify-tag --notes-file notes.md --title "Riddim ${TAG#v}"
