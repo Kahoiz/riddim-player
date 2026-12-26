@@ -124,6 +124,18 @@ other Macs that takes a paid Apple Developer Program membership.
 Riddim checks GitHub for a newer release when it starts and every hour, installs it,
 and offers to restart.
 
+## Privacy
+
+Riddim does not collect, track or sell your data. It has no server, no accounts and no
+analytics.
+
+- **On your computer**: ratings, folders, settings, API key and sign-in
+- **Spotify**: gets what you play, search for and change, as with its own app. Its
+  [privacy policy](https://www.spotify.com/legal/privacy-policy/) applies
+- **GitHub**: asked for updates, told nothing about you beyond what any download does
+
+You sign in on Spotify's own page. Riddim never sees your password.
+
 ## Soloist
 
 [Soloist](https://developer.spotify.com/documentation/soloist) is Spotify's own player
