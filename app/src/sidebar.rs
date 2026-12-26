@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, DragAndDrop, FontId, Frame, Id, Key, Layout, Popup,
-    Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, TextureId, Ui, UiBuilder,
-    Vec2, WidgetInfo, lerp, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, Direction, DragAndDrop, FontId, Frame, Id, Key,
+    Layout, Popup, Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, TextureId,
+    Ui, UiBuilder, Vec2, WidgetInfo, lerp, pos2, vec2,
 };
 
 use crate::{
@@ -36,6 +36,9 @@ const COUNT_SIZE: f32 = 12.0;
 const HEART_SIZE: f32 = 14.0;
 const HOME_SIZE: f32 = 15.0;
 const HOME_GROWTH: f32 = 6.0;
+const PLUS_SIZE: f32 = 12.0;
+/// How wide the button for a new playlist or folder is.
+const NEW_BUTTON: f32 = 34.0;
 /// As wide as the panel is, inside, when folded.
 const FOLDED_ROW: f32 = 46.0;
 const ABOVE_TABS: f32 = 4.0;
@@ -99,16 +102,14 @@ pub fn show(
             filtered_playlists(ui, collection, &mut around);
         }
         Tab::Playlists => {
-            if home(ui, &around) {
-                around.click = Some(Click::Open(Opened::Home));
-            }
+            home(ui, &mut around);
             if let Some(opened) = liked_songs(ui, collection, &mut around) {
                 around.click = Some(Click::Open(opened));
             }
+            name_new_playlist(ui, collection, &mut around);
             if folders_and_playlists(ui, collection, &mut around) {
                 collection.finish_naming()?;
             }
-            new_playlist_or_folder(ui, collection, &mut around);
         }
         Tab::Albums => rows(
             ui,
@@ -196,7 +197,7 @@ fn row(ui: &mut Ui, uri: &str, name: &str, offset: f32, around: &Around<'_>) -> 
     (area, response)
 }
 
-fn home(ui: &mut Ui, around: &Around<'_>) -> bool {
+fn home(ui: &mut Ui, around: &mut Around<'_>) {
     let name = "Home";
     let (area, response) = row(ui, HOME, name, 0.0, around);
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
@@ -209,7 +210,30 @@ fn home(ui: &mut Ui, around: &Around<'_>) -> bool {
     beside(ui, around.openness, |ui| {
         one_line(ui, text, RichText::new(name).size(14.0));
     });
-    response.clicked()
+    if response.clicked() {
+        around.click = Some(Click::Open(Opened::Home));
+    }
+    let click = &mut around.click;
+    response.context_menu(|ui| new_menu(ui, click));
+    beside(ui, around.openness, |ui| {
+        let place = area.with_min_x(area.right() - NEW_BUTTON);
+        let layout = Layout::centered_and_justified(Direction::LeftToRight);
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
+        let hint = "New playlist or folder";
+        let plus = icons::toggle_response(&mut ui, Icon::Plus, PLUS_SIZE, hint, false);
+        Popup::menu(&plus).show(|ui| new_menu(ui, click));
+    });
+}
+
+fn new_menu(ui: &mut Ui, click: &mut Option<Click>) {
+    if ui.button("New playlist").clicked() {
+        *click = Some(Click::CreatePlaylist);
+    }
+    if ui.button("New folder").clicked() {
+        *click = Some(Click::CreateFolder {
+            holding: Vec::new(),
+        });
+    }
 }
 
 fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) -> Option<Opened> {
@@ -265,11 +289,9 @@ fn folders_and_playlists(
     let mut naming = collection.naming.take();
     let mut named = false;
     let mut held_over = None;
-    let below = ROW_HEIGHT + ui.spacing().item_spacing.y;
     ScrollArea::vertical()
         .id_salt("playlists")
         .auto_shrink(false)
-        .max_height(ui.available_height() - below)
         .show(ui, |ui| {
             if is_anything_dragged(ui) {
                 scroll_towards_pointer(ui);
@@ -322,7 +344,8 @@ fn loose_playlists(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>
     let bottom = visible.bottom().max(top.y + height);
     let area = Rect::from_min_max(top, pos2(ui.max_rect().right(), bottom));
     let id = Id::unique("out of folders");
-    let drop_area = ui.interact(area.intersect(visible), id, Sense::hover());
+    let drop_area = ui.interact(area.intersect(visible), id, Sense::CLICK);
+    drop_area.context_menu(|ui| new_menu(ui, &mut around.click));
     collection.accept_drop(ui, &drop_area, None, &mut around.click);
     if shown.is_empty() {
         ui.add_space(ROW_HEIGHT);
@@ -524,23 +547,8 @@ fn folder_row(
 
 /// Creates a playlist on Enter only: clicking elsewhere should not change
 /// anything in Spotify.
-fn new_playlist_or_folder(ui: &mut Ui, collection: &mut Collection, around: &mut Around<'_>) {
+fn name_new_playlist(ui: &mut Ui, collection: &mut Collection, around: &mut Around<'_>) {
     let Some(mut playlist) = collection.new_playlist.take() else {
-        let (area, response) = row(ui, "new", "New", 0.0, around);
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New"));
-        let response = response.on_hover_text("New playlist or folder");
-        let color = ui.visuals().weak_text_color();
-        icons::paint(ui.painter(), Icon::Plus, area, 12.0, color);
-        Popup::menu(&response).show(|ui| {
-            if ui.button("New playlist").clicked() {
-                around.click = Some(Click::CreatePlaylist);
-            }
-            if ui.button("New folder").clicked() {
-                around.click = Some(Click::CreateFolder {
-                    holding: Vec::new(),
-                });
-            }
-        });
         return;
     };
     let hint = "Name";

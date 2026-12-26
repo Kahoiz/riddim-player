@@ -162,6 +162,9 @@ impl Grid {
 
 impl App {
     pub(super) fn home_page(&mut self, ui: &mut Ui) {
+        // Below all that is on the page, which has menus of its own.
+        let page = ui.interact(ui.max_rect(), Id::unique("home page"), Sense::CLICK);
+        page.context_menu(|ui| self.kinds(ui));
         header::name_row(ui, self.name_ends_at, |ui| {
             header::name(ui, "Home");
             let plus = icons::toggle_response(ui, Icon::Plus, TOOL_SIZE, "New module", false);

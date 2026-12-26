@@ -3592,6 +3592,24 @@ mod tests {
         fs::remove_dir_all(store.root()).unwrap();
     }
 
+    #[test]
+    fn a_right_click_beside_the_modules_makes_a_new_one() {
+        let (store, mut window) = with_modules("home-right-click");
+        let count = window.app.home.modules.len();
+        let title = window.texts.iter().filter(|(text, _)| text == "Home");
+        let title = title
+            .map(|(_, place)| *place)
+            .max_by(|a, b| a.x.total_cmp(&b.x));
+        window.click_with(PointerButton::Secondary, title.unwrap() + vec2(300.0, 0.0));
+        window.settle();
+        window.click(window.find(Kind::Artists.name()).unwrap());
+        window.settle();
+        let modules = &window.app.home.modules;
+        assert_eq!(modules.len(), count + 1);
+        assert!(modules.iter().any(|module| module.kind == Kind::Artists));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
     /// Four modules, two next to each other on the board.
     fn with_modules(name: &str) -> (Store, Window) {
         let (store, mut window) = with_playlists(name);
@@ -5630,12 +5648,14 @@ mod tests {
     }
 
     #[test]
-    fn one_button_makes_playlists_and_folders() {
+    fn playlists_and_folders_are_made_with_the_button_and_a_right_click() {
         let (store, mut window) = with_playlists("new");
         let (mut asked, _events) = listen(&mut window.app);
-        let choose = |window: &mut Window, choice: &str, name: &str| {
-            // At the bottom of the sidebar.
-            window.click(pos2(125.0, 636.0));
+        let home = window.find("Home").unwrap();
+        let plus = pos2(window.app.settings.sidebar_width - 25.0, home.y);
+        let below_playlists = pos2(125.0, 500.0);
+        let choose = |window: &mut Window, (button, place), choice: &str, name: &str| {
+            window.click_with(button, place);
             window.settle();
             let choice = window.find(choice).unwrap();
             window.click(choice);
@@ -5650,12 +5670,22 @@ mod tests {
             }]);
             window.settle();
         };
-        choose(&mut window, "New folder", "Mood");
-        assert!(window.find("Mood").is_some());
-        choose(&mut window, "New playlist", "Rain");
-        let created = std::iter::from_fn(|| asked.try_recv().ok())
-            .filter(|it| matches!(it, Request::CreatePlaylist { name, .. } if name == "Rain"));
-        assert_eq!(created.count(), 1);
+        let ways = [
+            (PointerButton::Primary, plus),
+            (PointerButton::Secondary, below_playlists),
+            (PointerButton::Secondary, home),
+        ];
+        for (index, way) in ways.into_iter().enumerate() {
+            let (folder, playlist) = (format!("Mood {index}"), format!("Rain {index}"));
+            choose(&mut window, way, "New folder", &folder);
+            assert!(window.find(&folder).is_some());
+            choose(&mut window, way, "New playlist", &playlist);
+            let created = std::iter::from_fn(|| asked.try_recv().ok()).filter(
+                |it| matches!(it, Request::CreatePlaylist { name, .. } if *name == playlist),
+            );
+            assert_eq!(created.count(), 1, "{way:?}");
+        }
+        assert!(!window.app.page.shows(HOME), "the button is not the row");
         fs::remove_dir_all(store.root()).unwrap();
     }
 
