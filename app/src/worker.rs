@@ -242,7 +242,7 @@ impl Worker {
             .name("worker".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    tokio::spawn(keep_updated(sender.clone()));
+                    tokio::spawn(keep_updated(store.root().to_owned(), sender.clone()));
                     tokio::spawn(discord::keep_told(listening));
                     let playing = player::run(
                         Installation::new(store.root().join(SOLOIST)),
@@ -286,13 +286,13 @@ impl Worker {
     }
 }
 
-async fn keep_updated(events: Events) {
-    let updates = match Updates::new() {
+async fn keep_updated(data: PathBuf, events: Events) {
+    let updates = match Updates::new(&data) {
         Ok(Some(updates)) => updates,
         Ok(None) => return,
         Err(error) => return log::warn!("no updates: {error:#}"),
     };
-    if let Err(error) = updates.clean_up() {
+    if let Err(error) = updates.clean_up().await {
         log::warn!("after the last update: {error:#}");
     }
     loop {
