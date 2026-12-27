@@ -62,6 +62,7 @@ mod ui;
 mod unfolding;
 mod updates;
 mod vinyl;
+mod wheel;
 mod widgets;
 mod window_size;
 mod worker;

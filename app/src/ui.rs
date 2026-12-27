@@ -87,6 +87,7 @@ use crate::{
     stars,
     store::Store,
     vinyl::{Label, LabelPicture, Place, Vinyl},
+    wheel::Wheel,
     widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     window_size::SizeKeeper,
     worker::{Event, Request, Worker, with_like},
@@ -203,6 +204,7 @@ pub struct App {
     vinyl: Vinyl,
     /// Where the record lies while it is in the player.
     small_record: Rect,
+    wheel: Wheel,
     covers: Covers,
     player_problem: Option<String>,
     library_problem: Option<String>,
@@ -317,6 +319,7 @@ impl App {
             taskbar: window_handle(creation).and_then(|window| attach_to_taskbar(window, context)),
             vinyl: Vinyl::default(),
             small_record: Rect::NOTHING,
+            wheel: Wheel::new(),
             covers: Covers::default(),
             player_problem: None,
             library_problem: None,
@@ -423,6 +426,7 @@ impl App {
             taskbar: None,
             vinyl: Vinyl::default(),
             small_record: Rect::NOTHING,
+            wheel: Wheel::new(),
             covers,
             player_problem: None,
             library_problem: None,
@@ -1577,6 +1581,10 @@ impl eframe::App for App {
         self.receive(context);
         #[cfg(windows)]
         self.taskbar_buttons(context);
+    }
+
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.wheel.follow_settings(input);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
