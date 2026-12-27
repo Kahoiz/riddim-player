@@ -380,6 +380,10 @@ impl Queue {
         self.play(self.what_is_next()?)
     }
 
+    pub fn has_leftover(&self) -> bool {
+        self.leftover
+    }
+
     /// Soloist's queue is empty.
     pub fn nothing_is_left_over(&mut self) {
         self.leftover = false;
