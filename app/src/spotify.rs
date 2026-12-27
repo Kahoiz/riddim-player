@@ -39,6 +39,8 @@ use crate::{
         Account, Album, Artist, Found, LIKED_SONGS, Links, List, Playlist, Release, ReleaseDate,
         Show, Track,
     },
+    playback_settings::DeviceDescriptor,
+    quality::Quality,
     rootlist::{FolderChange, PLAYLIST, SpotifyFolder, folders_in},
     search,
 };
@@ -408,9 +410,27 @@ impl Spotify {
     /// For everything that plays with this account.
     pub async fn set_crossfade(&self, crossfade: Crossfade) -> Result<()> {
         let session = self.session().await?;
-        let change = crossfade.change(SystemTime::now())?;
+        let change = crossfade.change();
         let answer = playback_settings(&session, "WriteUserSettingValue", change).await;
         answer.context("changing the crossfade")?;
+        Ok(())
+    }
+
+    /// Of the device Spotify knows by `device_id`.
+    pub async fn quality(&self, device_id: &str) -> Result<Quality> {
+        let session = self.session().await?;
+        let device = DeviceDescriptor::new(device_id, &session.client_id());
+        let request = Quality::request(device);
+        let answer = playback_settings(&session, "GetSettings", request).await;
+        Quality::read(&answer.context("asking for the quality")?)
+    }
+
+    pub async fn set_quality(&self, device_id: &str, quality: Quality) -> Result<()> {
+        let session = self.session().await?;
+        let device = DeviceDescriptor::new(device_id, &session.client_id());
+        let change = quality.change(device);
+        let answer = playback_settings(&session, "WriteDeviceValue", change).await;
+        answer.context("changing the quality")?;
         Ok(())
     }
 

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
@@ -239,6 +239,16 @@ async fn hand_over_key(directory: &Path, key: &ApiKey) -> Result<()> {
     handed_over.context("handing the key to Soloist")
 }
 
+/// What Spotify knows the Soloist in `directory` by, once it has run.
+pub async fn device_id(directory: &Path) -> Result<String> {
+    let file = directory.join(DATA).join(".device_id");
+    let id = tokio::fs::read_to_string(&file).await;
+    let id = id.with_context(|| format!("reading {}", file.display()))?;
+    let id = id.trim();
+    ensure!(!id.is_empty(), "{} is empty", file.display());
+    Ok(id.to_owned())
+}
+
 /// Of the Soloist in `directory`, which need not be running.
 pub async fn version(directory: &Path) -> Result<String> {
     // "soloist 2.1.1.7 build …"
@@ -404,6 +414,23 @@ mod tests {
         does("exit 10");
         let error = save_key(&directory, &key).await.unwrap_err();
         assert!(error.is::<Expired>());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn its_device_is_known_once_it_has_run() {
+        let name = format!("riddim-device-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        fs::create_dir_all(directory.join("data")).unwrap();
+        assert!(device_id(&directory).await.is_err(), "it has not run");
+
+        let file = directory.join("data/.device_id");
+        for blank in ["", " \r\n"] {
+            fs::write(&file, blank).unwrap();
+            assert!(device_id(&directory).await.is_err(), "{blank:?}");
+        }
+        fs::write(&file, "fa11c08d-cb8e\r\n").unwrap();
+        assert_eq!(device_id(&directory).await.unwrap(), "fa11c08d-cb8e");
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -12,6 +12,7 @@ use crate::{
     crossfade::Crossfade,
     home::{self, Background, HomeOptions},
     icons::{self, Icon},
+    quality::Quality,
     settings::{self, Settings},
     soloist::{ApiKey, LONGEST_KEY},
     song_cache::{CacheLimit, SongCache},
@@ -60,7 +61,7 @@ const SIZES: [(f32, &str); 6] = [
     (1.5, "150%"),
 ];
 /// What a name does not tell, for the pointer on it.
-pub(super) const EXPLAINED: [(&str, &str); 17] = [
+pub(super) const EXPLAINED: [(&str, &str); 18] = [
     ("Accent color", "Marks what is selected or playing"),
     ("Song list", "Compact fits more songs, without covers"),
     ("Label", "The picture in the middle of the record"),
@@ -99,6 +100,7 @@ pub(super) const EXPLAINED: [(&str, &str); 17] = [
         "Crossfade",
         "How long songs overlap. Spotify's own apps use the same setting.",
     ),
+    ("Quality", "What songs are streamed in, at most"),
     (
         "Volume leveling",
         "Plays every song at about the same volume",
@@ -147,6 +149,7 @@ impl App {
         }
         self.request(Request::SoundDevices);
         self.request(Request::Crossfade);
+        self.request(Request::Quality);
         self.drawer.open(Contents::Options);
     }
 
@@ -177,6 +180,7 @@ impl App {
             equalizer(ui, &mut chosen.tone, is_exclusive, self.equalizer_is_deaf);
         }
         self.crossfade_choice(ui);
+        self.quality_choice(ui);
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
         self.api_key(ui);
@@ -224,6 +228,30 @@ impl App {
         {
             self.crossfade = chosen;
             self.request(Request::SetCrossfade(crossfade));
+        }
+    }
+
+    fn quality_choice(&mut self, ui: &mut Ui) {
+        let shown = self.quality;
+        let name = shown.map_or("Unknown", Quality::name);
+        let mut chosen = shown;
+        ui.add_enabled_ui(shown.is_some(), |ui| {
+            row(ui, OPTION_HEIGHT, "Quality", |ui| {
+                ComboBox::from_id_salt("quality")
+                    .selected_text(name)
+                    .width(PRESET_WIDTH)
+                    .show_ui(ui, |ui| {
+                        for quality in Quality::ALL {
+                            ui.selectable_value(&mut chosen, Some(quality), quality.name());
+                        }
+                    });
+            });
+        });
+        if chosen != shown
+            && let Some(quality) = chosen
+        {
+            self.quality = chosen;
+            self.request(Request::SetQuality(quality));
         }
     }
 
