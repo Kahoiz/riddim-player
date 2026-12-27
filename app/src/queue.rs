@@ -60,6 +60,18 @@ pub struct SavedQueue {
     queued: Vec<Track>,
 }
 
+impl SavedQueue {
+    /// It is as long as the list, so it is kept with that, and not written
+    /// again with every song.
+    pub fn take_order(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.order)
+    }
+
+    pub fn put_order(&mut self, order: Vec<usize>) {
+        self.order = order;
+    }
+}
+
 /// A list that was left when another song was reported.
 struct SetAside {
     songs: Vec<String>,
