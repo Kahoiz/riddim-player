@@ -93,12 +93,11 @@ impl App {
         } else {
             (songs, "Album")
         };
+        let songs_area = area
+            .with_min_x(area.left() + ROW_PADDING)
+            .with_max_x(columns.title.right());
+        self.name_or_find_field(ui, list, songs, songs_area);
         for (name, place, align) in [
-            (
-                songs,
-                area.left_center() + vec2(ROW_PADDING, 0.0),
-                Align2::LEFT_CENTER,
-            ),
             (album, columns.album.left_center(), Align2::LEFT_CENTER),
             (
                 "Time",

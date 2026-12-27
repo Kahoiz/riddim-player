@@ -5,6 +5,7 @@ mod arrival;
 mod artist_page;
 mod columns;
 mod drawer;
+mod finding;
 mod first_click;
 mod header;
 mod heart;
@@ -47,6 +48,7 @@ use arrival::Arrival;
 use artist_page::ArtistPages;
 use columns::{Columns, NAMES_HEIGHT};
 use drawer::Drawer;
+use finding::Finding;
 use first_click::{Awaited, FirstClick};
 use history::History;
 use home_page::HomePage;
@@ -156,6 +158,7 @@ pub struct App {
     /// Playlists of others that a search has led to.
     found_playlists: HashMap<String, Playlist>,
     search: Search,
+    finding: Finding,
     /// The buttons are beside it.
     name_ends_at: f32,
     tracks: Vec<Track>,
@@ -278,6 +281,7 @@ impl App {
             opened_shows: HashMap::new(),
             found_playlists: HashMap::new(),
             search: Search::default(),
+            finding: Finding::default(),
             name_ends_at: 0.0,
             tracks: Vec::new(),
             liked: HashSet::new(),
@@ -383,6 +387,7 @@ impl App {
             opened_shows: HashMap::new(),
             found_playlists: HashMap::new(),
             search: Search::default(),
+            finding: Finding::default(),
             name_ends_at: 0.0,
             tracks,
             liked: HashSet::new(),
@@ -794,14 +799,27 @@ impl App {
         }
         if up || down {
             self.artist_pages.fold();
+            self.selected = self.song_beside_selected(down);
         }
-        let last = self.tracks.len().saturating_sub(1);
-        if down {
-            self.selected = Some(self.selected.map_or(0, |index| (index + 1).min(last)));
-        }
-        if up {
-            self.selected = self.selected.map(|index| index.saturating_sub(1));
-        }
+    }
+
+    /// The one below or above it, among those that are shown.
+    fn song_beside_selected(&self, below: bool) -> Option<usize> {
+        let found = self.found_songs();
+        let count = found.as_ref().map_or(self.tracks.len(), Vec::len);
+        let row = match (&found, self.selected) {
+            (Some(found), Some(selected)) => found.iter().position(|index| *index == selected),
+            (None, selected) => selected,
+            (Some(_), None) => None,
+        };
+        let row = match (row, below) {
+            (Some(row), true) => row + 1,
+            (Some(row), false) => row.saturating_sub(1),
+            (None, true) => 0,
+            (None, false) => return None,
+        };
+        let row = row.min(count.checked_sub(1)?);
+        Some(found.map_or(row, |found| found[row]))
     }
 
     fn sidebar(&mut self, ui: &mut Ui, openness: f32) {
@@ -962,6 +980,7 @@ impl App {
             self.color_from_cover(ui);
         }
         ui.add_space(6.0);
+        self.hear_finding(ui);
         self.name_ends_at = header::show(self, ui);
         self.entrance.advance(ui.ctx());
         if let Some(entrance) = &mut self.found_entrance {
@@ -1081,11 +1100,22 @@ impl App {
         }
         self.grey_rows(ui, grey_area);
         let scroll = ScrollArea::vertical().id_salt(&list.uri).auto_shrink(false);
-        let count = self.tracks.len();
         let height = self.song_height();
         let click = if is_plain_list {
-            let rows =
-                scroll.show_rows(ui, height, count, |ui, rows| self.song_rows(ui, list, rows));
+            // After the names of the columns, where it is typed and the songs are sorted.
+            let found = self.found_songs();
+            let found = found.as_deref();
+            let count = found.map_or(self.tracks.len(), <[usize]>::len);
+            if found.is_some() && count == 0 {
+                ui.add_space(ROW_PADDING);
+                ui.horizontal(|ui| {
+                    ui.add_space(ROW_PADDING);
+                    ui.weak("Nothing found");
+                });
+            }
+            let rows = scroll.show_rows(ui, height, count, |ui, rows| {
+                self.song_rows(ui, list, rows, found)
+            });
             rows.inner
         } else {
             let bar = if self.artist_pages.is_folded() {
@@ -1118,7 +1148,9 @@ impl App {
         if !self.tracks.is_empty() {
             let name = if is_artist { "Popular songs" } else { "Songs" };
             self.column_names(ui, list, name);
-            click = self.song_rows(ui, list, 0..self.tracks.len());
+            let found = self.found_songs();
+            let count = found.as_ref().map_or(self.tracks.len(), Vec::len);
+            click = self.song_rows(ui, list, 0..count, found.as_deref());
         }
         if is_artist {
             ui.add_space(8.0);
@@ -1161,6 +1193,7 @@ impl App {
         ui: &mut Ui,
         list: &List,
         rows: Range<usize>,
+        found: Option<&[usize]>,
     ) -> Option<(usize, SongClick)> {
         self.advance_leaving(ui.ctx(), &list.uri);
         let mut clicked = None;
@@ -1171,10 +1204,15 @@ impl App {
             .map(|playback| playback.track.uri.as_str());
         let is_compact = self.settings.compact;
         ui.multiply_opacity(self.songs_opacity());
-        let is_last_shown = rows.end == self.tracks.len();
+        let count = found.map_or(self.tracks.len(), <[usize]>::len);
+        let index_of = |row: usize| found.map_or(row, |found| found[row]);
+        // Songs that are not shown may have been between two rows.
+        let after = |row: usize| row.checked_sub(1).map_or(0, |above| index_of(above) + 1);
+        let is_last_shown = rows.end == count;
         let mut gaps = Vec::new();
-        for index in rows {
-            gaps.extend(self.leave_gaps(ui, index));
+        for row in rows {
+            let index = index_of(row);
+            gaps.extend(self.leave_gaps(ui, after(row)..=index));
             let track = &self.tracks[index];
             let look = RowLook {
                 selected: self.selected == Some(index),
@@ -1214,7 +1252,7 @@ impl App {
             clicked = click.map(|click| (index, click)).or(clicked);
         }
         if is_last_shown {
-            gaps.extend(self.leave_gaps(ui, self.tracks.len()));
+            gaps.extend(self.leave_gaps(ui, after(count)..=self.tracks.len()));
         }
         for (which, area) in gaps {
             self.leaving_row(ui, which, area);
@@ -6390,6 +6428,209 @@ mod tests {
             fs::write(store.root().join("lists/volume.json"), odd).unwrap();
             assert_eq!(saved_volume(&store), None, "{odd:?}");
         }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Input {
+        Input::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn find_field_is_focused(window: &Window) -> bool {
+        let field = window.context.read_response(Id::unique("find"));
+        field.is_some_and(|field| field.has_focus())
+    }
+
+    fn call_find_field(window: &mut Window) {
+        let shortcut = finding::SHORTCUT;
+        window.draw(vec![key(shortcut.logical_key, shortcut.modifiers)]);
+        window.settle();
+    }
+
+    fn type_text(window: &mut Window, text: &str) {
+        window.draw(vec![Input::Text(text.into())]);
+        window.settle();
+    }
+
+    #[test]
+    fn songs_are_found_on_the_page_and_go_on_with_the_whole_list() {
+        let root = std::env::temp_dir().join(format!("riddim-find-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        let song = |uri: &str, title: &str, artists: &str, album: &str| Track {
+            uri: uri.into(),
+            title: title.into(),
+            artists: artists.into(),
+            album: album.into(),
+            ..Track::default()
+        };
+        let songs = [
+            song("a", "Blue Monday", "New Order", "Substance"),
+            song("b", "Monday Morning", "Fleetwood Mac", "Rumours"),
+            song("c", "Dreams", "Fleetwood Mac", "Rumours"),
+            song("d", "Age of Consent", "New Order", "Power"),
+        ];
+        store.write(LIKED_SONGS, &songs).unwrap();
+        store.write("one", &[named("Mondays")]).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        window.app.page_turned -= Duration::from_secs(1);
+        // The song that plays is named in the player too.
+        let shown = |window: &Window| -> String {
+            let is_listed = |song: &&Track| {
+                let mut texts = window.texts.iter();
+                texts.any(|(text, place)| *text == song.title && place.y < 732.0 - PLAYER_HEIGHT)
+            };
+            let listed = songs.iter().filter(is_listed);
+            listed.map(|song| song.uri.as_str()).collect()
+        };
+        assert_eq!(window.find(finding::NAME), None);
+
+        call_find_field(&mut window);
+        assert!(find_field_is_focused(&window));
+        assert!(window.find(finding::NAME).is_some());
+        let search = window.context.read_response(Id::unique("search"));
+        assert!(!search.is_some_and(|search| search.has_focus()));
+        type_text(&mut window, "MONDAY");
+        assert_eq!(shown(&window), "ab");
+        type_text(&mut window, "  rumours");
+        assert_eq!(shown(&window), "b", "the album counts too");
+
+        let found = window.find("Monday Morning").unwrap();
+        window.click(found);
+        window.click(found);
+        assert_eq!(played(&mut commands), [("abcd".to_owned(), 1)]);
+        window.settle();
+        assert_eq!(shown(&window), "b", "it stays while the song plays");
+
+        call_find_field(&mut window);
+        type_text(&mut window, "new order");
+        assert_eq!(shown(&window), "ad", "what was typed before is replaced");
+        let first = window.find("Blue Monday").unwrap();
+        window.click(first);
+        window.keys(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(window.app.selected, Some(3), "past those that are hidden");
+        window.keys(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(window.app.selected, Some(3));
+        window.keys(vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(window.app.selected, Some(0));
+
+        call_find_field(&mut window);
+        type_text(&mut window, "<script>%.*\\ 🎵");
+        assert_eq!(shown(&window), "");
+        assert!(window.find("Nothing found").is_some());
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.settle();
+        assert_eq!(shown(&window), "abcd");
+        assert_eq!(window.find(finding::NAME), None, "the field is gone");
+        assert!(window.find("Songs").is_some());
+
+        call_find_field(&mut window);
+        type_text(&mut window, "monday");
+        window.app.open(Page::Songs(List {
+            uri: "one".into(),
+            name: "One".into(),
+        }));
+        window.settle();
+        assert!(window.find("Mondays").is_some());
+        assert!(!find_field_is_focused(&window), "another page starts anew");
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
+        assert_eq!(shown(&window), "abcd");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_button_beside_the_name_of_the_songs_opens_the_field_to_find_them() {
+        let (store, mut window) = with_playlists("find-button");
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.settle();
+        let name = window.find("Songs").unwrap();
+        let buttons = window.drawn(Vec2::splat(29.0));
+        let is_beside = |button: &&Rect| {
+            (button.center().y - name.y).abs() < 2.0
+                && (0.0..40.0).contains(&(button.left() - name.x))
+        };
+        let glass = buttons.iter().find(is_beside).unwrap().center();
+        window.click(glass);
+        window.settle();
+        assert!(find_field_is_focused(&window));
+        assert_eq!(window.find("Songs"), None, "the field took its place");
+        type_text(&mut window, "c");
+        assert!(window.find("a").is_none() && window.find("c").is_some());
+
+        let cross = window.drawn(Vec2::splat(29.0));
+        let cross = cross.iter().find(|button| {
+            (button.center().y - name.y).abs() < 2.0 && button.left() > name.x + 40.0
+        });
+        window.click(cross.unwrap().center());
+        window.settle();
+        assert!(window.find("a").is_some() && window.find("Songs").is_some());
+        assert!(!find_field_is_focused(&window));
+
+        window.click(glass);
+        window.settle();
+        window.click(pos2(700.0, 600.0));
+        window.settle();
+        assert!(window.find("Songs").is_some(), "an empty field closes");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn an_artists_songs_and_releases_are_found_by_song_and_album() {
+        let root = std::env::temp_dir().join(format!("riddim-find-artist-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let artist = List {
+            uri: "spotify:artist:joni".into(),
+            name: "Joni".into(),
+        };
+        let song = |title: &str, album: &str| Track {
+            uri: title.into(),
+            title: title.into(),
+            artists: "Joni".into(),
+            album: album.into(),
+            ..Track::default()
+        };
+        let songs = [song("Coyote", "Hejira"), song("River", "Blue")];
+        store.write(&artist.uri, &songs).unwrap();
+        window.app.open_from_here(Page::Songs(artist.clone()));
+        let release = |name: &str, release| Album {
+            uri: format!("spotify:album:{name}"),
+            name: name.into(),
+            release,
+            ..Album::default()
+        };
+        let found = Found {
+            albums: vec![
+                release("Hejira LP", Release::Album),
+                release("Blue LP", Release::Album),
+                release("Blue Single", Release::Single),
+            ],
+            ..Found::default()
+        };
+        let list = artist.uri.clone();
+        events.send(Event::Found { list, found }).unwrap();
+        window.settle();
+        assert!(window.find("Blue LP").is_some() && window.find("Singles").is_some());
+
+        call_find_field(&mut window);
+        type_text(&mut window, "hejira");
+        assert!(window.find("Coyote").is_some(), "by its album");
+        assert_eq!(window.find("River"), None);
+        assert!(window.find("Hejira LP").is_some());
+        assert_eq!(window.find("Blue LP"), None);
+        assert_eq!(window.find("Singles"), None, "none of them is found");
+
+        call_find_field(&mut window);
+        type_text(&mut window, "joni");
+        assert_eq!(window.find("Coyote"), None, "every song is by the artist");
         fs::remove_dir_all(store.root()).unwrap();
     }
 

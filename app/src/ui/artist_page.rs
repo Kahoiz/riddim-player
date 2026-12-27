@@ -18,7 +18,7 @@ use crate::{
     covers::{glow_of, small_portrait},
     folder_page,
     home::{Item, Kind},
-    model::{Album, Artist, LibraryItem, List, Release},
+    model::{Artist, LibraryItem, List, Release},
     motion::{self, Entrance, Way},
     spotify::is_artist,
     widgets::{accent, one_line, pressed, tab},
@@ -219,7 +219,7 @@ impl App {
     }
 
     pub(super) fn releases(&mut self, ui: &mut Ui, artist: &List) -> Option<Opened> {
-        let albums = &self.found.albums;
+        let albums = self.finding.releases(&artist.uri, &self.found.albums);
         let kinds: Vec<Release> = Release::ALL
             .into_iter()
             .filter(|kind| albums.iter().any(|album| album.release == *kind))
@@ -260,8 +260,8 @@ impl App {
             // With fewer albums, the tabs would jump away from the pointer.
             ui.set_min_height(TAB_SIZE.y + ui.clip_rect().height());
         }
-        let albums = self.found.albums.iter();
-        let albums: Vec<&Album> = albums.filter(|album| album.release == kind).collect();
+        let mut albums = self.finding.releases(artist, &self.found.albums);
+        albums.retain(|album| album.release == kind);
         let (covers, worker) = (&mut self.covers, &self.worker);
         let mut cover = |id: &str| super::cover(covers, worker, Some(id));
         ui.with_visual_transform(TSTransform::from_translation(vec2(offset, 0.0)), |ui| {
