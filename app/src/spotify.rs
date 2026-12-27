@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use http::{
     HeaderMap, HeaderValue, Method, Request,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
@@ -51,6 +52,13 @@ pub struct Place {
     added_at: Option<i64>,
 }
 
+/// The songs of a playlist as Spotify has them.
+pub struct PlaylistSongs {
+    /// Another one after every change of the playlist.
+    pub revision: Vec<u8>,
+    pub songs: Vec<String>,
+}
+
 const PLAYBACK_SETTINGS: &str =
     "/playback-settings/spotify.playbacksettings.PlaybackSettingsService";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
@@ -61,6 +69,7 @@ const FOLLOWED_ARTISTS_SET: &str = "artist";
 const FOLLOWED_SHOWS_SET: &str = "show";
 const SAVED_PAGE_SIZE: i32 = 300;
 const LIST_PAGE_SIZE: usize = 500;
+const PAGES_AT_ONCE: usize = 4;
 /// Enough to find four albums among, unless one fills the start.
 const SONGS_PER_COLLAGE: usize = 40;
 const COVERS_PER_COLLAGE: usize = 4;
@@ -222,9 +231,9 @@ impl Spotify {
     pub async fn collages(&self, playlists: &[String]) -> Result<HashMap<String, Vec<String>>> {
         let mut songs = HashMap::new();
         for playlist in playlists {
-            let mut first = self.playlist_songs(playlist).await?;
-            first.truncate(SONGS_PER_COLLAGE);
-            songs.insert(playlist.clone(), first);
+            let endpoint = playlist_endpoint(playlist)?;
+            let mut start = self.playlist_page(&endpoint, 0, SONGS_PER_COLLAGE).await?;
+            songs.insert(playlist.clone(), songs_among(take_items(&mut start)));
         }
         let mut all: Vec<String> = songs.values().flatten().cloned().collect();
         keep_first(&mut all);
@@ -484,35 +493,73 @@ impl Spotify {
     }
 
     async fn playlist_songs(&self, uri: &str) -> Result<Vec<String>> {
-        let items = self.playlist_items(uri).await?;
-        Ok(items
-            .into_iter()
-            .map(|mut item| item.take_uri())
-            .filter(|uri| is_track(uri))
-            .collect())
+        Ok(songs_among(self.playlist_items(uri).await?))
+    }
+
+    /// `None` while the playlist is as it was at the `known` revision, which
+    /// takes one request to find out, however long it is.
+    pub async fn playlist_songs_since(
+        &self,
+        uri: &str,
+        known: Option<&[u8]>,
+    ) -> Result<Option<PlaylistSongs>> {
+        let endpoint = playlist_endpoint(uri)?;
+        let start = self.playlist_page(&endpoint, 0, LIST_PAGE_SIZE).await?;
+        if known == Some(start.revision()) {
+            return Ok(None);
+        }
+        let revision = start.revision().to_vec();
+        let items = self.with_rest_of_playlist(&endpoint, start).await?;
+        Ok(Some(PlaylistSongs {
+            revision,
+            songs: songs_among(items),
+        }))
     }
 
     async fn playlist_items(&self, uri: &str) -> Result<Vec<Item>> {
-        let session = self.session().await?;
         let endpoint = playlist_endpoint(uri)?;
-        let mut items = Vec::new();
-        loop {
-            let from = items.len();
-            let page = format!("{endpoint}?from={from}&length={LIST_PAGE_SIZE}");
-            let body = session
-                .spclient()
-                .request(&Method::GET, &page, None, None)
-                .await
-                .context("reading the playlist")?;
-            let mut page = SelectedListContent::parse_from_bytes(&body)?;
-            let length = page.length() as usize;
-            let more = std::mem::take(&mut page.contents.mut_or_insert_default().items);
-            let is_last = more.is_empty();
-            items.extend(more);
-            if is_last || items.len() >= length {
-                return Ok(items);
-            }
+        let start = self.playlist_page(&endpoint, 0, LIST_PAGE_SIZE).await?;
+        self.with_rest_of_playlist(&endpoint, start).await
+    }
+
+    async fn playlist_page(
+        &self,
+        endpoint: &str,
+        from: usize,
+        length: usize,
+    ) -> Result<SelectedListContent> {
+        let session = self.session().await?;
+        let page = format!("{endpoint}?from={from}&length={length}");
+        let body = session
+            .spclient()
+            .request(&Method::GET, &page, None, None)
+            .await
+            .context("reading the playlist")?;
+        Ok(SelectedListContent::parse_from_bytes(&body)?)
+    }
+
+    /// The first page tells how long the playlist is, so the others are asked
+    /// for a few at a time.
+    async fn with_rest_of_playlist(
+        &self,
+        endpoint: &str,
+        mut start: SelectedListContent,
+    ) -> Result<Vec<Item>> {
+        let length = start.length() as usize;
+        let mut items = take_items(&mut start);
+        // As many as Spotify gave, which may be fewer than were asked for.
+        let page_size = items.len();
+        if page_size == 0 {
+            return Ok(items);
         }
+        let pages = stream::iter((page_size..length).step_by(page_size))
+            .map(|from| self.playlist_page(endpoint, from, page_size))
+            .buffered(PAGES_AT_ONCE);
+        let pages: Vec<SelectedListContent> = pages.try_collect().await?;
+        for mut page in pages {
+            items.extend(take_items(&mut page));
+        }
+        Ok(items)
     }
 
     /// Puts a new playlist, with `songs` in it, first among the user's own.
@@ -812,6 +859,16 @@ fn playlists_in(page: &SelectedListContent) -> Vec<Playlist> {
         })
         .filter(|playlist| !playlist.name.is_empty())
         .collect()
+}
+
+fn take_items(page: &mut SelectedListContent) -> Vec<Item> {
+    std::mem::take(&mut page.contents.mut_or_insert_default().items)
+}
+
+/// A playlist can hold episodes and files of the user too.
+fn songs_among(items: Vec<Item>) -> Vec<String> {
+    let uris = items.into_iter().map(|mut item| item.take_uri());
+    uris.filter(|uri| is_track(uri)).collect()
 }
 
 fn playlist_endpoint(uri: &str) -> Result<String> {
@@ -1255,6 +1312,27 @@ fn capitalized(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_songs_of_a_page_are_taken_and_in_their_order() {
+        let item = |uri: &str| {
+            let mut item = Item::new();
+            item.set_uri(uri.to_owned());
+            item
+        };
+        let mut page = SelectedListContent::new();
+        page.contents.mut_or_insert_default().items = vec![
+            item("spotify:track:b"),
+            item("spotify:episode:e"),
+            item("spotify:local:Artist:Album:Title:200"),
+            item("spotify:track:a"),
+            item(""),
+        ];
+        let songs = songs_among(take_items(&mut page));
+        assert_eq!(songs, ["spotify:track:b", "spotify:track:a"]);
+        assert!(take_items(&mut page).is_empty());
+        assert!(take_items(&mut SelectedListContent::new()).is_empty());
+    }
 
     #[test]
     fn a_change_of_a_folder_makes_the_list_that_is_wanted() {

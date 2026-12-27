@@ -11,7 +11,7 @@ use std::{
         mpsc::{Sender, channel},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -38,7 +38,7 @@ use crate::{
     model::{Account, Album, Artist, Found, LIKED_SONGS, LibraryItem, Playlist, Show, Track},
     player::{self, LastTime, Playback, UpNext},
     queue::Options,
-    rootlist::{FolderChange, SpotifyFolder},
+    rootlist::{FolderChange, PLAYLIST, SpotifyFolder},
     soloist::{self, Wanted},
     sound::{self, Device},
     spotify::{Place, Spotify, is_album, is_artist, is_show},
@@ -51,6 +51,8 @@ pub const PLAYLISTS: &str = "playlists";
 pub const ALBUMS: &str = "albums";
 pub const ARTISTS: &str = "artists";
 pub const SHOWS: &str = "shows";
+/// By playlist, the revision its saved songs are from.
+const REVISIONS: &str = "playlist-revisions";
 /// The folder Soloist is in.
 const SOLOIST: &str = "soloist";
 const COVER_DOWNLOADS: usize = 8;
@@ -285,6 +287,7 @@ impl Worker {
                         last_removal: Mutex::new(None),
                         last_deleted: Mutex::new(Vec::new()),
                         playlist_reads: Mutex::new(()),
+                        revisions: Mutex::new(()),
                         liked_songs: Mutex::new(()),
                         likes_under_way: AtomicUsize::new(0),
                         library: Mutex::new(()),
@@ -382,6 +385,8 @@ struct Library {
     last_deleted: Mutex<Vec<Place>>,
     /// One at a time, so that the newest answer is shown last.
     playlist_reads: Mutex<()>,
+    /// Held to add one to the saved ones.
+    revisions: Mutex<()>,
     /// Held to read or change them, so that neither misses the other.
     liked_songs: Mutex<()>,
     likes_under_way: AtomicUsize,
@@ -753,29 +758,35 @@ impl Library {
     }
 
     async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
-        let is_added = self
+        let (is_added, songs) = self
             .change(self.add_missing(playlist, song))
             .await
             .context(Failed("The song was not added to the playlist."))?;
-        if !is_added {
-            self.events.send(Event::Refused(playlist.to_owned()));
-            return self.list(playlist).await;
-        }
-        self.events.send(Event::TookSong(playlist.to_owned()));
+        let told = if is_added {
+            Event::TookSong(playlist.to_owned())
+        } else {
+            Event::Refused(playlist.to_owned())
+        };
+        self.events.send(told);
         // The window looks in the saved copy before the next song is added.
-        self.list(playlist).await?;
+        let saved = self.store.read(playlist).unwrap_or_default();
+        self.show_with_details(playlist, saved, songs).await?;
+        if !is_added {
+            return Ok(());
+        }
         self.playlists().await
     }
 
     /// False when the playlist already has it. Asks Spotify, as the saved copy
-    /// may be old.
-    async fn add_missing(&self, playlist: &str, song: &str) -> Result<bool> {
-        let songs = self.spotify.songs(playlist).await?;
+    /// may be old. Gives the songs that are in it afterwards.
+    async fn add_missing(&self, playlist: &str, song: &str) -> Result<(bool, Vec<String>)> {
+        let mut songs = self.spotify.songs(playlist).await?;
         if songs.iter().any(|known| known == song) {
-            return Ok(false);
+            return Ok((false, songs));
         }
         self.spotify.add_song(playlist, song).await?;
-        Ok(true)
+        songs.push(song.to_owned());
+        Ok((true, songs))
     }
 
     /// The window has taken the song away already. It comes back if this fails.
@@ -827,12 +838,58 @@ impl Library {
 
     /// Shows the saved list at once, then what Spotify has now.
     async fn list(&self, uri: &str) -> Result<()> {
-        let saved: Vec<Track> = self.store.read(uri).unwrap_or_default();
+        let saved: Option<Vec<Track>> = self.store.read(uri);
+        let is_whole = saved
+            .as_ref()
+            .is_some_and(|saved| saved.iter().all(|track| track.links.is_some()));
+        let saved = saved.unwrap_or_default();
         if !saved.is_empty() {
             self.show(uri, saved.clone());
         }
+        if !uri.starts_with(PLAYLIST) {
+            let songs = self.spotify.songs(uri).await?;
+            return self.show_with_details(uri, saved, songs).await;
+        }
 
-        let songs = self.spotify.songs(uri).await?;
+        let started = Instant::now();
+        let known = self.synced_revision(uri).filter(|_| is_whole);
+        let read = self.spotify.playlist_songs_since(uri, known.as_deref());
+        let Some(playlist) = read.await? else {
+            log::info!("{uri} is unchanged, found out in {:?}", started.elapsed());
+            if saved.is_empty() {
+                // The window waits for an answer.
+                self.show(uri, saved);
+            }
+            return Ok(());
+        };
+        let count = playlist.songs.len();
+        log::info!("{uri}: {count} songs read in {:?}", started.elapsed());
+        self.show_with_details(uri, saved, playlist.songs).await?;
+        self.remember_revision(uri, playlist.revision).await
+    }
+
+    /// The revision of the playlist that its saved songs are from.
+    fn synced_revision(&self, playlist: &str) -> Option<Vec<u8>> {
+        let mut revisions: HashMap<String, Vec<u8>> = self.store.read(REVISIONS)?;
+        revisions.remove(playlist)
+    }
+
+    async fn remember_revision(&self, playlist: &str, revision: Vec<u8>) -> Result<()> {
+        let _turn = self.revisions.lock().await;
+        let mut revisions: HashMap<String, Vec<u8>> =
+            self.store.read(REVISIONS).unwrap_or_default();
+        revisions.insert(playlist.to_owned(), revision);
+        self.store.write(REVISIONS, &revisions)
+    }
+
+    /// Saves and shows `songs`, which Spotify says are in the list now. Details
+    /// are only asked for where `saved` has none.
+    async fn show_with_details(
+        &self,
+        uri: &str,
+        saved: Vec<Track>,
+        songs: Vec<String>,
+    ) -> Result<()> {
         let is_same = songs.iter().eq(saved.iter().map(|track| &track.uri));
         if is_same && saved.iter().all(|track| track.links.is_some()) {
             if saved.is_empty() {
