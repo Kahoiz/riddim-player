@@ -76,6 +76,7 @@ use crate::{
     motion::{self, Entrance, Way},
     play_button,
     player::{Clock, Command, Playback, UpNext},
+    quality::Quality,
     queue::{Options, Repeat},
     ratings::{Rating, Ratings},
     search::{SEARCH, is_search},
@@ -190,6 +191,8 @@ pub struct App {
     sound_devices: Vec<Device>,
     /// None until Spotify has told.
     crossfade: Option<Crossfade>,
+    /// None until Spotify has told.
+    quality: Option<Quality>,
     typed_key: TypedKey,
     /// To type another limit. The one before counts until then.
     song_cache_is_emptied: bool,
@@ -307,6 +310,7 @@ impl App {
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
             crossfade: None,
+            quality: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -414,6 +418,7 @@ impl App {
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
             crossfade: None,
+            quality: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -653,6 +658,7 @@ impl App {
                 Event::ApiKey(is_saved) => self.key_is_saved(is_saved),
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
+                Event::Quality(quality) => self.quality = Some(quality),
                 Event::Album(album) => {
                     self.opened_albums.insert(album.uri.clone(), album);
                 }
@@ -3333,7 +3339,7 @@ mod tests {
             .unwrap();
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-601.0 - EQUALIZER_HEIGHT);
+        window.scroll(-635.0 - EQUALIZER_HEIGHT);
         assert!(window.find("Apply").is_none(), "nothing has changed");
 
         for choice in ["Loud", "System default", "Speakers"] {
@@ -3397,6 +3403,50 @@ mod tests {
         events.send(Event::Crossfade(five)).unwrap();
         window.settle();
         assert!(window.find("5 s").is_some(), "Spotify did not take it");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn quality_can_be_chosen_once_it_is_known() {
+        let (store, mut window) = with_playlists("quality");
+        let (mut asked, events) = listen(&mut window.app);
+        let sent = |asked: &mut UnboundedReceiver<Request>| {
+            std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
+                Request::SetQuality(quality) => Some(quality),
+                _ => None,
+            })
+        };
+        // Or its choice would say Unknown too.
+        window.app.crossfade = Crossfade::all().nth(5);
+        let gear = LYRICS_BUTTON + vec2(109.0, 0.0);
+        window.click(gear);
+        window.settle();
+        let is_asked = std::iter::from_fn(|| asked.try_recv().ok())
+            .any(|request| matches!(request, Request::Quality));
+        assert!(is_asked);
+        window.scroll(-597.0 - EQUALIZER_HEIGHT);
+        let unknown = window.find("Unknown").unwrap();
+        window.click(unknown);
+        window.settle();
+        assert_eq!(window.find("Very high"), None);
+
+        events.send(Event::Quality(Quality::Lossless24Bit)).unwrap();
+        window.settle();
+        let shown = window.find("Lossless 24-bit").unwrap();
+        window.click(shown);
+        window.settle();
+        assert!(sent(&mut asked).is_none(), "nothing is chosen yet");
+        window.click(window.find("Very high").unwrap());
+        window.settle();
+        assert_eq!(sent(&mut asked), Some(Quality::VeryHigh));
+        assert_eq!(window.app.quality, Some(Quality::VeryHigh));
+        window.settle();
+        assert!(sent(&mut asked).is_none(), "once");
+
+        events.send(Event::Quality(Quality::Lossless24Bit)).unwrap();
+        window.settle();
+        let shown = window.find("Lossless 24-bit");
+        assert!(shown.is_some(), "Spotify did not take it");
         fs::remove_dir_all(store.root()).unwrap();
     }
 

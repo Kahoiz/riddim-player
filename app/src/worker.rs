@@ -37,6 +37,7 @@ use crate::{
     media_keys::MediaKeys,
     model::{Account, Album, Artist, Found, LIKED_SONGS, LibraryItem, Playlist, Show, Track},
     player::{self, LastTime, Playback, UpNext},
+    quality::Quality,
     queue::Options,
     rootlist::{FolderChange, PLAYLIST, SpotifyFolder},
     soloist::{self, Wanted},
@@ -91,6 +92,9 @@ pub enum Request {
     SoundDevices,
     Crossfade,
     SetCrossfade(Crossfade),
+    /// The one Soloist streams in.
+    Quality,
+    SetQuality(Quality),
     /// Whether the computer is to open Riddim.
     OpenAtStartup(bool),
     CreatePlaylist {
@@ -176,6 +180,7 @@ pub enum Event {
     ApiKey(bool),
     SoundDevices(Vec<Device>),
     Crossfade(Crossfade),
+    Quality(Quality),
     Playback(Playback),
     UpNext(UpNext),
     /// The song asked for, before it plays, and the list it is from.
@@ -442,6 +447,10 @@ impl Library {
                 self.crossfade().await;
                 return;
             }
+            Request::Quality => {
+                self.quality().await;
+                return;
+            }
             Request::OpenAtStartup(is_wanted) => {
                 if let Err(error) = autostart::set(*is_wanted) {
                     log::error!("startup: {error:#}");
@@ -473,6 +482,7 @@ impl Library {
             Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
             Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
+            Request::SetQuality(quality) => self.set_quality(*quality).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
         };
@@ -586,6 +596,33 @@ impl Library {
             self.crossfade().await;
         }
         result.context(Failed("Crossfade was not changed."))
+    }
+
+    async fn quality(&self) {
+        // It cannot be chosen until it is known.
+        match self.read_quality().await {
+            Ok(quality) => self.events.send(Event::Quality(quality)),
+            Err(error) => log::warn!("{error:#}"),
+        }
+    }
+
+    async fn read_quality(&self) -> Result<Quality> {
+        let soloist = soloist::device_id(&self.store.root().join(SOLOIST)).await?;
+        self.spotify.quality(&soloist).await
+    }
+
+    async fn set_quality(&self, quality: Quality) -> Result<()> {
+        let result = self.write_quality(quality).await;
+        if result.is_err() {
+            // The window shows the new one already.
+            self.quality().await;
+        }
+        result.context(Failed("Quality was not changed."))
+    }
+
+    async fn write_quality(&self, quality: Quality) -> Result<()> {
+        let soloist = soloist::device_id(&self.store.root().join(SOLOIST)).await?;
+        self.spotify.set_quality(&soloist, quality).await
     }
 
     async fn sound_devices(&self) -> Result<Vec<Device>> {

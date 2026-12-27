@@ -32,9 +32,11 @@ mod motion;
 #[cfg(any(windows, test))]
 mod pictures;
 mod play_button;
+mod playback_settings;
 mod player;
 #[cfg_attr(unix, path = "process_group_unix.rs")]
 mod process_group;
+mod quality;
 mod queue;
 mod ratings;
 mod rgb;
