@@ -26,6 +26,7 @@ way of that are left out.
 - **Favourites**: songs, albums, artists and podcasts
 - **Podcasts**
 - **Search**: songs, artists, albums, playlists and podcasts
+- **Find on a page**: within a playlist, an album, an artist or a podcast
 
 **Synced with Spotify**: playlists, folders, liked songs, albums, artists and podcasts.
 
