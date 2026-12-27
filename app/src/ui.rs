@@ -3339,7 +3339,7 @@ mod tests {
             .unwrap();
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-635.0 - EQUALIZER_HEIGHT);
+        window.scroll(-735.0 - EQUALIZER_HEIGHT);
         assert!(window.find("Apply").is_none(), "nothing has changed");
 
         for choice in ["Loud", "System default", "Speakers"] {
