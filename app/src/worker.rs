@@ -146,6 +146,8 @@ pub enum Event {
     },
     /// A playlist that already has the song it was to get.
     Refused(String),
+    /// A playlist that got a song.
+    TookSong(String),
     /// What goes with the songs in `list`.
     Found {
         list: String,
@@ -757,8 +759,11 @@ impl Library {
             .context(Failed("The song was not added to the playlist."))?;
         if !is_added {
             self.events.send(Event::Refused(playlist.to_owned()));
-            return Ok(());
+            return self.list(playlist).await;
         }
+        self.events.send(Event::TookSong(playlist.to_owned()));
+        // The window looks in the saved copy before the next song is added.
+        self.list(playlist).await?;
         self.playlists().await
     }
 

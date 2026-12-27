@@ -10,6 +10,7 @@ use super::{
 use crate::{
     collection::{DraggedSong, QUEUE, Side, held_beside, paint_drop_target, paint_empty_slot},
     icons::{self, Icon},
+    landing,
     model::Track,
     motion,
     player::Command,
@@ -46,6 +47,7 @@ impl App {
             paint_drop_target(ui, response.rect);
         }
         if let Some(dragged) = response.dnd_release_payload::<DraggedSong>() {
+            landing::land(ui.ctx(), response.rect.center());
             self.command(Command::AddToQueue {
                 song: dragged.song.clone(),
                 before: None,
@@ -140,6 +142,7 @@ impl App {
             paint_drop_target(ui, area);
         }
         if let Some(dragged) = response.dnd_release_payload::<DraggedSong>() {
+            landing::land_in(ui.ctx(), area);
             self.command(Command::AddToQueue {
                 song: dragged.song.clone(),
                 before: None,
@@ -155,6 +158,7 @@ impl App {
         if !ui.input(|input| input.pointer.any_released()) {
             return;
         }
+        landing::land_beside(ui.ctx(), area, matches!(side, Side::Above));
         let before = match side {
             Side::Above => Some(id),
             Side::Below => next,

@@ -20,6 +20,7 @@ mod found;
 mod home;
 mod icons;
 mod installation;
+mod landing;
 mod liking;
 mod links;
 mod lyrics;

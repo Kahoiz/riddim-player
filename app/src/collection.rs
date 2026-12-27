@@ -9,8 +9,8 @@ use std::{
 
 use anyhow::Result;
 use eframe::egui::{
-    self, DragAndDrop, FontId, Id, LayerId, Order, PointerButton, Rect, Response, ScrollArea,
-    Shape, Stroke, StrokeKind, Ui, Vec2, vec2,
+    self, DragAndDrop, PointerButton, Rect, Response, ScrollArea, Shape, Stroke, StrokeKind, Ui,
+    Vec2, vec2,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,7 @@ use crate::{
     folders::{Folder, Folders},
     home::{Item, Kind},
     icons::{self, Icon},
+    landing,
     model::{Album, Artist, LibraryItem, List, Playlist, Show, Track},
     rootlist::{FolderChange, SpotifyFolder},
     selection::{Pick, Selection},
@@ -132,7 +133,13 @@ pub struct DraggedFolder {
 /// Playlists on their way to a folder.
 pub struct Dragged {
     items: Vec<String>,
-    label: String,
+}
+
+/// What is being dragged, to show it.
+pub enum Load {
+    /// Its name.
+    Folder(String),
+    Items(Vec<Item>),
 }
 
 pub struct Collection {
@@ -473,12 +480,22 @@ impl Collection {
 
     /// Shakes the playlist, or the folder that hides it.
     pub fn refuse(&mut self, playlist: String) {
-        let folder = self.folders.holding(&playlist);
-        let hiding = folder.filter(|folder| !self.is_open(folder));
-        let shown = hiding.map(|folder| folder.uri.clone()).unwrap_or(playlist);
+        let shown = self.shown_for(playlist);
         let now = Instant::now();
         self.unfolding.linger(now);
         self.refused = Some((shown, now));
+    }
+
+    /// Lights up the playlist that took a song, or the folder that hides it.
+    pub fn took_song(&mut self, context: &egui::Context, playlist: String) {
+        self.unfolding.linger(Instant::now());
+        landing::light_up(context, &self.shown_for(playlist), 0.0);
+    }
+
+    fn shown_for(&self, playlist: String) -> String {
+        let folder = self.folders.holding(&playlist);
+        let hiding = folder.filter(|folder| !self.is_open(folder));
+        hiding.map(|folder| folder.uri.clone()).unwrap_or(playlist)
     }
 
     /// How far to the side to draw `uri` now.
@@ -624,13 +641,21 @@ impl Collection {
         }
         if response.drag_started() {
             let items = self.selection.around(uri);
-            let label = match items.len() {
-                1 => playlist.name.clone(),
-                count => format!("{count} playlists"),
-            };
-            response.dnd_set_drag_payload(Dragged { items, label });
+            response.dnd_set_drag_payload(Dragged { items });
         }
         response.context_menu(|ui| self.menu(ui, &self.selection.around(uri), click));
+    }
+
+    pub fn dragged(&self, context: &egui::Context) -> Option<Load> {
+        if let Some(dragged) = DragAndDrop::payload::<Dragged>(context) {
+            let playlists = dragged.items.iter().filter_map(|uri| self.playlist(uri));
+            return Some(Load::Items(playlists.map(Item::from).collect()));
+        }
+        if let Some(dragged) = DragAndDrop::payload::<DraggedSong>(context) {
+            return Some(Load::Items(vec![Item::Song(dragged.song.clone())]));
+        }
+        let folder = DragAndDrop::payload::<DraggedFolder>(context)?;
+        Some(Load::Folder(folder.name.clone()))
     }
 
     fn menu(&self, ui: &mut Ui, items: &[String], click: &mut Option<Click>) {
@@ -704,6 +729,10 @@ impl Collection {
         }
         paint_drop_target(ui, response.rect);
         if response.dnd_release_payload::<Dragged>().is_some() {
+            landing::land_in(ui.ctx(), response.rect);
+            if let Some(folder) = folder {
+                landing::light_up(ui.ctx(), folder, landing::FALL);
+            }
             *click = Some(Click::Move {
                 items: dragged.items.clone(),
                 folder: folder.map(str::to_owned),
@@ -728,6 +757,7 @@ pub fn accept_among(
     if !ui.input(|input| input.pointer.any_released()) {
         return;
     }
+    landing::land_beside(ui.ctx(), area, matches!(side, Side::Above));
     let next = match side {
         Side::Above => shown.get(index),
         Side::Below => shown.get(index + 1),
@@ -754,6 +784,7 @@ pub fn accept_folder(
     if !ui.input(|input| input.pointer.any_released()) {
         return;
     }
+    landing::land_beside(ui.ctx(), area, matches!(side, Side::Above));
     let before = match side {
         Side::Above => Some(folder),
         Side::Below => next,
@@ -833,28 +864,6 @@ fn shake_after(elapsed: Duration) -> f32 {
         return 0.0;
     }
     SHAKE_WIDTH * (1.0 - progress) * (progress * SHAKES * TAU).sin()
-}
-
-/// Shows at the pointer what is being dragged.
-pub fn paint_dragged(context: &egui::Context) {
-    let items = DragAndDrop::payload::<Dragged>(context).map(|items| items.label.clone());
-    let song = || DragAndDrop::payload::<DraggedSong>(context).map(|it| it.song.title.clone());
-    let folder = || DragAndDrop::payload::<DraggedFolder>(context).map(|it| it.name.clone());
-    let Some(label) = items.or_else(song).or_else(folder) else {
-        return;
-    };
-    let Some(pointer) = context.pointer_latest_pos() else {
-        return;
-    };
-    let layer = LayerId::new(Order::Tooltip, Id::unique("dragged"));
-    let painter = context.layer_painter(layer);
-    let visuals = context.global_style().visuals.clone();
-    let color = visuals.strong_text_color();
-    let text = painter.layout_no_wrap(label, FontId::proportional(13.0), color);
-    let corner = pointer + vec2(14.0, 8.0);
-    let area = Rect::from_min_size(corner, text.size()).expand2(vec2(8.0, 5.0));
-    painter.rect_filled(area, 4, visuals.extreme_bg_color);
-    painter.galley(corner, text, color);
 }
 
 #[cfg(test)]

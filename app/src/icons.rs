@@ -37,6 +37,8 @@ pub enum Icon {
     Microphone,
     Search,
     Home,
+    Shelves,
+    Board,
     /// Can be dragged by it.
     Grip,
     /// What else can be done.
@@ -176,6 +178,15 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
             for x in [-0.75, 0.0, 0.75] {
                 canvas.dot((x, 0.0), 0.2);
             }
+        }
+        Icon::Shelves => {
+            canvas.block((-0.95, -0.85), (0.95, -0.12), 0.15);
+            canvas.block((-0.95, 0.12), (0.95, 0.85), 0.15);
+        }
+        Icon::Board => {
+            canvas.block((-0.95, -0.85), (-0.05, 0.85), 0.15);
+            canvas.block((0.19, -0.85), (0.95, -0.25), 0.15);
+            canvas.block((0.19, -0.01), (0.95, 0.85), 0.15);
         }
         Icon::Playlists => canvas.note_beside_lines(),
         Icon::Albums => {

@@ -109,18 +109,29 @@ pub fn glide(context: &Context, id: Id, place: f32) -> f32 {
 }
 
 pub fn start_beat(context: &Context, id: Id) {
-    let now = context.input(|input| input.time);
-    context.data_mut(|data| data.insert_temp(beat_id(id), now));
+    start_beat_in(context, id, 0.0);
+}
+
+/// The same, but `wait` seconds from now.
+pub fn start_beat_in(context: &Context, id: Id, wait: f32) {
+    let since = context.input(|input| input.time) + f64::from(wait);
+    context.data_mut(|data| data.insert_temp(beat_id(id), since));
     context.request_repaint();
 }
 
 /// From 0 to 1 and back, once after it was started.
 pub fn beat(context: &Context, id: Id) -> f32 {
+    long_beat(context, id, PACE)
+}
+
+/// The same, in as many `seconds`.
+pub fn long_beat(context: &Context, id: Id, seconds: f32) -> f32 {
     let Some(since) = context.data(|data| data.get_temp::<f64>(beat_id(id))) else {
         return 0.0;
     };
     let now = context.input(|input| input.time);
-    let progress = progress((now - since) as f32, pace(context));
+    let seconds = if is_animated(context) { seconds } else { 0.0 };
+    let progress = progress((now - since) as f32, seconds);
     if progress >= 1.0 {
         context.data_mut(|data| data.remove::<f64>(beat_id(id)));
         return 0.0;
