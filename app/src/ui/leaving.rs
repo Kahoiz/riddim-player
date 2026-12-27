@@ -1,6 +1,8 @@
 //! Songs that were just taken out of the list on screen. They slide away, and
 //! only then does the row below move up.
 
+use std::ops::RangeInclusive;
+
 use eframe::egui::{Context, Id, Rect, Ui, UiBuilder, emath::easing, vec2};
 
 use super::{App, RowLook, cover, song_row};
@@ -70,12 +72,17 @@ impl App {
         }
     }
 
-    /// Keeps the gaps open above the song at `index`. Gives where they are.
-    pub(super) fn leave_gaps(&self, ui: &mut Ui, index: usize) -> Vec<(usize, Rect)> {
+    /// Keeps the gaps open above the row with the last of `songs`, for those
+    /// that were among them. Gives where they are.
+    pub(super) fn leave_gaps(
+        &self,
+        ui: &mut Ui,
+        songs: RangeInclusive<usize>,
+    ) -> Vec<(usize, Rect)> {
         let height = self.song_height();
         let mut gaps = Vec::new();
         for (which, leaving) in self.leaving.iter().enumerate() {
-            if leaving.index != index {
+            if !songs.contains(&leaving.index) {
                 continue;
             }
             let size = vec2(ui.available_width(), height);

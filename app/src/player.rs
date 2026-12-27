@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,6 +30,7 @@ use crate::{
 
 /// What played when the app was last open.
 const LAST_PLAYED: &str = "last-played";
+const LAST_PLAYED_LIST: &str = "last-played-list";
 /// Before the longest crossfade begins.
 const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(15);
 const HAND_OVER_CHECK: Duration = Duration::from_millis(500);
@@ -141,14 +143,38 @@ pub struct LastTime {
     pub volume: Option<u8>,
 }
 
+/// Where the list that played last was left. Written with every song.
 #[derive(Serialize, Deserialize)]
 struct LastPlayed<'a> {
     /// `None` from before Riddim kept it.
     #[serde(default)]
     list: Option<Cow<'a, str>>,
-    songs: Cow<'a, [Track]>,
+    /// Only from before the songs had a file of their own. The order they play
+    /// in is in the queue then.
+    #[serde(default, skip_serializing)]
+    songs: Option<Vec<Track>>,
     queue: SavedQueue,
     position: Duration,
+}
+
+/// The songs of that list, which can be thousands. Written when they change.
+#[derive(Serialize, Deserialize)]
+struct LastList<'a> {
+    songs: Cow<'a, [Track]>,
+    /// See `Queue`.
+    order: Cow<'a, [usize]>,
+}
+
+impl LastList<'_> {
+    /// The same for the same songs in the same order.
+    fn print(&self) -> u64 {
+        let mut print = DefaultHasher::new();
+        for song in self.songs.iter() {
+            song.uri.hash(&mut print);
+        }
+        self.order.hash(&mut print);
+        print.finish()
+    }
 }
 
 pub async fn run(
@@ -314,10 +340,20 @@ impl Kept {
             queue: Queue::new(last_time.options),
             ..Self::default()
         };
-        let Some(played) = last_time.store.read::<LastPlayed>(LAST_PLAYED) else {
+        let store = &last_time.store;
+        let Some(mut played) = store.read::<LastPlayed>(LAST_PLAYED) else {
             return nothing;
         };
-        let songs = played.songs.into_owned();
+        let songs = match played.songs.take() {
+            Some(songs) => songs,
+            None => {
+                let Some(last) = store.read::<LastList>(LAST_PLAYED_LIST) else {
+                    return nothing;
+                };
+                played.queue.put_order(last.order.into_owned());
+                last.songs.into_owned()
+            }
+        };
         let list = played.list.map(Cow::into_owned);
         let uris = songs.iter().map(|song| song.uri.clone()).collect();
         let Some(queue) = Queue::from_saved(last_time.options, uris, played.queue) else {
@@ -389,6 +425,8 @@ struct Player<'a> {
     up_next_told: Option<UpNext>,
     /// The song that played when the queue was last saved.
     saved_at: Option<String>,
+    /// The print of the list that was last saved.
+    saved_list: Option<u64>,
     /// Whether the window was last told that the equalizer hears nothing.
     deafness_told: Option<bool>,
 }
@@ -419,6 +457,7 @@ impl<'a> Player<'a> {
             repeat_told_for: None,
             up_next_told: None,
             saved_at: None,
+            saved_list: None,
             deafness_told: None,
         }
     }
@@ -505,10 +544,22 @@ impl<'a> Player<'a> {
         } else {
             &[]
         };
+        let mut queue = self.queue.to_saved();
+        let last = LastList {
+            songs: songs.into(),
+            order: queue.take_order().into(),
+        };
+        let print = last.print();
+        if self.saved_list != Some(print) {
+            match self.store.write(LAST_PLAYED_LIST, &last) {
+                Ok(()) => self.saved_list = Some(print),
+                Err(error) => log::error!("the list that played last: {error:#}"),
+            }
+        }
         let played = LastPlayed {
             list: self.list.as_deref().map(Cow::from),
-            songs: songs.into(),
-            queue: self.queue.to_saved(),
+            songs: None,
+            queue,
             position: self
                 .leaves_at()
                 .map(|left| left.position)
@@ -686,6 +737,7 @@ impl<'a> Player<'a> {
                 self.left = None;
                 self.starts_at = None;
                 self.activate().await?;
+                self.skip_leftover(&uri).await?;
                 json!({"command": "play", "uri": uri})
             }
             // It would play twice.
@@ -700,17 +752,32 @@ impl<'a> Player<'a> {
         self.soloist.send(command).await
     }
 
+    /// It would come before the song after `chosen`, which could then not be
+    /// handed over to crossfade.
+    async fn skip_leftover(&mut self, chosen: &str) -> Result<()> {
+        let first = self.waiting_in_soloist.first();
+        let is_unwanted = first.is_some_and(|first| first != chosen);
+        if !self.active || !self.queue.has_leftover() || !is_unwanted {
+            return Ok(());
+        }
+        self.soloist.send(json!({"command": "skip_next"})).await
+    }
+
     /// Soloist cannot remove a song from its queue. When the first one is the
     /// song that has just begun, that one is used instead, or it would play twice.
     async fn hear_queue(&mut self, upcoming: &Value) -> Result<()> {
         self.waiting_in_soloist = waiting(upcoming);
         let was_asked = std::mem::take(&mut self.asks_for_queue);
+        if !was_asked {
+            // An empty queue can also mean that its last song is about to play.
+            return Ok(());
+        }
         let Some(first) = self.waiting_in_soloist.first() else {
             self.queue.nothing_is_left_over();
             return Ok(());
         };
         let is_playing = self.active && !self.queue.is_awaiting();
-        if !was_asked || !is_playing || self.queue.current() != Some(first.as_str()) {
+        if !is_playing || self.queue.current() != Some(first.as_str()) {
             return Ok(());
         }
         let Some(shown) = self.shown.as_ref().filter(|shown| shown.clock.playing) else {
@@ -718,6 +785,8 @@ impl<'a> Player<'a> {
         };
         log::info!("the song that plays was in Soloist's queue too");
         self.starts_at = Some(shown.clock.now());
+        // Soloist tells what is left once it has skipped.
+        self.asks_for_queue = true;
         self.soloist.send(json!({"command": "skip_next"})).await
     }
 
@@ -1616,6 +1685,67 @@ mod restart_tests {
     }
 
     #[tokio::test]
+    async fn the_songs_of_a_list_are_only_written_when_they_change() {
+        let stand_in = StandIn::new("written-once").await;
+        let store = Store::open(stand_in.directory.join("store")).unwrap();
+        let list = stand_in.directory.join("store/lists/last-played-list.json");
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        play(&commands);
+        soloist.expect_play("b").await;
+        soloist.plays("b", 0).await;
+        song_shown_at(&events, "b", 0, true).await;
+        assert!(list.exists());
+
+        fs::remove_file(&list).unwrap();
+        assert!(commands.send(Command::Next).is_ok());
+        assert_eq!(soloist.command().await["uri"], "c");
+        soloist.plays("c", 0).await;
+        song_shown_at(&events, "c", 0, true).await;
+        let played: LastPlayed = store.read(LAST_PLAYED).unwrap();
+        assert!(played.songs.is_none());
+        assert!(!list.exists(), "the same songs in the same order");
+
+        let more = Command::Extend {
+            list: "abc".into(),
+            songs: vec![track("d")],
+        };
+        assert!(commands.send(more).is_ok());
+        assert!(commands.send(Command::Previous).is_ok());
+        assert_eq!(soloist.command().await["uri"], "b");
+        soloist.plays("b", 0).await;
+        song_shown_at(&events, "b", 0, true).await;
+        let last: LastList = store.read(LAST_PLAYED_LIST).unwrap();
+        let uris: Vec<&str> = last.songs.iter().map(|song| song.uri.as_str()).collect();
+        assert_eq!(uris, ["a", "b", "c", "d"]);
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_played_last_is_read_from_before_the_songs_had_their_own_file() {
+        let stand_in = StandIn::new("older-file").await;
+        let store = Store::open(stand_in.directory.join("store")).unwrap();
+        let songs = ["a", "b", "c"].map(track);
+        let older = json!({
+            "list": "abc",
+            "songs": songs,
+            "queue": {"order": [2, 0, 1], "place": 1, "playing_queued": null, "queued": []},
+            "position": {"secs": 90, "nanos": 0},
+        });
+        store.write(LAST_PLAYED, &older).unwrap();
+        let (commands, _wanted, events) = start(&stand_in);
+        song_shown_at(&events, "a", 90, false).await;
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        assert!(commands.send(Command::Resume).is_ok());
+        soloist.expect_play("a").await;
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn the_next_song_plays_once_though_the_app_was_closed_just_before_it() {
         let stand_in = StandIn::new("plays-once").await;
         let (commands, _wanted, events) = start(&stand_in);
@@ -1725,6 +1855,77 @@ mod restart_tests {
         assert_eq!(
             (&hand_over["command"], &hand_over["uri"]),
             (&json!("add_to_queue"), &json!("a"))
+        );
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    /// Plays "b" until "c" waits in Soloist's queue.
+    async fn c_waits(
+        commands: &UnboundedSender<Command>,
+        events: &Receiver<Event>,
+        soloist: &mut Connection,
+    ) {
+        soloist.sign_in().await;
+        play(commands);
+        soloist.expect_play("b").await;
+        soloist.plays("b", 190_000).await;
+        assert_eq!(soloist.command().await["uri"], "c");
+        soloist.queue = vec!["c"];
+        soloist.tell_queue().await;
+        soloist.plays("b", 191_000).await;
+        shown_at(events, 191, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_song_that_was_left_in_the_queue_makes_way_for_another_list() {
+        let stand_in = StandIn::new("makes-way").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        c_waits(&commands, &events, &mut soloist).await;
+        let another_list = Command::Play {
+            list: "xyz".into(),
+            songs: ["x", "y"].map(track).into(),
+            index: 0,
+        };
+        assert!(commands.send(another_list).is_ok());
+        assert_eq!(soloist.command().await["command"], "skip_next");
+        assert_eq!(soloist.command().await["uri"], "x");
+        soloist.queue.clear();
+        soloist.tell_queue().await;
+        soloist.plays("c", 0).await;
+        soloist.plays("x", 190_000).await;
+        let hand_over = soloist.command().await;
+        assert_eq!(
+            (&hand_over["command"], &hand_over["uri"]),
+            (&json!("add_to_queue"), &json!("y"))
+        );
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_queue_goes_on_after_a_song_that_was_left_in_soloist() {
+        let stand_in = StandIn::new("left-over").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        c_waits(&commands, &events, &mut soloist).await;
+        let queued = Command::AddToQueue {
+            song: track("q"),
+            before: None,
+        };
+        assert!(commands.send(queued).is_ok());
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+
+        // Soloist tells that it took the song before it tells that it plays.
+        soloist.queue.clear();
+        soloist.tell_queue().await;
+        soloist.plays("c", 0).await;
+        let next = soloist.command().await;
+        assert_eq!(
+            (&next["command"], &next["uri"]),
+            (&json!("play"), &json!("q"))
         );
         close(commands, &events).await;
         fs::remove_dir_all(&stand_in.directory).unwrap();

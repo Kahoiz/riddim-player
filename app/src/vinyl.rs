@@ -107,7 +107,8 @@ pub struct Vinyl {
     surface: Option<(Look, TextureHandle)>,
     /// In the colour it was made for.
     heart: Option<(Color32, TextureHandle)>,
-    rolled: Option<Rolled>,
+    /// Of the last two records, as a change shows both. The latest is last.
+    rolled: Vec<Rolled>,
     /// What was drawn last.
     shown: Option<Side>,
     changing: Option<Changing>,
@@ -217,22 +218,24 @@ impl Vinyl {
         self.shown = Some(side);
     }
 
-    /// The same for every song on an album, until one from another album plays.
+    /// The same for every song on an album, until two others have played.
     /// Of a playlist when its picture is on the label.
     pub fn random_look(&mut self, song: &Track, playlist: Option<&str>) -> Look {
-        let last = self.rolled.as_ref();
-        if let Some(rolled) = last
-            && rolled.playlist.as_deref() == playlist
-            && (playlist.is_some() || song.is_on_album_of(&rolled.song))
-        {
-            return rolled.look;
-        }
-        let look = Look::random_other_than(last.map(|rolled| rolled.look));
-        self.rolled = Some(Rolled {
+        let known = self.rolled.iter().position(|rolled| {
+            rolled.playlist.as_deref() == playlist
+                && (playlist.is_some() || song.is_on_album_of(&rolled.song))
+        });
+        let rolled = known.map(|index| self.rolled.remove(index));
+        let rolled = rolled.unwrap_or_else(|| Rolled {
             song: song.clone(),
             playlist: playlist.map(str::to_owned),
-            look,
+            look: Look::random_other_than(self.rolled.last().map(|rolled| rolled.look)),
         });
+        let look = rolled.look;
+        self.rolled.push(rolled);
+        if self.rolled.len() > 2 {
+            self.rolled.remove(0);
+        }
         look
     }
 
@@ -460,6 +463,22 @@ mod tests {
             let other_album = song("a", "Hits", Some("one"));
             assert_eq!(vinyl.random_look(&other_album, Some("mix")), playlist);
             assert_ne!(vinyl.random_look(&other_album, Some("new")), playlist);
+        }
+    }
+
+    #[test]
+    fn two_records_that_change_places_keep_their_random_looks() {
+        let song = |album: &str| Track {
+            album: album.into(),
+            ..Track::default()
+        };
+        let mut vinyl = Vinyl::default();
+        // Often, as a look that comes twice in a row is rare.
+        for _ in 0..200 {
+            let taken_off = vinyl.random_look(&song("Blue"), None);
+            let put_on = vinyl.random_look(&song("Red"), None);
+            assert_eq!(vinyl.random_look(&song("Blue"), None), taken_off);
+            assert_eq!(vinyl.random_look(&song("Red"), None), put_on);
         }
     }
 

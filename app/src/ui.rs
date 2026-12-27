@@ -5,6 +5,7 @@ mod arrival;
 mod artist_page;
 mod columns;
 mod drawer;
+mod finding;
 mod first_click;
 mod header;
 mod heart;
@@ -14,6 +15,7 @@ mod leaving;
 mod list_page;
 mod lyrics_page;
 mod options_page;
+mod phantom;
 mod queue_page;
 mod record_size;
 mod resizing;
@@ -46,25 +48,28 @@ use arrival::Arrival;
 use artist_page::ArtistPages;
 use columns::{Columns, NAMES_HEIGHT};
 use drawer::Drawer;
+use finding::Finding;
 use first_click::{Awaited, FirstClick};
 use history::History;
 use home_page::HomePage;
 use leaving::Leaving;
 use lyrics_page::LyricsPage;
 use options_page::TypedKey;
+use phantom::Phantom;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use restart_banner::Restart;
 use undo::Removed;
 
 use crate::{
     add_to_home,
-    collection::{Collection, DraggedSong, Opened, paint_dragged},
+    collection::{Collection, DraggedSong, Opened},
     covers::{self, Covers},
     crossfade::Crossfade,
     discord::{self, Listening},
     folder_page, found,
     home::{HOME, Home, Item, Kind, Recents},
     icons::{self, Icon},
+    landing,
     liking::{self, Goal},
     links::{self, Pointed},
     model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Show, Track},
@@ -82,6 +87,7 @@ use crate::{
     stars,
     store::Store,
     vinyl::{Label, LabelPicture, Place, Vinyl},
+    wheel::Wheel,
     widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     window_size::SizeKeeper,
     worker::{Event, Request, Worker, with_like},
@@ -134,6 +140,9 @@ pub struct App {
     home: Arc<Home>,
     recents: Arc<Recents>,
     home_page: HomePage,
+    phantom: Phantom,
+    /// Playlists that have shaken before Spotify has answered.
+    refused_early: HashSet<String>,
     page: Page,
     history: History,
     drawer: Drawer,
@@ -150,6 +159,7 @@ pub struct App {
     /// Playlists of others that a search has led to.
     found_playlists: HashMap<String, Playlist>,
     search: Search,
+    finding: Finding,
     /// The buttons are beside it.
     name_ends_at: f32,
     tracks: Vec<Track>,
@@ -194,6 +204,7 @@ pub struct App {
     vinyl: Vinyl,
     /// Where the record lies while it is in the player.
     small_record: Rect,
+    wheel: Wheel,
     covers: Covers,
     player_problem: Option<String>,
     library_problem: Option<String>,
@@ -258,6 +269,8 @@ impl App {
             home: Arc::new(saved_home(&store)?),
             recents: Arc::new(Recents::read(|name| store.read(name))),
             home_page: HomePage::default(),
+            phantom: Phantom::default(),
+            refused_early: HashSet::new(),
             page: Page::Songs(List::liked_songs()),
             history: History::default(),
             drawer: Drawer::default(),
@@ -270,6 +283,7 @@ impl App {
             opened_shows: HashMap::new(),
             found_playlists: HashMap::new(),
             search: Search::default(),
+            finding: Finding::default(),
             name_ends_at: 0.0,
             tracks: Vec::new(),
             liked: HashSet::new(),
@@ -305,6 +319,7 @@ impl App {
             taskbar: window_handle(creation).and_then(|window| attach_to_taskbar(window, context)),
             vinyl: Vinyl::default(),
             small_record: Rect::NOTHING,
+            wheel: Wheel::new(),
             covers: Covers::default(),
             player_problem: None,
             library_problem: None,
@@ -361,6 +376,8 @@ impl App {
             home: Arc::new(saved_home(&store)?),
             recents: Arc::new(Recents::read(|name| store.read(name))),
             home_page: HomePage::default(),
+            phantom: Phantom::default(),
+            refused_early: HashSet::new(),
             page: Page::Songs(List::liked_songs()),
             history: History::default(),
             drawer: Drawer::default(),
@@ -373,6 +390,7 @@ impl App {
             opened_shows: HashMap::new(),
             found_playlists: HashMap::new(),
             search: Search::default(),
+            finding: Finding::default(),
             name_ends_at: 0.0,
             tracks,
             liked: HashSet::new(),
@@ -408,6 +426,7 @@ impl App {
             taskbar: None,
             vinyl: Vinyl::default(),
             small_record: Rect::NOTHING,
+            wheel: Wheel::new(),
             covers,
             player_problem: None,
             library_problem: None,
@@ -682,7 +701,15 @@ impl App {
                     self.artist_pages.set_banner(artist, picture);
                 }
                 Event::Portrait(artist) => self.show_portrait(&artist),
-                Event::Refused(playlist) => self.collection.refuse(playlist),
+                Event::Refused(playlist) => {
+                    if !self.refused_early.remove(&playlist) {
+                        self.collection.refuse(playlist);
+                    }
+                }
+                Event::TookSong(playlist) => {
+                    self.refused_early.remove(&playlist);
+                    self.collection.took_song(context, playlist);
+                }
                 Event::Cover { id, image } => self.covers.loaded(context, id, image),
                 Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
                 Event::Playback(playback) => self.hear(playback),
@@ -776,14 +803,27 @@ impl App {
         }
         if up || down {
             self.artist_pages.fold();
+            self.selected = self.song_beside_selected(down);
         }
-        let last = self.tracks.len().saturating_sub(1);
-        if down {
-            self.selected = Some(self.selected.map_or(0, |index| (index + 1).min(last)));
-        }
-        if up {
-            self.selected = self.selected.map(|index| index.saturating_sub(1));
-        }
+    }
+
+    /// The one below or above it, among those that are shown.
+    fn song_beside_selected(&self, below: bool) -> Option<usize> {
+        let found = self.found_songs();
+        let count = found.as_ref().map_or(self.tracks.len(), Vec::len);
+        let row = match (&found, self.selected) {
+            (Some(found), Some(selected)) => found.iter().position(|index| *index == selected),
+            (None, selected) => selected,
+            (Some(_), None) => None,
+        };
+        let row = match (row, below) {
+            (Some(row), true) => row + 1,
+            (Some(row), false) => row.saturating_sub(1),
+            (None, true) => 0,
+            (None, false) => return None,
+        };
+        let row = row.min(count.checked_sub(1)?);
+        Some(found.map_or(row, |found| found[row]))
     }
 
     fn sidebar(&mut self, ui: &mut Ui, openness: f32) {
@@ -919,6 +959,7 @@ impl App {
         for request in requests {
             match request {
                 Request::Like { song, .. } => self.like_dropped(ui.ctx(), song),
+                Request::AddSong { playlist, song } => self.add_song(ui.ctx(), playlist, song),
                 request => self.request(request),
             }
         }
@@ -943,6 +984,7 @@ impl App {
             self.color_from_cover(ui);
         }
         ui.add_space(6.0);
+        self.hear_finding(ui);
         self.name_ends_at = header::show(self, ui);
         self.entrance.advance(ui.ctx());
         if let Some(entrance) = &mut self.found_entrance {
@@ -1062,11 +1104,22 @@ impl App {
         }
         self.grey_rows(ui, grey_area);
         let scroll = ScrollArea::vertical().id_salt(&list.uri).auto_shrink(false);
-        let count = self.tracks.len();
         let height = self.song_height();
         let click = if is_plain_list {
-            let rows =
-                scroll.show_rows(ui, height, count, |ui, rows| self.song_rows(ui, list, rows));
+            // After the names of the columns, where it is typed and the songs are sorted.
+            let found = self.found_songs();
+            let found = found.as_deref();
+            let count = found.map_or(self.tracks.len(), <[usize]>::len);
+            if found.is_some() && count == 0 {
+                ui.add_space(ROW_PADDING);
+                ui.horizontal(|ui| {
+                    ui.add_space(ROW_PADDING);
+                    ui.weak("Nothing found");
+                });
+            }
+            let rows = scroll.show_rows(ui, height, count, |ui, rows| {
+                self.song_rows(ui, list, rows, found)
+            });
             rows.inner
         } else {
             let bar = if self.artist_pages.is_folded() {
@@ -1099,7 +1152,9 @@ impl App {
         if !self.tracks.is_empty() {
             let name = if is_artist { "Popular songs" } else { "Songs" };
             self.column_names(ui, list, name);
-            click = self.song_rows(ui, list, 0..self.tracks.len());
+            let found = self.found_songs();
+            let count = found.as_ref().map_or(self.tracks.len(), Vec::len);
+            click = self.song_rows(ui, list, 0..count, found.as_deref());
         }
         if is_artist {
             ui.add_space(8.0);
@@ -1142,6 +1197,7 @@ impl App {
         ui: &mut Ui,
         list: &List,
         rows: Range<usize>,
+        found: Option<&[usize]>,
     ) -> Option<(usize, SongClick)> {
         self.advance_leaving(ui.ctx(), &list.uri);
         let mut clicked = None;
@@ -1152,10 +1208,15 @@ impl App {
             .map(|playback| playback.track.uri.as_str());
         let is_compact = self.settings.compact;
         ui.multiply_opacity(self.songs_opacity());
-        let is_last_shown = rows.end == self.tracks.len();
+        let count = found.map_or(self.tracks.len(), <[usize]>::len);
+        let index_of = |row: usize| found.map_or(row, |found| found[row]);
+        // Songs that are not shown may have been between two rows.
+        let after = |row: usize| row.checked_sub(1).map_or(0, |above| index_of(above) + 1);
+        let is_last_shown = rows.end == count;
         let mut gaps = Vec::new();
-        for index in rows {
-            gaps.extend(self.leave_gaps(ui, index));
+        for row in rows {
+            let index = index_of(row);
+            gaps.extend(self.leave_gaps(ui, after(row)..=index));
             let track = &self.tracks[index];
             let look = RowLook {
                 selected: self.selected == Some(index),
@@ -1195,7 +1256,7 @@ impl App {
             clicked = click.map(|click| (index, click)).or(clicked);
         }
         if is_last_shown {
-            gaps.extend(self.leave_gaps(ui, self.tracks.len()));
+            gaps.extend(self.leave_gaps(ui, after(count)..=self.tracks.len()));
         }
         for (which, area) in gaps {
             self.leaving_row(ui, which, area);
@@ -1233,11 +1294,28 @@ impl App {
     /// Shakes for a song that is there already, as playlists do.
     fn like_dropped(&mut self, context: &egui::Context, song: Track) {
         if self.liked.contains(&song.uri) {
+            // It does not go there.
+            landing::take(context);
             self.collection.refuse(LIKED_SONGS.to_owned());
             return;
         }
         liking::land_heart(context);
         self.like(song, true);
+    }
+
+    /// The saved copy tells at once whether the playlist has the song. Spotify
+    /// is asked all the same, as that copy may be old.
+    fn add_song(&mut self, context: &egui::Context, playlist: String, song: String) {
+        let saved: Vec<Track> = self.store.read(&playlist).unwrap_or_default();
+        if saved.iter().any(|known| known.uri == song) {
+            // It does not go there.
+            landing::take(context);
+            self.collection.refuse(playlist.clone());
+            self.refused_early.insert(playlist.clone());
+        } else {
+            self.refused_early.remove(&playlist);
+        }
+        self.request(Request::AddSong { playlist, song });
     }
 
     /// `list` has just been read into the page.
@@ -1263,7 +1341,7 @@ impl App {
                 }
                 self.like(track, false);
             }
-            SongClick::AddTo(playlist) => self.request(Request::AddSong { playlist, song }),
+            SongClick::AddTo(playlist) => self.add_song(context, playlist, song),
             SongClick::AddToNew => {
                 if let Err(error) = self.collection.start_playlist(vec![song]) {
                     log::error!("sidebar: {error:#}");
@@ -1505,6 +1583,10 @@ impl eframe::App for App {
         self.taskbar_buttons(context);
     }
 
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.wheel.follow_settings(input);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.report_speed(frame);
         self.covers.begin_frame();
@@ -1528,7 +1610,7 @@ impl eframe::App for App {
         self.add_to_home(&context);
         self.offer_undo(&context);
         self.restart_banner(&context);
-        paint_dragged(&context);
+        self.paint_dragged(&context);
         title_bar::resize_edges(ui);
     }
 
@@ -1857,6 +1939,7 @@ mod tests {
         ratings::STARS,
         rgb::Rgb,
         rootlist::{FolderChange, SpotifyFolder},
+        selection::Pick,
         settings::SIDEBAR_WIDTH,
         soloist::ApiKey,
         sound::Normalization,
@@ -1936,6 +2019,7 @@ mod tests {
                 app.add_to_home(&ui.ctx().clone());
                 app.offer_undo(&ui.ctx().clone());
                 app.restart_banner(&ui.ctx().clone());
+                app.paint_dragged(&ui.ctx().clone());
                 title_bar::resize_edges(ui);
             });
             output.textures_delta.clear();
@@ -3643,6 +3727,196 @@ mod tests {
         window.settle();
         let grip = Id::unique(("module", module)).with("grip");
         window.context.read_response(grip).unwrap().rect.center()
+    }
+
+    /// The words beside `pointer`, on what is dragged.
+    fn phantom(window: &Window, pointer: Pos2) -> Vec<&str> {
+        let around = Rect::from_min_size(pointer, vec2(260.0, 70.0));
+        let texts = window.texts.iter().rev();
+        let mut on_it: Vec<&str> = texts
+            .take(2)
+            .filter(|(_, center)| around.contains(*center))
+            .map(|(text, _)| text.as_str())
+            .collect();
+        on_it.reverse();
+        on_it
+    }
+
+    #[test]
+    fn a_copy_of_what_is_dragged_follows_the_pointer() {
+        let root = std::env::temp_dir().join(format!("riddim-phantom-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        let song = Track {
+            artists: "Miles".into(),
+            ..named("Blue")
+        };
+        store.write(LIKED_SONGS, &[song]).unwrap();
+        let mut window = Window::open(&store);
+        let playlists = ["a", "b", "c"].map(|name| Playlist {
+            uri: name.into(),
+            name: name.into(),
+            ..Playlist::default()
+        });
+        let collection = &mut window.app.collection;
+        collection.set_playlists(playlists.to_vec());
+        let holding = vec!["c".to_owned()];
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        collection.naming.as_mut().unwrap().text = "Rock".into();
+        collection.finish_naming().unwrap();
+        window.settle();
+
+        let empty = pos2(600.0, 400.0);
+        let dragged = |window: &mut Window, name: &str, place: Pos2| {
+            let drop = window.drag_to(name, place);
+            let words = phantom(window, drop).join(", ");
+            window.press(drop, false);
+            window.settle();
+            words
+        };
+        assert_eq!(dragged(&mut window, "Blue", empty), "Blue, Miles");
+        assert_eq!(dragged(&mut window, "a", empty), "a");
+        assert_eq!(dragged(&mut window, "Rock", empty), "Rock");
+        let playlists = ["a", "b"].map(str::to_owned).to_vec();
+        for (uri, pick) in [("a", Pick::Only), ("b", Pick::Toggle)] {
+            let click = Click::Pick {
+                uri: uri.into(),
+                pick,
+                shown: playlists.clone(),
+            };
+            window.app.collection.obey(click).unwrap();
+        }
+        window.settle();
+        assert_eq!(dragged(&mut window, "b", empty), "2 playlists");
+        assert!(phantom(&window, empty).is_empty(), "it is dropped");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn what_is_dropped_falls_into_a_row_which_lights_up_once_it_has_it() {
+        let (store, mut window) = with_playlists("landing");
+        let playlist = |uri: &str, editable| Playlist {
+            uri: uri.into(),
+            name: uri.into(),
+            editable,
+            ..Playlist::default()
+        };
+        let playlists = vec![playlist("mine", true), playlist("theirs", false)];
+        window.app.collection.set_playlists(playlists);
+        let song = Track {
+            artists: "Miles".into(),
+            ..named("Kind of Blue")
+        };
+        window.app.tracks = vec![song];
+        let (_asked, events) = listen(&mut window.app);
+        window.settle();
+        // The copy is drawn last.
+        let copy = |window: &Window| {
+            let (text, place) = window.texts.last().unwrap();
+            (text == "Miles").then_some(*place)
+        };
+        let light = |window: &Window, uri: &str| landing::light(&window.context, uri);
+
+        let drop = window.drag("Kind of Blue", "theirs");
+        assert!(copy(&window).is_some());
+        window.press(drop, false);
+        window.draw(Vec::new());
+        assert_eq!(copy(&window), None, "it does not go there");
+
+        let drop = window.drag("Kind of Blue", "mine");
+        let held = copy(&window).unwrap();
+        window.press(drop, false);
+        for _ in 0..8 {
+            window.draw(Vec::new());
+        }
+        let falling = copy(&window).expect("it is on its way");
+        assert!(falling.x < held.x && falling.y < held.y);
+        window.settle();
+        assert_eq!(copy(&window), None);
+        assert_eq!(light(&window, "mine"), 0.0, "Spotify has not answered");
+
+        events.send(Event::Refused("mine".into())).unwrap();
+        for _ in 0..8 {
+            window.draw(Vec::new());
+            assert_eq!(light(&window, "mine"), 0.0, "it only shakes");
+        }
+        events.send(Event::TookSong("mine".into())).unwrap();
+        for _ in 0..8 {
+            window.draw(Vec::new());
+        }
+        assert!(light(&window, "mine") > 0.5);
+        assert_eq!(light(&window, "theirs"), 0.0);
+        window.settle();
+
+        store.write("mine", &window.app.tracks).unwrap();
+        // The shake from before has to end.
+        std::thread::sleep(Duration::from_millis(450));
+        window.draw(Vec::new());
+        let still = window.find("mine").unwrap();
+        let has_moved = |window: &mut Window| {
+            std::thread::sleep(Duration::from_millis(30));
+            window.draw(Vec::new());
+            window.find("mine").unwrap().x != still.x
+        };
+        let drop = window.drag("Kind of Blue", "mine");
+        window.press(drop, false);
+        assert_eq!(copy(&window), None, "it is known to be there");
+        assert!(has_moved(&mut window), "it shakes at once");
+        std::thread::sleep(Duration::from_millis(450));
+        events.send(Event::Refused("mine".into())).unwrap();
+        window.draw(Vec::new());
+        assert!(!has_moved(&mut window), "once is enough");
+        events.send(Event::Refused("mine".into())).unwrap();
+        window.draw(Vec::new());
+        assert!(has_moved(&mut window), "that was another song");
+        window.settle();
+        assert_eq!(light(&window, "mine"), 0.0);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_copy_of_what_is_dragged_on_home_follows_the_pointer() {
+        let (store, mut window) = with_modules("home-phantom");
+        let album = Album {
+            uri: "spotify:album:kind".into(),
+            name: "Kind".into(),
+            artists: "Miles".into(),
+            ..Album::default()
+        };
+        window
+            .app
+            .change_home(|home| home.add(2, vec![Item::from(&album)]));
+        window.settle();
+        let from = tile(&window, 2, &album.uri).center();
+        let to = window.drag_from(from, from + vec2(40.0, 30.0));
+        assert_eq!(phantom(&window, to), ["Kind", "Miles"]);
+        window.press(to, false);
+        window.settle();
+        assert!(phantom(&window, to).is_empty());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_button_on_home_switches_between_shelves_and_board() {
+        let (store, mut window) = with_modules("home-layout");
+        let on_board = module_area(&window, 1).width();
+        // The other one is the + on its left.
+        let is_beside_name = |size: Vec2| (size - Vec2::splat(31.0)).length() < 0.1;
+        let beside_name = window.drawn_like(is_beside_name);
+        let last = beside_name.iter().map(|area| area.center());
+        let button = last.max_by(|one, other| one.x.total_cmp(&other.x)).unwrap();
+
+        window.click(button);
+        window.settle();
+        assert_eq!(window.app.settings.home.layout, home::Layout::Shelves);
+        assert!(module_area(&window, 1).width() > on_board);
+        let saved = Settings::saved_in(&store).home.layout;
+        assert_eq!(saved, home::Layout::Shelves);
+
+        window.click(button);
+        window.settle();
+        assert_eq!(window.app.settings.home.layout, home::Layout::Board);
+        assert_eq!(module_area(&window, 1).width(), on_board);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]
@@ -6162,6 +6436,209 @@ mod tests {
             fs::write(store.root().join("lists/volume.json"), odd).unwrap();
             assert_eq!(saved_volume(&store), None, "{odd:?}");
         }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Input {
+        Input::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn find_field_is_focused(window: &Window) -> bool {
+        let field = window.context.read_response(Id::unique("find"));
+        field.is_some_and(|field| field.has_focus())
+    }
+
+    fn call_find_field(window: &mut Window) {
+        let shortcut = finding::SHORTCUT;
+        window.draw(vec![key(shortcut.logical_key, shortcut.modifiers)]);
+        window.settle();
+    }
+
+    fn type_text(window: &mut Window, text: &str) {
+        window.draw(vec![Input::Text(text.into())]);
+        window.settle();
+    }
+
+    #[test]
+    fn songs_are_found_on_the_page_and_go_on_with_the_whole_list() {
+        let root = std::env::temp_dir().join(format!("riddim-find-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        let song = |uri: &str, title: &str, artists: &str, album: &str| Track {
+            uri: uri.into(),
+            title: title.into(),
+            artists: artists.into(),
+            album: album.into(),
+            ..Track::default()
+        };
+        let songs = [
+            song("a", "Blue Monday", "New Order", "Substance"),
+            song("b", "Monday Morning", "Fleetwood Mac", "Rumours"),
+            song("c", "Dreams", "Fleetwood Mac", "Rumours"),
+            song("d", "Age of Consent", "New Order", "Power"),
+        ];
+        store.write(LIKED_SONGS, &songs).unwrap();
+        store.write("one", &[named("Mondays")]).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        window.app.page_turned -= Duration::from_secs(1);
+        // The song that plays is named in the player too.
+        let shown = |window: &Window| -> String {
+            let is_listed = |song: &&Track| {
+                let mut texts = window.texts.iter();
+                texts.any(|(text, place)| *text == song.title && place.y < 732.0 - PLAYER_HEIGHT)
+            };
+            let listed = songs.iter().filter(is_listed);
+            listed.map(|song| song.uri.as_str()).collect()
+        };
+        assert_eq!(window.find(finding::NAME), None);
+
+        call_find_field(&mut window);
+        assert!(find_field_is_focused(&window));
+        assert!(window.find(finding::NAME).is_some());
+        let search = window.context.read_response(Id::unique("search"));
+        assert!(!search.is_some_and(|search| search.has_focus()));
+        type_text(&mut window, "MONDAY");
+        assert_eq!(shown(&window), "ab");
+        type_text(&mut window, "  rumours");
+        assert_eq!(shown(&window), "b", "the album counts too");
+
+        let found = window.find("Monday Morning").unwrap();
+        window.click(found);
+        window.click(found);
+        assert_eq!(played(&mut commands), [("abcd".to_owned(), 1)]);
+        window.settle();
+        assert_eq!(shown(&window), "b", "it stays while the song plays");
+
+        call_find_field(&mut window);
+        type_text(&mut window, "new order");
+        assert_eq!(shown(&window), "ad", "what was typed before is replaced");
+        let first = window.find("Blue Monday").unwrap();
+        window.click(first);
+        window.keys(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(window.app.selected, Some(3), "past those that are hidden");
+        window.keys(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(window.app.selected, Some(3));
+        window.keys(vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(window.app.selected, Some(0));
+
+        call_find_field(&mut window);
+        type_text(&mut window, "<script>%.*\\ 🎵");
+        assert_eq!(shown(&window), "");
+        assert!(window.find("Nothing found").is_some());
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.settle();
+        assert_eq!(shown(&window), "abcd");
+        assert_eq!(window.find(finding::NAME), None, "the field is gone");
+        assert!(window.find("Songs").is_some());
+
+        call_find_field(&mut window);
+        type_text(&mut window, "monday");
+        window.app.open(Page::Songs(List {
+            uri: "one".into(),
+            name: "One".into(),
+        }));
+        window.settle();
+        assert!(window.find("Mondays").is_some());
+        assert!(!find_field_is_focused(&window), "another page starts anew");
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
+        assert_eq!(shown(&window), "abcd");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_button_beside_the_name_of_the_songs_opens_the_field_to_find_them() {
+        let (store, mut window) = with_playlists("find-button");
+        let one = window.find("One").unwrap();
+        window.click(one);
+        window.settle();
+        let name = window.find("Songs").unwrap();
+        let buttons = window.drawn(Vec2::splat(29.0));
+        let is_beside = |button: &&Rect| {
+            (button.center().y - name.y).abs() < 2.0
+                && (0.0..40.0).contains(&(button.left() - name.x))
+        };
+        let glass = buttons.iter().find(is_beside).unwrap().center();
+        window.click(glass);
+        window.settle();
+        assert!(find_field_is_focused(&window));
+        assert_eq!(window.find("Songs"), None, "the field took its place");
+        type_text(&mut window, "c");
+        assert!(window.find("a").is_none() && window.find("c").is_some());
+
+        let cross = window.drawn(Vec2::splat(29.0));
+        let cross = cross.iter().find(|button| {
+            (button.center().y - name.y).abs() < 2.0 && button.left() > name.x + 40.0
+        });
+        window.click(cross.unwrap().center());
+        window.settle();
+        assert!(window.find("a").is_some() && window.find("Songs").is_some());
+        assert!(!find_field_is_focused(&window));
+
+        window.click(glass);
+        window.settle();
+        window.click(pos2(700.0, 600.0));
+        window.settle();
+        assert!(window.find("Songs").is_some(), "an empty field closes");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn an_artists_songs_and_releases_are_found_by_song_and_album() {
+        let root = std::env::temp_dir().join(format!("riddim-find-artist-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, events) = listen(&mut window.app);
+        let artist = List {
+            uri: "spotify:artist:joni".into(),
+            name: "Joni".into(),
+        };
+        let song = |title: &str, album: &str| Track {
+            uri: title.into(),
+            title: title.into(),
+            artists: "Joni".into(),
+            album: album.into(),
+            ..Track::default()
+        };
+        let songs = [song("Coyote", "Hejira"), song("River", "Blue")];
+        store.write(&artist.uri, &songs).unwrap();
+        window.app.open_from_here(Page::Songs(artist.clone()));
+        let release = |name: &str, release| Album {
+            uri: format!("spotify:album:{name}"),
+            name: name.into(),
+            release,
+            ..Album::default()
+        };
+        let found = Found {
+            albums: vec![
+                release("Hejira LP", Release::Album),
+                release("Blue LP", Release::Album),
+                release("Blue Single", Release::Single),
+            ],
+            ..Found::default()
+        };
+        let list = artist.uri.clone();
+        events.send(Event::Found { list, found }).unwrap();
+        window.settle();
+        assert!(window.find("Blue LP").is_some() && window.find("Singles").is_some());
+
+        call_find_field(&mut window);
+        type_text(&mut window, "hejira");
+        assert!(window.find("Coyote").is_some(), "by its album");
+        assert_eq!(window.find("River"), None);
+        assert!(window.find("Hejira LP").is_some());
+        assert_eq!(window.find("Blue LP"), None);
+        assert_eq!(window.find("Singles"), None, "none of them is found");
+
+        call_find_field(&mut window);
+        type_text(&mut window, "joni");
+        assert_eq!(window.find("Coyote"), None, "every song is by the artist");
         fs::remove_dir_all(store.root()).unwrap();
     }
 

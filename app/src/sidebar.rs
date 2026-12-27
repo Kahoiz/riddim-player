@@ -20,6 +20,7 @@ use crate::{
     folders::Folder,
     home::{HOME, Item, Kind},
     icons::{self, Icon},
+    landing,
     liking::{self, Goal, Joy},
     model::{LIKED_SONGS, List, Playlist},
     motion, play_button,
@@ -188,6 +189,7 @@ fn row(ui: &mut Ui, uri: &str, name: &str, offset: f32, around: &Around<'_>) -> 
     // Named after the item, so a drag or menu stays with it when rows move.
     let response = ui.interact(area, Id::unique(("sidebar", uri)), Sense::click_and_drag());
     paint_row(ui, area, around.current == uri, response.hovered());
+    landing::paint_light(ui, area, uri);
     paint_focus(ui, &response);
     let response = if around.openness < 1.0 {
         response.on_hover_text(name)
@@ -240,6 +242,7 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
     let name = "Liked Songs";
     let (area, response) = row(ui, LIKED_SONGS, name, 0.0, around);
     if let Some(song) = dropped_song(ui, &response) {
+        landing::land_in(ui.ctx(), area);
         (around.request)(Request::Like { song, liked: true });
     }
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
@@ -435,7 +438,8 @@ fn playlist_row(
 ) -> Rect {
     let uri = playlist.uri.as_str();
     let (area, response) = row(ui, uri, &playlist.name, place.offset, around);
-    accept_song(ui, &response, playlist, around.request);
+    let landing_area = area.with_min_x(area.left() + place.indent);
+    accept_song(ui, &response, landing_area, playlist, around.request);
     if collection.is_among_picked(uri) {
         paint_picked(ui, area);
     }
@@ -465,6 +469,7 @@ fn picture_and_text(inside: Rect) -> (Rect, Rect) {
 fn accept_song(
     ui: &Ui,
     response: &Response,
+    landing_area: Rect,
     playlist: &Playlist,
     request: &mut dyn FnMut(Request),
 ) {
@@ -472,6 +477,7 @@ fn accept_song(
         return;
     }
     if let Some(song) = dropped_song(ui, response) {
+        landing::land_in(ui.ctx(), landing_area);
         request(Request::AddSong {
             playlist: playlist.uri.clone(),
             song: song.uri,

@@ -20,6 +20,7 @@ use crate::{
         Tiles, place, refresh,
     },
     icons::{self, Icon},
+    landing,
     model::{Artist, Track},
     motion, play_button,
     sidebar::scroll_towards_pointer,
@@ -80,6 +81,12 @@ pub(super) struct HomePage {
     /// It was just created: what should be in it?
     new_module: Option<u64>,
     is_unsaved: bool,
+}
+
+impl HomePage {
+    pub(super) fn held_uri(&self) -> Option<&str> {
+        self.held_item.as_ref().map(|(_, uri)| uri.as_str())
+    }
 }
 
 /// Whether a module that scrolls sideways has more on either side.
@@ -171,6 +178,7 @@ impl App {
             Popup::menu(&plus).show(|ui| {
                 self.kinds(ui);
             });
+            self.layout_button(ui);
         });
         self.problems(ui);
         if self.home.modules.is_empty() {
@@ -188,6 +196,18 @@ impl App {
         // Once, and not all along a drag.
         if self.home_page.is_unsaved && !is_down {
             self.save_home();
+        }
+    }
+
+    /// Shows how the modules lie now.
+    fn layout_button(&mut self, ui: &mut Ui) {
+        let (icon, name, other) = match self.settings.home.layout {
+            Layout::Shelves => (Icon::Shelves, "Switch to board", Layout::Board),
+            Layout::Board => (Icon::Board, "Switch to shelves", Layout::Shelves),
+        };
+        if icons::toggle(ui, icon, TOOL_SIZE, name, false) {
+            self.settings.home.layout = other;
+            self.save_settings();
         }
     }
 
@@ -795,6 +815,10 @@ impl App {
                 });
             }
         }
+        let held = self.home_page.held_uri() == Some(item.uri());
+        if held && response.contains_pointer() && ui.input(|input| input.pointer.any_released()) {
+            landing::land(ui.ctx(), picture.center());
+        }
         response.context_menu(|ui| {
             click = self.tile_menu(ui, module, item).or(click.take());
         });
@@ -911,7 +935,7 @@ impl App {
         Some(TileClick::Song(song.clone(), stars_of(click)))
     }
 
-    fn item_picture(&mut self, ui: &Ui, item: &Item, area: Rect) {
+    pub(super) fn item_picture(&mut self, ui: &Ui, item: &Item, area: Rect) {
         if item.is_liked_songs() {
             icons::paint_heart_tile(ui, area, area.width() * HEART_SHARE);
             return;
