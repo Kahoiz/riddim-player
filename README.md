@@ -34,7 +34,7 @@ way of that are left out.
 
 ### Playback
 
-- **Sound**: up to lossless, crossfade, volume levelling, exclusive mode
+- **Sound**: your choice of quality up to lossless, crossfade, volume levelling, exclusive mode
 - **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
 - **Queue**: in a side panel, drag songs in
 - **Shuffle**: truly random
