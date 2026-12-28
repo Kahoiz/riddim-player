@@ -93,6 +93,7 @@ use crate::{
     sidebar, slider,
     soloist::Wanted,
     sound::{Device, Sound},
+    speed,
     spotify::{is_artist, is_episode, is_show},
     stars,
     store::Store,
@@ -218,6 +219,11 @@ pub struct App {
     crossfade: Option<Crossfade>,
     /// None until Spotify has told.
     quality: Option<Quality>,
+    /// How fast podcasts play, once Spotify has told.
+    speed: Option<f32>,
+    has_asked_for_speed: bool,
+    /// Where the account can play, once Spotify has told.
+    devices: Option<Vec<crate::devices::Device>>,
     /// The notes of the releases, while they are shown.
     whats_new: Option<Vec<Notes>>,
     in_tray: InTray,
@@ -348,6 +354,9 @@ impl App {
             equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
+            devices: None,
+            speed: None,
+            has_asked_for_speed: false,
             crossfade: None,
             quality: None,
             whats_new: None,
@@ -472,6 +481,9 @@ impl App {
             equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
+            devices: None,
+            speed: None,
+            has_asked_for_speed: false,
             crossfade: None,
             quality: None,
             whats_new: None,
@@ -741,6 +753,8 @@ impl App {
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
                 Event::Quality(quality) => self.quality = Some(quality),
+                Event::Devices(devices) => self.devices = Some(devices),
+                Event::Speed(speed) => self.speed = Some(speed),
                 Event::WhatsNew(notes) => self.hear_whats_new(notes),
                 Event::RatedSongs(songs) => self.learn_rated(songs),
                 Event::NewReleases(albums) => self.hear_new_releases(&albums),
@@ -1591,6 +1605,10 @@ impl App {
             self.buttons(ui, playback.clock.playing);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.volume_slider(ui, playback.volume);
+                self.devices_button(ui, playback.is_here);
+                if is_episode(&playback.track.uri) {
+                    self.speed_button(ui);
+                }
                 self.seek_slider(ui, &playback);
             });
         });
@@ -1818,6 +1836,68 @@ impl App {
         }
     }
 
+    /// Only for podcasts: songs always play as they are.
+    fn speed_button(&mut self, ui: &mut Ui) {
+        if !self.has_asked_for_speed {
+            self.has_asked_for_speed = true;
+            self.request(Request::Speed);
+        }
+        // It cannot be chosen until it is known.
+        let Some(speed) = self.speed else {
+            return;
+        };
+        let button = ui.button(speed::name(speed)).on_hover_text("Speed");
+        let mut chosen = None;
+        egui::Popup::menu(&button).show(|ui| {
+            for choice in speed::CHOICES {
+                if ui
+                    .selectable_label(choice == speed, speed::name(choice))
+                    .clicked()
+                {
+                    chosen = Some(choice);
+                }
+            }
+        });
+        if let Some(choice) = chosen.filter(|choice| *choice != speed) {
+            self.choose_speed(choice);
+        }
+    }
+
+    fn choose_speed(&mut self, speed: f32) {
+        self.speed = Some(speed);
+        self.request(Request::SetSpeed(speed));
+    }
+
+    /// Lit while another device plays.
+    fn devices_button(&mut self, ui: &mut Ui, is_here: bool) {
+        let button = icons::toggle_response(ui, Icon::Devices, 16.0, "Devices", !is_here);
+        if button.clicked() {
+            // They are asked for again each time, as they come and go.
+            self.devices = None;
+            self.request(Request::Devices);
+        }
+        let mut chosen = None;
+        egui::Popup::menu(&button).show(|ui| match &self.devices {
+            None => {
+                ui.weak("Looking for devices…");
+            }
+            Some(devices) if devices.is_empty() => {
+                ui.weak("No devices found");
+            }
+            Some(devices) => {
+                for device in devices {
+                    let name = device.shown_name();
+                    if ui.selectable_label(device.plays, name).clicked() {
+                        chosen = Some(device.id.clone());
+                    }
+                }
+            }
+        });
+        if let Some(device) = chosen {
+            self.request(Request::PlayOn(device));
+        }
+    }
+
     fn volume_slider(&mut self, ui: &mut Ui, mut volume: u8) {
         if slider::show(ui, VOLUME_WIDTH, &mut volume, 0..=100)
             .on_hover_text("Volume")
@@ -1853,6 +1933,12 @@ impl eframe::App for App {
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         self.receive(context);
         self.follow_tray_icon(context);
+        #[cfg(windows)]
+        if crate::instance::is_asked_to_open() {
+            self.show_window(context);
+            // A hidden window is told nothing unless it is drawn once.
+            context.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
         #[cfg(windows)]
         self.taskbar_buttons(context);
     }
@@ -2438,8 +2524,13 @@ mod tests {
         fn flip(&mut self, name: &str) {
             let row = self.find(name).unwrap().y;
             let switches = self.drawn_like(|size| size.y == switch::HEIGHT);
-            let is_beside = |area: &&Rect| (area.center().y - row).abs() < 5.0;
-            let place = switches.iter().find(is_beside).unwrap().center();
+            let name = self.find(name).unwrap().x;
+            // Of those on its line, the first after the name.
+            let is_beside =
+                |area: &&Rect| (area.center().y - row).abs() < 5.0 && area.left() > name;
+            let nearest = switches.iter().filter(is_beside);
+            let nearest = nearest.min_by(|one, other| one.left().total_cmp(&other.left()));
+            let place = nearest.unwrap().center();
             self.click(place);
         }
 
@@ -2962,7 +3053,9 @@ mod tests {
             }
         }
         for (name, _) in options_page::EXPLAINED {
-            assert!(names.contains(name), "{name}");
+            // Only where there is a tray to close to.
+            let is_offered = name != "Close to tray" || in_tray::IS_OFFERED;
+            assert_eq!(names.contains(name), is_offered, "{name}");
         }
         fs::remove_dir_all(store.root()).unwrap();
     }
@@ -3560,7 +3653,7 @@ mod tests {
         let restarts = worker.soloist.subscribe();
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-701.0);
+        window.scroll(-851.0);
         for choice in ["Flat", "Voice"] {
             let place = window.find(choice).unwrap();
             window.click(place);
@@ -3658,7 +3751,7 @@ mod tests {
         let is_asked = std::iter::from_fn(|| asked.try_recv().ok())
             .any(|request| matches!(request, Request::Crossfade));
         assert!(is_asked);
-        window.scroll(-563.0 - EQUALIZER_HEIGHT);
+        window.scroll(-563.0);
         let unknown = window.find("Unknown").unwrap();
         window.click(unknown);
         window.settle();
@@ -3795,7 +3888,7 @@ mod tests {
         let is_asked = std::iter::from_fn(|| asked.try_recv().ok())
             .any(|request| matches!(request, Request::Quality));
         assert!(is_asked);
-        window.scroll(-597.0 - EQUALIZER_HEIGHT);
+        window.scroll(-597.0);
         let unknown = window.find("Unknown").unwrap();
         window.click(unknown);
         window.settle();
@@ -3830,7 +3923,7 @@ mod tests {
         let wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-951.0 - EQUALIZER_HEIGHT);
+        window.scroll(-985.0 - EQUALIZER_HEIGHT);
         let limit = |window: &Window| window.app.settings.song_cache.limit.gigabytes();
         assert_eq!(limit(&window), 2);
 
@@ -4702,6 +4795,114 @@ mod tests {
     }
 
     #[test]
+    fn the_devices_are_listed_beside_the_volume_and_one_is_chosen_to_play() {
+        let (store, mut window) = with_playlists("devices");
+        let (mut asked, events) = listen(&mut window.app);
+        window.app.show_at_once(Track::default(), None);
+        window.settle();
+        while asked.try_recv().is_ok() {}
+        // The rightmost of the buttons at the bottom.
+        let buttons = window.drawn(Vec2::splat(34.0)).into_iter();
+        let place = |button: &Rect| (button.bottom().round(), button.left());
+        let button = buttons.max_by(|one, other| place(one).partial_cmp(&place(other)).unwrap());
+        window.click(button.unwrap().center());
+        window.settle();
+        assert!(matches!(asked.try_recv(), Ok(Request::Devices)));
+        assert!(window.find("Looking for devices…").is_some());
+
+        let device = |id: &str, name: &str, is_this| crate::devices::Device {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            plays: is_this,
+            is_this,
+        };
+        let devices = vec![
+            device("here", "Riddim", true),
+            device("phone", "A phone", false),
+        ];
+        events.send(Event::Devices(devices)).unwrap();
+        window.settle();
+        assert!(window.find("This computer").is_some());
+        window.click(window.find("A phone").unwrap());
+        window.settle();
+        let Ok(Request::PlayOn(chosen)) = asked.try_recv() else {
+            panic!("nothing was chosen");
+        };
+        assert_eq!(chosen, "phone");
+
+        events.send(Event::Devices(Vec::new())).unwrap();
+        window.click(button.unwrap().center());
+        window.settle();
+        events.send(Event::Devices(Vec::new())).unwrap();
+        window.settle();
+        assert!(window.find("No devices found").is_some());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_speed_is_chosen_at_the_bottom_while_a_podcast_plays() {
+        let (store, mut window) = with_playlists("speed");
+        let (mut asked, events) = listen(&mut window.app);
+        let play = |window: &mut Window, uri: &str| {
+            let track = Track {
+                uri: uri.into(),
+                ..Track::default()
+            };
+            window.app.show_at_once(track, None);
+            window.settle();
+        };
+        let speed_is_asked = |asked: &mut UnboundedReceiver<Request>| {
+            let mut is_asked = false;
+            while let Ok(request) = asked.try_recv() {
+                is_asked |= matches!(request, Request::Speed);
+            }
+            is_asked
+        };
+        play(&mut window, "spotify:track:a");
+        events.send(Event::Speed(1.5)).unwrap();
+        window.settle();
+        assert!(!speed_is_asked(&mut asked), "a song has no speed");
+        assert_eq!(window.find("1.5×"), None);
+        window.app.speed = None;
+
+        play(&mut window, "spotify:episode:a");
+        assert!(speed_is_asked(&mut asked));
+        assert_eq!(window.find("1×"), None, "not until it is known");
+        events.send(Event::Speed(1.0)).unwrap();
+        window.settle();
+        window.click(window.find("1×").unwrap());
+        window.settle();
+        window.click(window.find("1.5×").unwrap());
+        window.settle();
+        let Ok(Request::SetSpeed(chosen)) = asked.try_recv() else {
+            panic!("no speed was chosen");
+        };
+        assert_eq!(chosen, 1.5);
+        assert!(window.find("1.5×").is_some(), "shown at once");
+        assert!(!speed_is_asked(&mut asked), "asked only once");
+
+        window.click(LYRICS_BUTTON + vec2(109.0, 0.0));
+        window.settle();
+        assert!(speed_is_asked(&mut asked), "it may have changed elsewhere");
+        window.scroll(-640.0);
+        assert!(window.find("Podcast speed").is_some());
+        // The one in the options, above the one at the bottom.
+        let shown = window.texts.iter().filter(|(text, _)| text == "1.5×");
+        let shown = shown.map(|(_, place)| *place);
+        let in_options = shown.min_by(|one, other| one.y.total_cmp(&other.y));
+        window.click(in_options.unwrap());
+        window.settle();
+        window.click(window.find("2×").unwrap());
+        window.settle();
+        let Ok(Request::SetSpeed(chosen)) = asked.try_recv() else {
+            panic!("no speed was chosen in the options");
+        };
+        assert_eq!(chosen, 2.0);
+        assert_eq!(window.app.speed, Some(2.0));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn discord_is_told_only_while_that_is_switched_on() {
         let (store, mut window) = with_playlists("discord");
         let (_asked, _commands, events) = listen_to_all(&mut window.app);
@@ -4976,7 +5177,7 @@ mod tests {
         let _others = listen(&mut window.app);
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-951.0 - EQUALIZER_HEIGHT);
+        window.scroll(-985.0 - EQUALIZER_HEIGHT);
         let told = "Settings require a restart";
         assert_eq!(window.find(told), None);
 
@@ -5015,7 +5216,7 @@ mod tests {
         let mut wanted = window.app.worker.as_ref().unwrap().soloist.subscribe();
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-951.0 - EQUALIZER_HEIGHT);
+        window.scroll(-985.0 - EQUALIZER_HEIGHT);
         let field = window.find("Paste your key").unwrap();
         let save = window.find("Save").unwrap();
 
@@ -6899,10 +7100,45 @@ mod tests {
     }
 
     #[test]
+    fn switches_are_two_on_a_line_where_the_drawer_has_room_for_both() {
+        let (store, mut window) = with_playlists("switches-beside");
+        window.app.drawer.open(Contents::Options);
+        let places = |window: &mut Window, width: f32| {
+            window.app.settings.drawer_width = width;
+            window.settle();
+            let place = |name: &str| window.find(name).unwrap();
+            (place("Tonearm"), place("Wear"), place("Flip and swap"))
+        };
+
+        let (tonearm, wear, flip) = places(&mut window, 600.0);
+        assert_eq!(tonearm.y, wear.y, "beside each other");
+        assert!(wear.x > tonearm.x);
+        assert!(flip.y > tonearm.y, "the next two are below");
+        window.flip("Wear");
+        window.settle();
+        assert!(window.app.settings.shows_wear, "its own switch");
+        assert!(!window.app.settings.shows_pickup);
+
+        let (tonearm, wear, _) = places(&mut window, 480.0);
+        assert!(wear.y > tonearm.y, "below it in a narrow drawer");
+
+        window.app.settings.drawer_width = 600.0;
+        for _ in 0..4 {
+            window.draw(Vec::new());
+        }
+        let on_its_way = window.find("Wear").unwrap();
+        assert!(
+            on_its_way.y < wear.y && on_its_way.y > tonearm.y,
+            "it glides"
+        );
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn the_record_is_only_changed_if_songs_overlap_long_enough() {
         let (store, mut window) = with_playlists("change-option");
         window.app.drawer.open(Contents::Options);
-        let note = "Needs a crossfade of 5 seconds or more.";
+        let note = "Flip and swap needs a crossfade of 5 seconds or more.";
         for (seconds, is_offered) in [(4, false), (5, true)] {
             window.app.crossfade = Crossfade::all().nth(seconds);
             window.settle();

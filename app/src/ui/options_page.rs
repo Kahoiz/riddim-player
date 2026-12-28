@@ -2,8 +2,8 @@
 //! app and the account.
 
 use eframe::egui::{
-    Align, Align2, ComboBox, Context, FontId, Key, Label, Layout, RichText, ScrollArea, Sense,
-    TextEdit, Ui, UiBuilder, ViewportCommand, vec2,
+    Align, Align2, ComboBox, Context, FontId, Id, Key, Label, Layout, Rect, RichText, ScrollArea,
+    Sense, TextEdit, Ui, UiBuilder, ViewportCommand, vec2,
 };
 
 use super::{App, SMALLEST_WINDOW, drawer::Contents, header};
@@ -17,7 +17,7 @@ use crate::{
     soloist::{ApiKey, LONGEST_KEY},
     song_cache::{CacheLimit, SongCache},
     sound::{Device, Normalization, Sound},
-    switch,
+    speed, switch,
     themes::{Accent, Theme},
     tone::{self, Tone},
     tone_graph,
@@ -28,6 +28,8 @@ use crate::{
 
 const NAME_WIDTH: f32 = 160.0;
 const OPTION_HEIGHT: f32 = 34.0;
+/// A switch with its name, where two of them are on one line.
+const SWITCH_WIDTH: f32 = 250.0;
 const SECTION_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 18.0;
 const FACT_HEIGHT: f32 = 24.0;
@@ -61,15 +63,12 @@ const SIZES: [(f32, &str); 6] = [
     (1.5, "150%"),
 ];
 /// What a name does not tell, for the pointer on it.
-pub(super) const EXPLAINED: [(&str, &str); 19] = [
+pub(super) const EXPLAINED: [(&str, &str); 22] = [
     ("Accent color", "Marks what is selected or playing"),
     ("Song list", "Compact fits more songs, without covers"),
     ("Label", "The picture in the middle of the record"),
     ("Tonearm", "Moves across the record as the song plays"),
-    (
-        "Wear",
-        "Fine scratches on the records of songs you have played a lot",
-    ),
+    ("Wear", "Scratches on records you have played a lot"),
     (
         "Flip and swap",
         "Flips the record between songs, or swaps it for another album",
@@ -95,16 +94,15 @@ pub(super) const EXPLAINED: [(&str, &str); 19] = [
         "Open at startup",
         "Starts Riddim when you sign in to your computer",
     ),
+    ("Close to tray", "Closing the window hides it in the tray"),
     (
         "Layout",
         "Shelves are rows that scroll sideways. A board is a grid you arrange yourself.",
     ),
     ("Background", "What is behind the modules on Home"),
-    (
-        "Crossfade",
-        "How long songs overlap. Spotify's own apps use the same setting.",
-    ),
-    ("Quality", "What songs are streamed in, at most"),
+    ("Crossfade", "How long songs overlap"),
+    ("Quality", "The highest quality songs stream in"),
+    ("Podcast speed", "Songs are not affected"),
     (
         "Volume leveling",
         "Plays every song at about the same volume",
@@ -117,6 +115,7 @@ pub(super) const EXPLAINED: [(&str, &str); 19] = [
         "Cache size",
         "Space for songs kept on your computer after you play them",
     ),
+    ("Unlimited cache", "Keeps every song you play"),
 ];
 
 /// The API key of Soloist, until it is saved.
@@ -154,6 +153,7 @@ impl App {
         self.request(Request::SoundDevices);
         self.request(Request::Crossfade);
         self.request(Request::Quality);
+        self.request(Request::Speed);
         self.drawer.open(Contents::Options);
     }
 
@@ -178,13 +178,15 @@ impl App {
         usability(ui, &mut chosen);
         section(ui, "Home");
         home(ui, &mut chosen.home);
+        section(ui, "Playback");
+        self.crossfade_choice(ui);
+        self.quality_choice(ui);
+        self.speed_choice(ui);
         section(ui, "Sound");
         if crate::equalizer::is_offered() {
             let is_exclusive = self.sound_in_use.exclusive;
             equalizer(ui, &mut chosen.tone, is_exclusive, self.equalizer_is_deaf);
         }
-        self.crossfade_choice(ui);
-        self.quality_choice(ui);
         self.sound_options(ui, &mut chosen.sound);
         section(ui, "Soloist");
         self.api_key(ui);
@@ -256,6 +258,29 @@ impl App {
         {
             self.quality = chosen;
             self.request(Request::SetQuality(quality));
+        }
+    }
+
+    fn speed_choice(&mut self, ui: &mut Ui) {
+        let shown = self.speed;
+        let name = shown.map_or("Unknown".to_owned(), speed::name);
+        let mut chosen = shown;
+        ui.add_enabled_ui(shown.is_some(), |ui| {
+            row(ui, OPTION_HEIGHT, "Podcast speed", |ui| {
+                ComboBox::from_id_salt("speed")
+                    .selected_text(name)
+                    .width(PRESET_WIDTH)
+                    .show_ui(ui, |ui| {
+                        for choice in speed::CHOICES {
+                            ui.selectable_value(&mut chosen, Some(choice), speed::name(choice));
+                        }
+                    });
+            });
+        });
+        if chosen != shown
+            && let Some(speed) = chosen
+        {
+            self.choose_speed(speed);
         }
     }
 
@@ -527,21 +552,33 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings, overlaps_long: bool) {
         (LabelPicture::Playlist, "Playlist cover"),
     ];
     choice(ui, "Label", &mut chosen.label, &pictures);
-    on_or_off(ui, "Tonearm", &mut chosen.shows_pickup);
-    on_or_off(ui, "Wear", &mut chosen.shows_wear);
-    row(ui, OPTION_HEIGHT, "Flip and swap", |ui| {
-        ui.add_enabled_ui(overlaps_long, |ui| {
-            switch::show(ui, "Flip and swap", &mut chosen.changes_record);
-        });
-    });
-    if !overlaps_long {
-        hint(ui, "Needs a crossfade of 5 seconds or more.");
-    }
+    let (shows_pickup, shows_wear) = (&mut chosen.shows_pickup, &mut chosen.shows_wear);
+    beside(
+        ui,
+        "Tonearm",
+        |ui| on_or_off(ui, "Tonearm", shows_pickup),
+        |ui| on_or_off(ui, "Wear", shows_wear),
+    );
     let random = match chosen.label {
         LabelPicture::Album => "Random per album",
         LabelPicture::Playlist => "Random per playlist",
     };
-    on_or_off(ui, random, &mut chosen.random_vinyl);
+    let (changes_record, random_vinyl) = (&mut chosen.changes_record, &mut chosen.random_vinyl);
+    beside(
+        ui,
+        "Flip and swap",
+        |ui| {
+            row(ui, OPTION_HEIGHT, "Flip and swap", |ui| {
+                ui.add_enabled_ui(overlaps_long, |ui| {
+                    switch::show(ui, "Flip and swap", changes_record);
+                });
+            });
+        },
+        |ui| on_or_off(ui, random, random_vinyl),
+    );
+    if !overlaps_long {
+        hint(ui, "Flip and swap needs a crossfade of 5 seconds or more.");
+    }
     if chosen.random_vinyl {
         return;
     }
@@ -610,8 +647,13 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
             "Opening one takes a moment longer, as Riddim waits for a second click.",
         );
     }
-    on_or_off(ui, "Discord status", &mut chosen.shows_in_discord);
-    on_or_off(ui, "Open at startup", &mut chosen.opens_at_startup);
+    let (in_discord, at_startup) = (&mut chosen.shows_in_discord, &mut chosen.opens_at_startup);
+    beside(
+        ui,
+        "Discord status",
+        |ui| on_or_off(ui, "Discord status", in_discord),
+        |ui| on_or_off(ui, "Open at startup", at_startup),
+    );
     if super::in_tray::IS_OFFERED {
         on_or_off(ui, "Close to tray", &mut chosen.closes_to_tray);
     }
@@ -664,6 +706,30 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, name: &str, chosen: &mut T, all: &[(
 
 fn on_or_off(ui: &mut Ui, name: &str, chosen: &mut bool) {
     row(ui, OPTION_HEIGHT, name, |ui| switch::show(ui, name, chosen));
+}
+
+/// Two switches on one line where there is room for both, as their names
+/// and they are short. In a narrow drawer the second is below the first, and
+/// glides there as the drawer gets narrower. `name` tells the pairs apart.
+fn beside(ui: &mut Ui, name: &str, first: impl FnOnce(&mut Ui), second: impl FnOnce(&mut Ui)) {
+    let has_room = ui.available_width() >= 2.0 * SWITCH_WIDTH;
+    let id = Id::unique(("beside", name));
+    let share_beside = ui.ctx().animate_bool_responsive(id, has_room);
+    let down = (1.0 - share_beside) * (OPTION_HEIGHT + ui.spacing().item_spacing.y);
+    let size = vec2(ui.available_width(), OPTION_HEIGHT + down);
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let width = if has_room { SWITCH_WIDTH } else { area.width() };
+    let second_at = area.min + vec2(share_beside * SWITCH_WIDTH, down);
+    let options = [
+        (area.min, Box::new(first) as Box<dyn FnOnce(&mut Ui)>),
+        (second_at, Box::new(second)),
+    ];
+    for (place, option) in options {
+        let room = Rect::from_min_size(place, vec2(width, OPTION_HEIGHT));
+        let layout = Layout::top_down(Align::Min);
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(room).layout(layout));
+        option(&mut ui);
+    }
 }
 
 fn device_choice(ui: &mut Ui, chosen: &mut Option<Device>, devices: &[Device]) {

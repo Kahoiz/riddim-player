@@ -64,6 +64,8 @@ pub struct PlaylistSongs {
 /// Of each artist's albums and of their singles, when looking for new releases.
 const NEWEST_OF_AN_ARTIST: usize = 3;
 const MOST_NEW_RELEASES: usize = 60;
+mod connect;
+
 const PLAYBACK_SETTINGS: &str =
     "/playback-settings/spotify.playbacksettings.PlaybackSettingsService";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
@@ -434,6 +436,31 @@ impl Spotify {
     }
 
     /// Of the device Spotify knows by `device_id`.
+    /// `this` is Riddim's own player, if it has one that Spotify knows.
+    pub async fn devices(&self, this: Option<&str>) -> Result<Vec<crate::devices::Device>> {
+        connect::devices(&self.session().await?, this).await
+    }
+
+    pub async fn play_on(&self, device: &str) -> Result<()> {
+        connect::play_on(&self.session().await?, device).await
+    }
+
+    /// Of podcasts.
+    pub async fn speed(&self) -> Result<f32> {
+        let session = self.session().await?;
+        let request = crate::speed::request();
+        let answer = playback_settings(&session, "GetAllStoredContentValues", request).await;
+        crate::speed::read(&answer.context("asking for the speed")?)
+    }
+
+    pub async fn set_speed(&self, speed: f32) -> Result<()> {
+        let session = self.session().await?;
+        let change = crate::speed::change(speed);
+        let answer = playback_settings(&session, "WriteContentValue", change).await;
+        answer.context("changing the speed")?;
+        Ok(())
+    }
+
     pub async fn quality(&self, device_id: &str) -> Result<Quality> {
         let session = self.session().await?;
         let device = DeviceDescriptor::new(device_id, &session.client_id());

@@ -115,7 +115,13 @@ impl App {
         if !self.restart.is_wanted {
             return;
         }
-        let started = self.program().and_then(|it| Command::new(it).spawn());
+        let started = self.program().and_then(|it| {
+            let mut program = Command::new(it);
+            // This one is still there when the next one starts.
+            #[cfg(windows)]
+            program.env(crate::instance::TAKES_OVER, "1");
+            program.spawn()
+        });
         if let Err(error) = started {
             log::error!("starting Riddim again: {error}");
         }

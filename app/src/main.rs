@@ -8,6 +8,7 @@ mod collection;
 mod color_picker;
 mod covers;
 mod crossfade;
+mod devices;
 mod discord;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
@@ -20,6 +21,8 @@ mod found;
 mod home;
 mod icons;
 mod installation;
+#[cfg(windows)]
+mod instance;
 mod landing;
 mod liking;
 mod links;
@@ -53,6 +56,7 @@ mod smoothness;
 mod soloist;
 mod song_cache;
 mod sound;
+mod speed;
 mod spotify;
 mod stars;
 mod store;
@@ -87,6 +91,11 @@ use crate::{
 
 fn main() -> Result<()> {
     let started = Instant::now();
+    // Before anything of the Riddim that runs is touched, such as its log.
+    #[cfg(windows)]
+    let Some(first) = instance::claim()? else {
+        return Ok(());
+    };
     let store = Store::open(data_directory()?)?;
     let log = File::create(store.root().join("riddim.log")).context("creating the log")?;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,riddim=info"))
@@ -114,7 +123,14 @@ fn main() -> Result<()> {
     eframe::run_native(
         "riddim",
         options,
-        Box::new(move |creation| Ok(Box::new(App::new(creation, store, started)?))),
+        Box::new(move |creation| {
+            #[cfg(windows)]
+            {
+                let woken = creation.egui_ctx.clone();
+                first.listen(move || woken.request_repaint());
+            }
+            Ok(Box::new(App::new(creation, store, started)?))
+        }),
     )
     .map_err(|error| anyhow::anyhow!("opening the window: {error}"))
 }

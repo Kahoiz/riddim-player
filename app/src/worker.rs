@@ -105,6 +105,13 @@ pub enum Request {
     NewReleases,
     /// The one Soloist streams in.
     Quality,
+    /// How fast podcasts play.
+    Speed,
+    SetSpeed(f32),
+    /// Where the account can play.
+    Devices,
+    /// Moves what plays to this device.
+    PlayOn(String),
     SetQuality(Quality),
     /// Whether the computer is to open Riddim.
     OpenAtStartup(bool),
@@ -193,6 +200,8 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Crossfade(Crossfade),
     Quality(Quality),
+    Devices(Vec<crate::devices::Device>),
+    Speed(f32),
     RatedSongs(Vec<Track>),
     /// Newest first.
     NewReleases(Vec<Album>),
@@ -533,6 +542,10 @@ impl Library {
             Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
             Request::SetQuality(quality) => self.set_quality(*quality).await,
             Request::NewReleases => self.new_releases().await,
+            Request::Devices => self.devices().await,
+            Request::Speed => self.speed().await,
+            Request::SetSpeed(speed) => self.set_speed(*speed).await,
+            Request::PlayOn(device) => self.play_on(device).await,
             Request::WhatsNew { after, .. } => self.whats_new(after.as_deref()).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
@@ -673,6 +686,37 @@ impl Library {
         self.events
             .send(Event::NewReleases(albums.await.context(failed)?));
         Ok(())
+    }
+
+    async fn speed(&self) -> Result<()> {
+        let speed = self.spotify.speed().await;
+        let failed = Failed("Couldn't find out how fast podcasts play");
+        self.events.send(Event::Speed(speed.context(failed)?));
+        Ok(())
+    }
+
+    async fn set_speed(&self, speed: f32) -> Result<()> {
+        let changed = self.spotify.set_speed(speed).await;
+        if changed.is_err() {
+            // The window shows the one that was chosen.
+            self.speed().await?;
+        }
+        changed.context(Failed("Couldn't change the speed"))
+    }
+
+    async fn devices(&self) -> Result<()> {
+        // Without a Soloist that has run, no device is this computer.
+        let this = soloist::device_id(&self.store.root().join(SOLOIST)).await;
+        let devices = self.spotify.devices(this.ok().as_deref()).await;
+        let failed = Failed("Couldn't find your devices");
+        self.events.send(Event::Devices(devices.context(failed)?));
+        Ok(())
+    }
+
+    async fn play_on(&self, device: &str) -> Result<()> {
+        let moved = self.spotify.play_on(device).await;
+        moved.context(Failed("Couldn't play on that device"))?;
+        self.devices().await
     }
 
     async fn quality(&self) {

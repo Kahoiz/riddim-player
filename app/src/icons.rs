@@ -52,6 +52,8 @@ pub enum Icon {
     Window(bool),
     /// To make a thing smaller, or larger.
     Resize(bool),
+    /// A screen and a speaker: where the music plays.
+    Devices,
 }
 
 /// Draws `icon` in the middle of `area`, `size` points high.
@@ -182,6 +184,24 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         Icon::Shelves => {
             canvas.block((-0.95, -0.85), (0.95, -0.12), 0.15);
             canvas.block((-0.95, 0.12), (0.95, 0.85), 0.15);
+        }
+        Icon::Devices => {
+            canvas.line(&[
+                (0.1, 0.35),
+                (-0.95, 0.35),
+                (-0.95, -0.85),
+                (0.6, -0.85),
+                (0.6, -0.5),
+            ]);
+            canvas.line(&[(-0.75, 0.85), (0.1, 0.85)]);
+            canvas.line(&[
+                (0.35, -0.25),
+                (0.95, -0.25),
+                (0.95, 0.9),
+                (0.35, 0.9),
+                (0.35, -0.25),
+            ]);
+            canvas.dot((0.65, 0.45), 0.14);
         }
         Icon::Board => {
             canvas.block((-0.95, -0.85), (-0.05, 0.85), 0.15);

@@ -65,6 +65,14 @@ impl App {
         }
     }
 
+    /// Out of the tray or from behind other windows.
+    pub(super) fn show_window(&self, context: &Context) {
+        let root = ViewportId::ROOT;
+        context.send_viewport_cmd_to(root, ViewportCommand::Visible(true));
+        context.send_viewport_cmd_to(root, ViewportCommand::Minimized(false));
+        context.send_viewport_cmd_to(root, ViewportCommand::Focus);
+    }
+
     pub(super) fn flyout(&mut self, context: &Context) {
         let Some(at) = self.flyout.as_mut().map(|flyout| {
             flyout.is_shown = true;
@@ -90,12 +98,7 @@ impl App {
             self.flyout = None;
         }
         match asked {
-            Some(Asked::OpenRiddim) => {
-                let root = ViewportId::ROOT;
-                context.send_viewport_cmd_to(root, ViewportCommand::Visible(true));
-                context.send_viewport_cmd_to(root, ViewportCommand::Minimized(false));
-                context.send_viewport_cmd_to(root, ViewportCommand::Focus);
-            }
+            Some(Asked::OpenRiddim) => self.show_window(context),
             Some(Asked::Quit) => self.quit(context),
             None => {}
         }
