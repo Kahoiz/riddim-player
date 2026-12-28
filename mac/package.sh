@@ -1,10 +1,17 @@
 #!/bin/sh
-# Builds Riddim for Apple Silicon and packages it as app/target/Riddim.app.
+# Builds Riddim for Apple Silicon and packages it as app/target/Riddim.app, and
+# that as Riddim-Mac.zip beside it, as a release has it. Signs the archive where
+# the key of the releases is.
 set -eu
 
 # The oldest macOS that Soloist runs on.
 export MACOSX_DEPLOYMENT_TARGET=13.0
 TARGET=aarch64-apple-darwin
+
+# Paths to the source of the libraries end up in the program. Without this they
+# tell everyone the name of whoever built it.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home"
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=/home"
 
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../app"
@@ -41,3 +48,12 @@ iconutil --convert icns --output "$app/Contents/Resources/riddim.icns" "$icons"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "Packaged $PWD/$app"
+
+archive=target/Riddim-Mac.zip
+rm -f "$archive" "$archive.sig"
+ditto -c -k --keepParent "$app" "$archive"
+if [ -r "${RIDDIM_RELEASE_KEY:-$HOME/.config/riddim/release-key.pem}" ]; then
+    "$here/../sign.sh" "$archive"
+else
+    echo "Did not sign $archive, as the key of the releases is not on this Mac"
+fi
