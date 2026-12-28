@@ -34,6 +34,7 @@ mod pictures;
 mod play_button;
 mod playback_settings;
 mod player;
+mod plays;
 #[cfg_attr(unix, path = "process_group_unix.rs")]
 mod process_group;
 mod quality;

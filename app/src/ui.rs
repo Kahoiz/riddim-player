@@ -29,6 +29,7 @@ mod whats_new;
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::Arc,
     thread::JoinHandle,
@@ -77,6 +78,7 @@ use crate::{
     motion::{self, Entrance, Way},
     play_button,
     player::{Clock, Command, Playback, UpNext},
+    plays::{PLAYS, Plays},
     quality::Quality,
     queue::{Options, Repeat},
     ratings::{Rating, Ratings},
@@ -89,7 +91,7 @@ use crate::{
     stars,
     store::Store,
     updates::Notes,
-    vinyl::{Label, LabelPicture, Place, Vinyl},
+    vinyl::{Held, Label, LabelPicture, Place, Vinyl, Wear},
     wheel::Wheel,
     widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     window_size::SizeKeeper,
@@ -101,6 +103,10 @@ use crate::{
     taskbar::{Button, Taskbar},
 };
 
+/// Where a song is told to be before it ends, at the latest.
+const NEAR_THE_END: Duration = Duration::from_secs(30);
+/// Where a song that begins again is first seen.
+const AT_THE_START: Duration = Duration::from_secs(10);
 const OPTIONS: &str = "playback-options";
 const RATINGS: &str = "ratings";
 const VOLUME: &str = "volume";
@@ -143,6 +149,9 @@ pub struct App {
     home: Arc<Home>,
     recents: Arc<Recents>,
     rated: Arc<Rated>,
+    plays: Plays,
+    /// The song whose play was counted last, and where it was last seen.
+    counted: Option<(String, Duration)>,
     /// The rated songs the worker was asked about since Riddim opened.
     rated_asked: HashSet<String>,
     /// What the followed artists released last, newest first.
@@ -282,6 +291,8 @@ impl App {
             home: Arc::new(saved_home(&store)?),
             recents: Arc::new(Recents::read(|name| store.read(name))),
             rated: Arc::new(Rated::new(store.read(RATED).unwrap_or_default())),
+            plays: store.read(PLAYS).unwrap_or_default(),
+            counted: None,
             rated_asked: HashSet::new(),
             new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
             new_releases_asked: false,
@@ -399,6 +410,8 @@ impl App {
             home: Arc::new(saved_home(&store)?),
             recents: Arc::new(Recents::read(|name| store.read(name))),
             rated: Arc::new(Rated::new(store.read(RATED).unwrap_or_default())),
+            plays: store.read(PLAYS).unwrap_or_default(),
+            counted: None,
             rated_asked: HashSet::new(),
             new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
             new_releases_asked: false,
@@ -588,6 +601,7 @@ impl App {
             overlap: None,
         });
         self.remember_played();
+        self.count_play();
     }
 
     /// Not while the slider is dragged, which changes it many times a second.
@@ -799,6 +813,7 @@ impl App {
         }
         self.playback = Some(playback);
         self.remember_played();
+        self.count_play();
         self.tell_discord();
     }
 
@@ -914,7 +929,8 @@ impl App {
             }
             _ => self.settings.vinyl,
         };
-        self.vinyl.show(ui, area, look, label, is_playing);
+        let wear = on_record.map_or(Wear::default(), |playback| self.wear_of(&playback.track));
+        self.vinyl.show(ui, area, (look, wear), label, is_playing);
         if self.settings.shows_pickup {
             // It is down just as the next song begins.
             let landing = self.next_song();
@@ -925,7 +941,17 @@ impl App {
                 (None, None) => (self.playback.as_ref(), Some(self.song_progress())),
             };
             let song = playback.map(|playback| playback.track.uri.as_str());
-            self.vinyl.pickup.show(ui, area, song, progress);
+            // Not while it lands for the next song or waits beside the record.
+            let follows_song = landing.is_none() && ahead.is_none();
+            let length = self.playback.as_ref().map(Playback::duration);
+            let length = length.filter(|length| follows_song && !length.is_zero());
+            let held = self
+                .vinyl
+                .pickup
+                .show(ui, area, song, progress, length.is_some());
+            if let (Some(held), Some(length)) = (held, length) {
+                self.seek_with_pickup(held, length);
+            }
         }
     }
 
@@ -1542,6 +1568,59 @@ impl App {
         if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
             self.seeking = None;
             self.seek(Duration::from_secs_f32(seconds));
+        }
+    }
+
+    /// What its plays have done to the record of `song`, if that is to show.
+    fn wear_of(&self, song: &Track) -> Wear {
+        if !self.settings.shows_wear {
+            return Wear::default();
+        }
+        let mut seed = DefaultHasher::new();
+        song.uri.hash(&mut seed);
+        Wear {
+            amount: self.plays.wear(&song.uri),
+            seed: seed.finish(),
+        }
+    }
+
+    /// Once for each time a song begins, however often that is told. A song
+    /// that repeats begins again when it is back at its start after its end.
+    fn count_play(&mut self) {
+        let playing = self
+            .playback
+            .as_ref()
+            .filter(|it| it.clock.playing && it.is_here);
+        let Some(playback) = playing else {
+            return;
+        };
+        let (song, position) = (playback.track.uri.clone(), playback.clock.now());
+        let near_end = playback.duration().saturating_sub(NEAR_THE_END);
+        let was_at = self.counted.replace((song.clone(), position));
+        let begins = match was_at {
+            Some((counted, _)) if counted != song => true,
+            Some((_, was_at)) => {
+                !near_end.is_zero() && was_at >= near_end && position < AT_THE_START
+            }
+            None => true,
+        };
+        if !begins {
+            return;
+        }
+        self.plays.add(&song);
+        if let Err(error) = self.store.write(PLAYS, &self.plays) {
+            log::error!("play counts: {error:#}");
+        }
+    }
+
+    /// The time shown follows the pickup, and the song once it is let go.
+    fn seek_with_pickup(&mut self, held: Held, length: Duration) {
+        match held {
+            Held::Over(share) => self.seeking = Some(share * length.as_secs_f32()),
+            Held::LetGo(share) => {
+                self.seeking = None;
+                self.seek(length.mul_f32(share));
+            }
         }
     }
 
@@ -3277,14 +3356,16 @@ mod tests {
         window.settle();
         window.scroll(-100.0);
         window.flip("Animations");
+        let swatch = window.drawn(Vec2::splat(26.0))[3];
+        window.click(swatch.center());
+        window.draw(Vec::new());
+        // Those are further down than fits beside the swatches.
+        window.scroll(-34.0);
         for choice in ["Compact", "125%"] {
             let place = window.find(choice).unwrap();
             window.click(place);
         }
         window.settle();
-        let swatch = window.drawn(Vec2::splat(26.0))[3];
-        window.click(swatch.center());
-        window.draw(Vec::new());
         let accent = window.context.global_style().visuals.hyperlink_color;
         assert_eq!(Some(accent), Accent::Orange.color(true));
         assert_eq!(window.context.zoom_factor(), 1.25);
@@ -3321,7 +3402,7 @@ mod tests {
         let restarts = worker.soloist.subscribe();
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-667.0);
+        window.scroll(-701.0);
         for choice in ["Flat", "Voice"] {
             let place = window.find(choice).unwrap();
             window.click(place);
@@ -3647,6 +3728,8 @@ mod tests {
         window.app.crossfade = Crossfade::all().last();
         window.app.drawer.open(Contents::Options);
         window.settle();
+        // So far that the colours of the record are in view as well.
+        window.scroll(-34.0);
         let shades = vec2(200.0, 140.0);
         let hues = vec2(200.0, 14.0);
         let swatches = window.drawn(Vec2::splat(26.0));
@@ -4865,6 +4948,124 @@ mod tests {
         window.app.settings.size = 1.2;
         window.scroll(-200.0);
         assert!(window.find("120%").is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_play_is_counted_once_and_wears_the_record_only_if_that_is_chosen() {
+        let (store, mut window) = with_playlists("wear");
+        let worn = named("worn");
+        for _ in 0..3 {
+            window.app.show_at_once(worn.clone(), None);
+        }
+        assert_eq!(window.app.plays.of("worn"), 1, "however often it is told");
+        for _ in 0..30 {
+            window.app.show_at_once(named("other"), None);
+            window.app.show_at_once(worn.clone(), None);
+        }
+        assert_eq!(window.app.plays.of("worn"), 31);
+        let saved: Plays = store.read(PLAYS).unwrap();
+        assert_eq!((saved.of("worn"), saved.of("other")), (31, 30));
+
+        // A song that repeats: seen near its end, then at its start again.
+        let be_at = |window: &mut Window, seconds: u64| {
+            let playback = window.app.playback.as_mut().unwrap();
+            playback.track.duration_ms = 200_000;
+            playback.clock.position = Duration::from_secs(seconds);
+            playback.clock.at = Instant::now();
+            window.app.count_play();
+            window.app.plays.of("worn")
+        };
+        assert_eq!(be_at(&mut window, 100), 31);
+        assert_eq!(be_at(&mut window, 3), 31, "sought back from the middle");
+        assert_eq!(be_at(&mut window, 185), 31);
+        assert_eq!(be_at(&mut window, 199), 31);
+        assert_eq!(be_at(&mut window, 2), 32, "it began again");
+        assert_eq!(be_at(&mut window, 4), 32);
+        assert_eq!(be_at(&mut window, 175), 32);
+        assert_eq!(be_at(&mut window, 20), 32, "not at the start");
+
+        let playback = window.app.playback.as_mut().unwrap();
+        playback.clock.playing = false;
+        playback.track = named("paused");
+        window.app.count_play();
+        assert_eq!(window.app.plays.of("paused"), 0, "it does not play");
+
+        assert_eq!(window.app.wear_of(&worn), Wear::default(), "not chosen");
+        window.app.settings.shows_wear = true;
+        let wear = window.app.wear_of(&worn);
+        assert!(wear.amount > 0.3 && wear.amount < 1.0, "{wear:?}");
+        assert_eq!(window.app.wear_of(&worn), wear, "the same scratches");
+        let new = window.app.wear_of(&named("new"));
+        assert_eq!(new.amount, 0.0);
+        assert_ne!(new.seed, wear.seed, "each record has its own");
+        window.settle();
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_pickup_is_dragged_across_the_record_to_seek() {
+        let root = std::env::temp_dir().join(format!("riddim-pickup-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        window.app.settings.shows_pickup = true;
+        let song = Track {
+            duration_ms: 200_000,
+            ..named("song")
+        };
+        window.app.show_at_once(song, None);
+        let shown = window.app.playback.as_mut().unwrap();
+        shown.clock.playing = false;
+        shown.clock.position = Duration::from_secs(20);
+        window.settle();
+        while commands.try_recv().is_ok() {}
+        let head = |window: &Window| {
+            let head = window.context.read_response(Id::unique("pickup"));
+            head.unwrap().rect.center()
+        };
+
+        // The middle of the record is to the left of the head.
+        let from = head(&window);
+        // The record is small here, so the whole song is only a few points.
+        let to = window.drag_from(from, from - vec2(3.0, 0.0));
+        let held_at = window.app.seeking.unwrap();
+        assert!(held_at > 25.0 && held_at < 190.0, "{held_at}");
+        assert!(commands.try_recv().is_err(), "not before it is let go");
+        // Its place is known a frame after it was drawn there.
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        let held = head(&window);
+        assert!(held.x < from.x - 0.5, "it follows the pointer: {held:?}");
+
+        window.press(to, false);
+        window.draw(Vec::new());
+        assert_eq!(window.app.seeking, None);
+        let Ok(Command::Seek(position)) = commands.try_recv() else {
+            panic!("the song goes on from where it was let go");
+        };
+        assert!((position.as_secs_f32() - held_at).abs() < 0.01);
+        window.settle();
+        let after = head(&window);
+        assert!(
+            (after.x - held.x).abs() < 0.5,
+            "{held:?} {after:?} {from:?}"
+        );
+
+        // Further than the label is the end of the song, and no further.
+        let from = head(&window);
+        let to = window.drag_from(from, from - vec2(600.0, 0.0));
+        window.press(to, false);
+        window.draw(Vec::new());
+        let Ok(Command::Seek(position)) = commands.try_recv() else {
+            panic!("it was let go");
+        };
+        assert!(position.as_secs_f32() <= 200.0, "{position:?}");
+
+        window.app.settings.shows_pickup = false;
+        window.settle();
+        let head = window.context.read_response(Id::unique("pickup"));
+        assert!(head.is_none(), "without the pickup the record is as before");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6482,7 +6683,7 @@ mod tests {
 
         window.app.drawer.open(Contents::Options);
         window.settle();
-        window.scroll(-166.0);
+        window.scroll(-200.0);
         let choice = window.find("Songs, albums and playlists").unwrap();
         window.click(choice);
         window.app.drawer.close();

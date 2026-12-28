@@ -40,6 +40,8 @@ pub struct Settings {
     pub shows_pickup: bool,
     /// While songs overlap for long enough.
     pub changes_record: bool,
+    /// Scratches on the records of songs that were played a lot.
+    pub shows_wear: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
     /// second click.
     pub double_click_plays_lists: bool,
@@ -75,6 +77,7 @@ impl Default for Settings {
             random_vinyl: false,
             shows_pickup: false,
             changes_record: false,
+            shows_wear: false,
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,

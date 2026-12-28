@@ -61,11 +61,15 @@ const SIZES: [(f32, &str); 6] = [
     (1.5, "150%"),
 ];
 /// What a name does not tell, for the pointer on it.
-pub(super) const EXPLAINED: [(&str, &str); 18] = [
+pub(super) const EXPLAINED: [(&str, &str); 19] = [
     ("Accent color", "Marks what is selected or playing"),
     ("Song list", "Compact fits more songs, without covers"),
     ("Label", "The picture in the middle of the record"),
     ("Tonearm", "Moves across the record as the song plays"),
+    (
+        "Wear",
+        "Fine scratches on the records of songs you have played a lot",
+    ),
     (
         "Flip and swap",
         "Flips the record between songs, or swaps it for another album",
@@ -524,6 +528,7 @@ fn vinyl(ui: &mut Ui, chosen: &mut Settings, overlaps_long: bool) {
     ];
     choice(ui, "Label", &mut chosen.label, &pictures);
     on_or_off(ui, "Tonearm", &mut chosen.shows_pickup);
+    on_or_off(ui, "Wear", &mut chosen.shows_wear);
     row(ui, OPTION_HEIGHT, "Flip and swap", |ui| {
         ui.add_enabled_ui(overlaps_long, |ui| {
             switch::show(ui, "Flip and swap", &mut chosen.changes_record);
