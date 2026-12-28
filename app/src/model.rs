@@ -61,8 +61,9 @@ pub enum LibraryItem {
     Show(Show),
 }
 
-/// As exact as Spotify knows it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// As exact as Spotify knows it. Of two that are as exact, the later is the
+/// greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ReleaseDate {
     Year(i32),
     Month(i32, u8),

@@ -16,13 +16,14 @@ use crate::{
     collection::{DraggedSong, Opened, paint_empty_slot},
     covers::large_version,
     home::{
-        Background, Block, COLUMNS, HOME, Home, Item, Kind, LINE_HEIGHT, Layout, Module, Recents,
-        Tiles, place, refresh,
+        Background, Block, COLUMNS, HOME, Home, Item, Kind, LINE_HEIGHT, Layout, Module,
+        NEW_RELEASES, RATED, Recents, Tiles, place, refresh,
     },
     icons::{self, Icon},
     landing,
-    model::{Artist, Track},
+    model::{Album, Artist, Track},
     motion, play_button,
+    ratings::Rule,
     sidebar::scroll_towards_pointer,
     spotify::is_artist,
     stars,
@@ -230,6 +231,54 @@ impl App {
     pub(super) fn change_home(&mut self, change: impl FnOnce(&mut Home)) {
         change(Arc::make_mut(&mut self.home));
         self.home_page.is_unsaved = true;
+        // A module may have got another rule.
+        self.arrange_rated();
+        self.ask_for_new_releases();
+    }
+
+    /// The lists of the modules that show rated songs. What is to show of a
+    /// song that is only known by its rating is asked for, once.
+    pub(super) fn arrange_rated(&mut self) {
+        let home = Arc::clone(&self.home);
+        let rated = home.modules.iter().filter(|it| it.kind == Kind::Rated);
+        let rules: Vec<Rule> = rated.map(|module| module.rule).collect();
+        Arc::make_mut(&mut self.rated).arrange(&self.ratings, rules.iter().copied());
+        if rules.is_empty() {
+            return;
+        }
+        let mut unknown = self.rated.unknown(&self.ratings);
+        unknown.retain(|song| self.rated_asked.insert(song.clone()));
+        if !unknown.is_empty() {
+            self.request(Request::RatedSongs(unknown));
+        }
+    }
+
+    /// Once, when a module shows them.
+    pub(super) fn ask_for_new_releases(&mut self) {
+        let mut modules = self.home.modules.iter();
+        let is_shown = modules.any(|module| module.kind == Kind::NewReleases);
+        if is_shown && !std::mem::replace(&mut self.new_releases_asked, true) {
+            self.request(Request::NewReleases);
+        }
+    }
+
+    pub(super) fn hear_new_releases(&mut self, albums: &[Album]) {
+        let items: Vec<Item> = albums.iter().map(Item::from).collect();
+        if let Err(error) = self.store.write(NEW_RELEASES, &items) {
+            log::error!("new releases: {error:#}");
+        }
+        self.new_releases = Arc::new(items);
+    }
+
+    pub(super) fn learn_rated(&mut self, songs: Vec<Track>) {
+        if !songs.is_empty() {
+            Arc::make_mut(&mut self.rated).learn(songs);
+            let known = self.rated.known(&self.ratings);
+            if let Err(error) = self.store.write(RATED, &known) {
+                log::error!("rated songs: {error:#}");
+            }
+        }
+        self.arrange_rated();
     }
 
     pub(super) fn save_home(&mut self) {
@@ -493,7 +542,7 @@ impl App {
             return;
         }
         self.home_page.new_module = None;
-        if module.kind != Kind::Recents {
+        if !module.kind.fills_itself() {
             let id = Id::unique(("module", module.id));
             Popup::open_id(ui.ctx(), id.with("add"));
         }
@@ -526,6 +575,8 @@ impl App {
     fn items_of<'a>(&'a self, module: &'a Module) -> &'a [Item] {
         match module.kind {
             Kind::Recents => self.recents.of(module.recent),
+            Kind::Rated => self.rated.of(module.rule),
+            Kind::NewReleases => &self.new_releases,
             _ => &module.items,
         }
     }
@@ -611,7 +662,7 @@ impl App {
         let is_open = Popup::is_id_open(ui.ctx(), more_id);
         let more = icons::toggle_response(ui, Icon::More, TOOL_SIZE, "More", is_open);
         self.module_menu(&more, more_id, module);
-        if module.kind != Kind::Recents {
+        if !module.kind.fills_itself() {
             let is_open = Popup::is_id_open(ui.ctx(), add_id);
             let add = icons::toggle_response(ui, Icon::Plus, TOOL_SIZE, "Add", is_open);
             self.adding_menu(&add, add_id, module);
@@ -622,8 +673,29 @@ impl App {
         let mut chosen = module.clone();
         let menu = Popup::menu(button)
             .id(id)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(PopupCloseBehavior::IgnoreClicks)
             .show(|ui| module_menu::show(ui, id, &mut chosen));
+        // A choice counts when the button of the mouse goes down, and the menu
+        // may then grow and move away from under the pointer. So what closes it
+        // is a press beside it, not the click that ends there.
+        let is_left = menu.as_ref().is_some_and(|menu| {
+            let now = menu.response.rect;
+            // Where it was when the pointer was put there: a choice resizes it
+            // in the frame it is made in.
+            let place = id.with("place");
+            let before = button.ctx.data(|data| data.get_temp::<Rect>(place));
+            button.ctx.data_mut(|data| data.insert_temp(place, now));
+            let pressed_at = button.ctx.input(|input| {
+                let at = input.pointer.interact_pos();
+                at.filter(|_| input.pointer.any_pressed())
+            });
+            let is_beside = pressed_at
+                .is_some_and(|at| !now.contains(at) && !before.is_some_and(|it| it.contains(at)));
+            is_beside && !button.contains_pointer()
+        });
+        if is_left {
+            Popup::close_id(&button.ctx, id);
+        }
         if menu.is_some_and(|menu| menu.inner) {
             Popup::close_id(&button.ctx, id);
             self.remove_module(&button.ctx, module.id);
@@ -680,8 +752,12 @@ impl App {
     /// `None` when all of them can be seen, or scroll down.
     fn items(&mut self, ui: &mut Ui, module: &Module, area: Rect) -> Option<More> {
         let recents = Arc::clone(&self.recents);
+        let rated = Arc::clone(&self.rated);
+        let new_releases = Arc::clone(&self.new_releases);
         let items = match module.kind {
             Kind::Recents => recents.of(module.recent),
+            Kind::Rated => rated.of(module.rule),
+            Kind::NewReleases => &new_releases,
             _ => &module.items,
         };
         let layout = self.settings.home.layout;
@@ -805,7 +881,7 @@ impl App {
             });
         }
         if response.drag_started() {
-            if module.kind != Kind::Recents {
+            if !module.kind.fills_itself() {
                 self.home_page.held_item = Some((module.id, item.uri().to_owned()));
             }
             if let Item::Song(song) = item {
@@ -836,7 +912,7 @@ impl App {
             }
             Item::List(_) => add_to_home::menu(ui, item.kind(), || vec![item.clone()]),
         }
-        if module.kind != Kind::Recents {
+        if !module.kind.fills_itself() {
             ui.separator();
             if ui.button("Remove from Home").clicked() {
                 click = Some(TileClick::TakeOut);
@@ -971,9 +1047,15 @@ impl App {
 fn nothing_yet(ui: &mut Ui, module: &Module, tiles: &Tiles, area: Rect) {
     let tile = tiles.place(0).translate(area.min.to_vec2());
     let (picture, text) = tiles.picture_and_text(tile);
-    if module.kind == Kind::Recents {
+    let nothing = match module.kind {
+        Kind::Recents => Some("Nothing played yet"),
+        Kind::Rated => Some("No songs with these stars yet"),
+        Kind::NewReleases => Some("Nothing new from the artists you follow"),
+        _ => None,
+    };
+    if let Some(nothing) = nothing {
         let line = area.with_max_y(area.top() + HEADING_HEIGHT);
-        one_line(ui, line, RichText::new("Nothing played yet").weak());
+        one_line(ui, line, RichText::new(nothing).weak());
         return;
     }
     let id = Id::unique(("module", module.id));

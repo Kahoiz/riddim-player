@@ -62,8 +62,22 @@ pub fn sample(
 /// Opens the picker, which starts at `shown`. `own` is what was picked in it
 /// before, if that is the choice.
 pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> Option<Rgb> {
-    let response = swatch_area(ui, SWATCH_SIZE, "Custom color", own.is_some());
+    let response = custom_swatch(ui, own);
     let id = Id::unique(("color", name));
+    let before = own.unwrap_or_else(|| shown.into());
+    let mut picked = before;
+    Popup::menu(&response)
+        .id(id)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| show(ui, id, &mut picked));
+    (picked != before).then_some(picked)
+}
+
+/// The swatch of a colour of one's own: that colour, or a wheel of all of them
+/// while none is picked. For where the picker is shown by other means than a
+/// menu of its own, as within a menu.
+pub fn custom_swatch(ui: &mut Ui, own: Option<Rgb>) -> Response {
+    let response = swatch_area(ui, SWATCH_SIZE, "Custom color", own.is_some());
     let center = response.rect.center();
     match own {
         Some(own) => {
@@ -73,14 +87,7 @@ pub fn own_swatch(ui: &mut Ui, name: &str, own: Option<Rgb>, shown: Color32) -> 
         None => paint_wheel(ui.painter(), center),
     }
     paint_swatch_edge(ui, SWATCH_RADIUS, &response, own.is_some());
-    let before = own.unwrap_or_else(|| shown.into());
-    let mut picked = before;
-    Popup::menu(&response)
-        .id(id)
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| show(ui, id, &mut picked));
-    response.on_hover_text("Custom color");
-    (picked != before).then_some(picked)
+    response.on_hover_text("Custom color")
 }
 
 fn swatch_area(ui: &mut Ui, size: f32, name: &str, is_chosen: bool) -> Response {

@@ -61,6 +61,9 @@ pub struct PlaylistSongs {
     pub songs: Vec<String>,
 }
 
+/// Of each artist's albums and of their singles, when looking for new releases.
+const NEWEST_OF_AN_ARTIST: usize = 3;
+const MOST_NEW_RELEASES: usize = 60;
 const PLAYBACK_SETTINGS: &str =
     "/playback-settings/spotify.playbacksettings.PlaybackSettingsService";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
@@ -303,6 +306,20 @@ impl Spotify {
         let uris = releases(&self.artist(artist).await?)?;
         let mut albums = self.albums(&uris).await?;
         Ok(uris.iter().filter_map(|uri| albums.remove(uri)).collect())
+    }
+
+    /// What these artists released last, newest first: albums, EPs and singles.
+    pub async fn new_releases(&self, artists: &[String]) -> Result<Vec<Album>> {
+        let artists: HashMap<String, metadata::Artist> =
+            self.details(artists, ExtensionKind::ARTIST_V4).await?;
+        let mut uris = Vec::new();
+        for artist in artists.values() {
+            uris.extend(newest_releases(artist)?);
+        }
+        uris.sort();
+        uris.dedup();
+        let albums = self.albums(&uris).await?;
+        Ok(newest_first(albums.into_values().collect()))
     }
 
     /// The popular ones first, then those of each release.
@@ -1156,6 +1173,30 @@ fn releases(artist: &metadata::Artist) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The first few albums and the first few singles: Spotify lists the newest
+/// first, so those that came out last are among them.
+fn newest_releases(artist: &metadata::Artist) -> Result<Vec<String>> {
+    let albums = artist.album_group.iter().take(NEWEST_OF_AN_ARTIST);
+    let singles = artist.single_group.iter().take(NEWEST_OF_AN_ARTIST);
+    albums
+        .chain(singles)
+        .filter_map(|group| group.album.first())
+        .map(|album| uri_of("album", album.gid()))
+        .collect()
+}
+
+/// Those without a day of release are left out, as they are old. Of the same
+/// day, in the order of their names.
+fn newest_first(mut albums: Vec<Album>) -> Vec<Album> {
+    albums.retain(|album| matches!(album.released, Some(ReleaseDate::Day(..))));
+    albums.sort_by(|one, other| {
+        let newer = other.released.cmp(&one.released);
+        newer.then_with(|| one.name.cmp(&other.name))
+    });
+    albums.truncate(MOST_NEW_RELEASES);
+    albums
+}
+
 /// A single is often on an album too, as another song to Spotify.
 fn each_recording(
     songs: impl Iterator<Item = (String, metadata::Track)>,
@@ -1332,6 +1373,84 @@ fn capitalized(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_releases_are_those_with_a_day_the_latest_first() {
+        let album = |name: &str, released: Option<ReleaseDate>| Album {
+            uri: format!("spotify:album:{name}"),
+            name: name.to_owned(),
+            released,
+            ..Album::default()
+        };
+        let day = |year, month, day| Some(ReleaseDate::Day(year, month, day));
+        let albums = vec![
+            album("old", day(1999, 12, 31)),
+            album("b today", day(2026, 12, 28)),
+            album("only a year", Some(ReleaseDate::Year(2027))),
+            album("last month", day(2026, 11, 30)),
+            album("only a month", Some(ReleaseDate::Month(2027, 1))),
+            album("a today", day(2026, 12, 28)),
+            album("undated", None),
+            album("this month", day(2026, 12, 1)),
+        ];
+        let names = |albums: Vec<Album>| -> Vec<String> {
+            albums.into_iter().map(|album| album.name).collect()
+        };
+        assert_eq!(
+            names(newest_first(albums)),
+            ["a today", "b today", "this month", "last month", "old"]
+        );
+        assert!(newest_first(Vec::new()).is_empty());
+
+        let many = (1..=28).flat_map(|date| (1..=12).map(move |month| (month, date)));
+        let many: Vec<Album> = many
+            .map(|(month, date)| album(&format!("{month}-{date}"), day(2026, month, date)))
+            .collect();
+        let newest = newest_first(many);
+        assert_eq!(newest.len(), MOST_NEW_RELEASES);
+        assert_eq!(newest[0].name, "12-28");
+        assert_eq!(newest[MOST_NEW_RELEASES - 1].name, "10-25");
+    }
+
+    #[test]
+    fn the_first_few_albums_and_singles_of_an_artist_are_looked_at() {
+        let group = |ids: &[u8]| {
+            let mut group = metadata::AlbumGroup::new();
+            for id in ids {
+                let mut album = metadata::Album::new();
+                album.set_gid(vec![*id; 16]);
+                group.album.push(album);
+            }
+            group
+        };
+        let uri = |id: u8| uri_of("album", &[id; 16]).unwrap();
+        let mut artist = metadata::Artist::new();
+        artist.album_group = vec![
+            group(&[1, 91]),
+            group(&[2]),
+            group(&[]),
+            group(&[4]),
+            group(&[5]),
+        ];
+        artist.single_group = vec![group(&[6]), group(&[7])];
+        assert_eq!(
+            newest_releases(&artist).unwrap(),
+            [uri(1), uri(2), uri(6), uri(7)],
+            "the first edition of each, and a group without one is skipped"
+        );
+        assert!(
+            newest_releases(&metadata::Artist::new())
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut odd = metadata::Album::new();
+        odd.set_gid(vec![1, 2, 3]);
+        let mut odd_group = metadata::AlbumGroup::new();
+        odd_group.album.push(odd);
+        artist.single_group.insert(0, odd_group);
+        assert!(newest_releases(&artist).is_err(), "not an id of Spotify");
+    }
 
     #[test]
     fn only_the_songs_of_a_page_are_taken_and_in_their_order() {

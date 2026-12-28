@@ -98,6 +98,11 @@ pub enum Request {
         after: Option<String>,
         is_asked_for: bool,
     },
+    /// What there is to show of these songs, which are only known by their
+    /// rating.
+    RatedSongs(Vec<String>),
+    /// What the followed artists released last.
+    NewReleases,
     /// The one Soloist streams in.
     Quality,
     SetQuality(Quality),
@@ -187,6 +192,9 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Crossfade(Crossfade),
     Quality(Quality),
+    RatedSongs(Vec<Track>),
+    /// Newest first.
+    NewReleases(Vec<Album>),
     /// Newest first. None when the releases tell nothing.
     WhatsNew(Vec<Notes>),
     Playback(Playback),
@@ -459,6 +467,17 @@ impl Library {
                 self.quality().await;
                 return;
             }
+            Request::RatedSongs(songs) => {
+                // Without them the modules show the songs that are known.
+                match self.spotify.tracks(songs).await {
+                    Ok(known) => {
+                        let known = known.into_values().collect();
+                        self.events.send(Event::RatedSongs(known));
+                    }
+                    Err(error) => log::warn!("rated songs: {error:#}"),
+                }
+                return;
+            }
             Request::WhatsNew {
                 after,
                 is_asked_for: false,
@@ -500,6 +519,7 @@ impl Library {
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
             Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
             Request::SetQuality(quality) => self.set_quality(*quality).await,
+            Request::NewReleases => self.new_releases().await,
             Request::WhatsNew { after, .. } => self.whats_new(after.as_deref()).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
@@ -629,6 +649,17 @@ impl Library {
             return Ok(Vec::new());
         };
         updates.notes(after, env!("CARGO_PKG_VERSION")).await
+    }
+
+    async fn new_releases(&self) -> Result<()> {
+        let albums = async {
+            let artists = self.spotify.followed_artists().await?;
+            self.spotify.new_releases(&artists).await
+        };
+        let failed = Failed("The new releases could not be read.");
+        self.events
+            .send(Event::NewReleases(albums.await.context(failed)?));
+        Ok(())
     }
 
     async fn quality(&self) {

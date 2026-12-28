@@ -114,7 +114,7 @@ impl App {
                 songs.into_iter().map(Item::Song).collect()
             }
             Kind::Artists => self.collection.artists().iter().map(Item::from).collect(),
-            Kind::Recents => Vec::new(),
+            Kind::Recents | Kind::Rated | Kind::NewReleases => Vec::new(),
         }
     }
 
@@ -225,7 +225,7 @@ impl App {
             Kind::Artists => found.artists.iter().map(Item::from).collect(),
             Kind::Playlists => found.playlists.iter().map(Item::from).collect(),
             Kind::Podcasts => found.shows.iter().map(Item::from).collect(),
-            Kind::Songs | Kind::Recents => Vec::new(),
+            Kind::Songs | Kind::Recents | Kind::Rated | Kind::NewReleases => Vec::new(),
         })
     }
 

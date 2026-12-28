@@ -68,7 +68,7 @@ use crate::{
     crossfade::Crossfade,
     discord::{self, Listening},
     folder_page, found,
-    home::{HOME, Home, Item, Kind, Recents},
+    home::{HOME, Home, Item, Kind, NEW_RELEASES, RATED, Rated, Recents},
     icons::{self, Icon},
     landing,
     liking::{self, Goal},
@@ -142,6 +142,12 @@ pub struct App {
     collection: Collection,
     home: Arc<Home>,
     recents: Arc<Recents>,
+    rated: Arc<Rated>,
+    /// The rated songs the worker was asked about since Riddim opened.
+    rated_asked: HashSet<String>,
+    /// What the followed artists released last, newest first.
+    new_releases: Arc<Vec<Item>>,
+    new_releases_asked: bool,
     home_page: HomePage,
     phantom: Phantom,
     /// Playlists that have shaken before Spotify has answered.
@@ -275,6 +281,10 @@ impl App {
             collection: Collection::new(store.clone())?,
             home: Arc::new(saved_home(&store)?),
             recents: Arc::new(Recents::read(|name| store.read(name))),
+            rated: Arc::new(Rated::new(store.read(RATED).unwrap_or_default())),
+            rated_asked: HashSet::new(),
+            new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
+            new_releases_asked: false,
             home_page: HomePage::default(),
             phantom: Phantom::default(),
             refused_early: HashSet::new(),
@@ -340,6 +350,8 @@ impl App {
         app.request(Request::Shows);
         app.request(Request::Crossfade);
         app.ask_whats_new();
+        app.arrange_rated();
+        app.ask_for_new_releases();
         if app.settings.opens_at_startup {
             // It may have been moved since.
             app.request(Request::OpenAtStartup(true));
@@ -386,6 +398,10 @@ impl App {
             collection: Collection::new(store.clone())?,
             home: Arc::new(saved_home(&store)?),
             recents: Arc::new(Recents::read(|name| store.read(name))),
+            rated: Arc::new(Rated::new(store.read(RATED).unwrap_or_default())),
+            rated_asked: HashSet::new(),
+            new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
+            new_releases_asked: false,
             home_page: HomePage::default(),
             phantom: Phantom::default(),
             refused_early: HashSet::new(),
@@ -669,6 +685,8 @@ impl App {
                 Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
                 Event::Quality(quality) => self.quality = Some(quality),
                 Event::WhatsNew(notes) => self.hear_whats_new(notes),
+                Event::RatedSongs(songs) => self.learn_rated(songs),
+                Event::NewReleases(albums) => self.hear_new_releases(&albums),
                 Event::Album(album) => {
                     self.opened_albums.insert(album.uri.clone(), album);
                 }
@@ -1079,6 +1097,8 @@ impl App {
     fn rate(&mut self, song: &str, rating: Option<Rating>) {
         self.ratings.rate(song, rating);
         self.save_ratings();
+        let known = self.tracks.iter().find(|track| track.uri == song);
+        self.learn_rated(known.cloned().into_iter().collect());
     }
 
     fn save_ratings(&mut self) {
@@ -4211,6 +4231,120 @@ mod tests {
     }
 
     #[test]
+    fn a_rated_module_shows_the_songs_of_its_rule_and_follows_the_ratings() {
+        let (store, mut window) = with_playlists("rated-module");
+        let (mut asked, events) = listen(&mut window.app);
+        let wanted = |asked: &mut UnboundedReceiver<Request>| {
+            std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
+                Request::RatedSongs(mut songs) => {
+                    songs.sort();
+                    Some(songs)
+                }
+                _ => None,
+            })
+        };
+        let stars = |half_stars| Some(Rating::from_half_stars(half_stars));
+        window.app.rate("l", stars(10));
+        window.app.rate("rated-a", stars(9));
+        window.app.rate("rated-b", stars(5));
+        assert_eq!(wanted(&mut asked), None, "no module shows them");
+
+        let mut home = Home::default();
+        let id = home.create(Kind::Rated);
+        window.app.home = Arc::new(home);
+        window.app.arrange_rated();
+        let unknown = Some(vec!["rated-a".to_owned(), "rated-b".to_owned()]);
+        assert_eq!(wanted(&mut asked), unknown, "the one on the page is known");
+        window.app.arrange_rated();
+        assert_eq!(wanted(&mut asked), None, "once");
+
+        window.app.open(Page::Home);
+        window.settle();
+        assert!(window.find("4 stars and up").is_some());
+        assert!(window.find("l").is_some());
+        assert_eq!(window.find("rated-a"), None, "not known yet");
+        let known = ["rated-a", "rated-b"].map(named).to_vec();
+        events.send(Event::RatedSongs(known)).unwrap();
+        window.settle();
+        assert!(window.find("rated-a").is_some());
+        assert_eq!(window.find("rated-b"), None, "it has too few stars");
+
+        open_module_menu(&mut window, id);
+        let stars = Id::unique(("module", id)).with("more").with("stars");
+        let stars = window.context.read_response(stars).unwrap().rect;
+        // The left half of the third star.
+        window.click(stars.left_center() + vec2(36.0, 0.0));
+        window.settle();
+        window.click(window.find("Only").unwrap());
+        window.settle();
+        let rule = window.app.home.modules[0].rule;
+        assert_eq!((rule.stars.stars(), rule.is_exact), (2.5, true));
+        assert!(window.find("2.5 stars").is_some(), "its name follows");
+        assert!(window.find("rated-b").is_some());
+        assert_eq!(window.find("rated-a"), None);
+
+        window.app.rate("rated-b", None);
+        window.settle();
+        assert_eq!(window.find("rated-b"), None);
+        assert!(window.find("No songs with these stars yet").is_some());
+        let saved: Vec<Track> = store.read(RATED).unwrap();
+        let mut saved: Vec<&str> = saved.iter().map(|song| song.uri.as_str()).collect();
+        saved.sort();
+        assert_eq!(
+            saved,
+            ["l", "rated-a", "rated-b"],
+            "until the next one is learned"
+        );
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_module_of_new_releases_is_filled_once_and_kept_for_the_next_start() {
+        let (store, mut window) = with_playlists("new-releases");
+        let (mut asked, events) = listen(&mut window.app);
+        let is_asked = |asked: &mut UnboundedReceiver<Request>| {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .any(|request| matches!(request, Request::NewReleases))
+        };
+        window.app.ask_for_new_releases();
+        assert!(!is_asked(&mut asked), "no module shows them");
+
+        window.app.open(Page::Home);
+        window.app.change_home(|home| {
+            home.create(Kind::NewReleases);
+        });
+        assert!(is_asked(&mut asked));
+        window.app.change_home(|home| {
+            home.create(Kind::NewReleases);
+        });
+        assert!(!is_asked(&mut asked), "once");
+        window.settle();
+        assert!(window.find("New releases").is_some());
+        let nothing = "Nothing new from the artists you follow";
+        assert!(window.find(nothing).is_some());
+
+        let album = |name: &str| Album {
+            uri: format!("spotify:album:{name}"),
+            name: name.to_owned(),
+            artists: format!("{name} band"),
+            ..Album::default()
+        };
+        let albums = vec![album("Newest LP"), album("Older EP")];
+        events.send(Event::NewReleases(albums)).unwrap();
+        window.settle();
+        assert_eq!(window.find(nothing), None);
+        let newest = window.find("Newest LP").unwrap();
+        let older = window.find("Older EP").unwrap();
+        assert!(newest.x < older.x, "in the order they came");
+        assert!(window.find("Newest LP band").is_some());
+
+        let again = Window::open(&store);
+        let kept: Vec<&str> = again.app.new_releases.iter().map(Item::name).collect();
+        assert_eq!(kept, ["Newest LP", "Older EP"], "shown at once next time");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn a_removed_module_is_put_back() {
         let (store, mut window) = with_modules("home-undo");
         let before = window.app.home.clone();
@@ -4426,7 +4560,7 @@ mod tests {
         window.click(window.find("Rows").unwrap());
         window.settle();
         assert_eq!(window.app.home.modules[0].look, home::Look::Rows);
-        window.click(window.find("Background").unwrap());
+        window.click(window.find("Background color").unwrap());
         window.settle();
         window.click(window.find("From covers").unwrap());
         window.settle();
@@ -4438,6 +4572,85 @@ mod tests {
         assert!(window.app.home.modules.is_empty());
         assert!(!egui::Popup::is_id_open(&window.context, menu));
         assert!(window.find("Undo").is_some());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_menu_of_a_module_stays_open_while_its_colour_is_picked() {
+        let (store, mut window) = with_playlists("module-colour");
+        let mut home = Home::default();
+        // So low that the menu has no room below once it has grown.
+        home.create(Kind::Playlists);
+        home.create(Kind::Playlists);
+        let id = home.create(Kind::Playlists);
+        window.app.home = Arc::new(home);
+        window.app.open(Page::Home);
+        window.settle();
+        window.scroll(-160.0);
+        let menu = Id::unique(("module", id)).with("more");
+        open_module_menu(&mut window, id);
+        window.click(window.find("Background color").unwrap());
+        window.settle();
+        for choice in ["Panel", "None", "From covers"] {
+            // The menu has moved by the time the button of the mouse is let go.
+            let place = window.find(choice).unwrap();
+            window.draw(vec![Input::PointerMoved(place)]);
+            window.press(place, true);
+            window.draw(Vec::new());
+            window.draw(Vec::new());
+            window.press(place, false);
+            window.settle();
+            let is_open = egui::Popup::is_id_open(&window.context, menu);
+            assert!(is_open, "after {choice}");
+        }
+        let background = |window: &Window| window.app.home.modules[2].background;
+        assert_eq!(background(&window), Some(home::Background::FromCovers));
+
+        // The swatch after the choices is for a colour of one's own, as under
+        // Options. Its picker makes the menu grow, which moves it.
+        let choices = window.find("From covers").unwrap();
+        let swatches = window.drawn(Vec2::splat(26.0)).into_iter();
+        let nearest = |swatch: &Rect| swatch.center().distance(choices) as i32;
+        let swatch = swatches.min_by_key(nearest).unwrap().center();
+        let hues = vec2(200.0, 14.0);
+        assert!(window.drawn(hues).is_empty(), "no picker yet");
+        window.draw(vec![Input::PointerMoved(swatch)]);
+        window.press(swatch, true);
+        window.draw(Vec::new());
+        window.draw(Vec::new());
+        window.press(swatch, false);
+        window.settle();
+        let first = background(&window);
+        assert!(matches!(first, Some(home::Background::Own(_))), "{first:?}");
+        let is_open = egui::Popup::is_id_open(&window.context, menu);
+        assert!(is_open, "after the swatch");
+
+        // The colour it starts with is grey, which has no hue to change.
+        let shades = window.drawn(vec2(200.0, 140.0))[0];
+        window.click(shades.right_top() + vec2(-4.0, 4.0));
+        window.settle();
+        let picked = background(&window);
+        assert!(matches!(picked, Some(home::Background::Own(_))));
+        assert_ne!(picked, first, "another colour");
+        assert!(egui::Popup::is_id_open(&window.context, menu));
+
+        window.click(window.find("Panel").unwrap());
+        window.settle();
+        assert!(
+            window.drawn(hues).is_empty(),
+            "the picker goes with its choice"
+        );
+        assert!(egui::Popup::is_id_open(&window.context, menu));
+        window.click(pos2(300.0, 20.0));
+        window.settle();
+        let is_open = egui::Popup::is_id_open(&window.context, menu);
+        assert!(!is_open, "a click beside it closes it");
+        open_module_menu(&mut window, id);
+        assert!(egui::Popup::is_id_open(&window.context, menu));
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.settle();
+        let is_open = egui::Popup::is_id_open(&window.context, menu);
+        assert!(!is_open, "and so does Escape");
         fs::remove_dir_all(store.root()).unwrap();
     }
 
