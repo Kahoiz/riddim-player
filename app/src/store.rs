@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
 #[derive(Clone)]
@@ -20,6 +20,7 @@ impl Store {
             fs::create_dir_all(&directory)
                 .with_context(|| format!("creating {}", directory.display()))?;
         }
+        keep_to_the_user(&root)?;
         Ok(Self { root })
     }
 
@@ -27,8 +28,11 @@ impl Store {
         &self.root
     }
 
-    pub fn cover_path(&self, id: &str) -> PathBuf {
-        self.root.join("covers").join(id)
+    /// Ids come from Spotify's answers, and one that is no plain name could
+    /// lead to a file elsewhere.
+    pub fn cover_path(&self, id: &str) -> Result<PathBuf> {
+        ensure!(is_plain_name(id), "{id:?} is no id of a cover");
+        Ok(self.root.join("covers").join(id))
     }
 
     /// The saved list, or `None` when there is none or it cannot be used.
@@ -60,14 +64,47 @@ impl Store {
         Ok(value)
     }
 
+    /// Whether anything is saved under `name`, readable or not.
+    pub fn has(&self, name: &str) -> bool {
+        self.list_path(name).exists()
+    }
+
     pub fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         write_whole(&self.list_path(name), &serde_json::to_vec(value)?)
     }
 
+    /// Whatever is no part of a plain name is replaced, so that an id from
+    /// Spotify's answers never leads to a file elsewhere.
     fn list_path(&self, name: &str) -> PathBuf {
         let id = name.rsplit(':').next().unwrap_or(name);
+        let id: String = id
+            .chars()
+            .map(|letter| if is_plain(letter) { letter } else { '_' })
+            .collect();
         self.root.join("lists").join(format!("{id}.json"))
     }
+}
+
+fn is_plain(letter: char) -> bool {
+    letter.is_ascii_alphanumeric() || letter == '-' || letter == '_'
+}
+
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(is_plain)
+}
+
+/// The folder has the sign-in to Spotify, which other users of the computer
+/// could read otherwise. Windows and macOS keep their folders to the user.
+#[cfg(unix)]
+fn keep_to_the_user(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("keeping {} to its user", root.display()))
+}
+
+#[cfg(not(unix))]
+fn keep_to_the_user(_: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Replaces the file in one step, so a crash never leaves half of it.
@@ -85,6 +122,43 @@ mod tests {
     fn store(name: &str) -> Store {
         let root = std::env::temp_dir().join(format!("riddim-{name}-{}", std::process::id()));
         Store::open(root).unwrap()
+    }
+
+    #[test]
+    fn a_name_from_spotify_never_leads_out_of_the_folder() {
+        let store = store("plain-names");
+        let lists = store.root().join("lists");
+        for name in [
+            "spotify:album:../../x",
+            "..",
+            "/etc/passwd",
+            "C:\\Users\\x",
+            "\\\\host\\share\\x",
+            "a/b",
+            "",
+            "東",
+        ] {
+            let path = store.list_path(name);
+            assert_eq!(path.parent(), Some(lists.as_path()), "{name}");
+            assert!(store.cover_path(name).is_err(), "{name}");
+        }
+        let cover = store.cover_path("ab67616d00004851387a").unwrap();
+        assert_eq!(cover.parent(), Some(store.root().join("covers").as_path()));
+        assert_eq!(
+            store.list_path("spotify:playlist:a-B_9"),
+            lists.join("a-B_9.json")
+        );
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_is_kept_to_its_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = store("private");
+        let mode = fs::metadata(store.root()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]

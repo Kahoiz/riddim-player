@@ -57,11 +57,26 @@ impl Finding {
     }
 }
 
-/// Every word is in one of the texts, in capitals or not.
+/// Every word is in one of the texts, in capitals or not. The words are in
+/// small letters already.
 fn fits(words: &[String], texts: [&str; 3]) -> bool {
-    let texts = texts.map(str::to_lowercase);
-    let is_there = |word: &String| texts.iter().any(|text| text.contains(word.as_str()));
+    let is_there = |word: &String| texts.iter().any(|text| has_word(text, word));
     words.iter().all(is_there)
+}
+
+/// This runs for every song of the page on every frame, and most texts have
+/// only plain letters, which are compared where they are. The others are
+/// copied in small letters first.
+fn has_word(text: &str, word: &str) -> bool {
+    if !text.is_ascii() {
+        return text.to_lowercase().contains(word);
+    }
+    let word = word.as_bytes();
+    word.is_empty()
+        || text
+            .as_bytes()
+            .windows(word.len())
+            .any(|part| part.eq_ignore_ascii_case(word))
 }
 
 /// What is looked through in a song, which depends on the page it is on.
@@ -205,6 +220,27 @@ mod tests {
             ..Finding::default()
         };
         fits(&finding.words_for(list), texts_of(list, song))
+    }
+
+    #[test]
+    fn a_word_is_found_in_capitals_or_not_in_any_letters() {
+        for (text, word, is_there) in [
+            ("Feather", "feat", true),
+            ("FEATHER", "ther", true),
+            ("Feather", "", true),
+            ("", "a", false),
+            ("", "", true),
+            ("Fe", "feather", false),
+            ("Feather", "æ", false),
+            ("Ærø Sommer", "ærø", true),
+            ("ÆRØ SOMMER", "sommer", true),
+            ("東京 Nights", "nights", true),
+            ("東京 Nights", "東京", true),
+            ("Nights", "東京", false),
+            ("a.b*c", ".b*", true),
+        ] {
+            assert_eq!(has_word(text, word), is_there, "{word:?} in {text:?}");
+        }
     }
 
     #[test]

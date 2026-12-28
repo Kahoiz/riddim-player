@@ -21,7 +21,7 @@ use crate::{
     media_keys::MediaKeys,
     model::{Links, List, Track},
     queue::{Action, Options, Queue, Queued, Repeat, SavedQueue},
-    soloist::{self, DEVICE_NAME, Expired, KeyMissing, Soloist, Wanted},
+    soloist::{self, Expired, KeyMissing, Soloist, Wanted},
     spotify::is_episode,
     store::Store,
     tone::Tone,
@@ -31,8 +31,11 @@ use crate::{
 /// What played when the app was last open.
 const LAST_PLAYED: &str = "last-played";
 const LAST_PLAYED_LIST: &str = "last-played-list";
-/// Before the longest crossfade begins.
-const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(15);
+/// Before the longest crossfade begins, and before the record has to change for
+/// it: only with the next song does Soloist tell whether the two overlap.
+pub const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(18);
+/// The shortest crossfade. Less is a difference in how lengths are rounded.
+const SHORTEST_OVERLAP: Duration = Duration::from_secs(1);
 const HAND_OVER_CHECK: Duration = Duration::from_millis(500);
 /// How much of a long list is shown as coming up.
 const UPCOMING: usize = 50;
@@ -104,12 +107,14 @@ pub struct Clock {
     pub playing: bool,
     pub position: Duration,
     pub at: Instant,
+    /// How much faster than time the position moves, as podcasts can.
+    pub speed: f32,
 }
 
 impl Clock {
     pub fn now(&self) -> Duration {
         if self.playing {
-            self.position + self.at.elapsed()
+            self.position + self.at.elapsed().mul_f32(self.speed)
         } else {
             self.position
         }
@@ -128,6 +133,10 @@ pub struct Playback {
     pub is_here: bool,
     /// Of the sound, unless Soloist does not know it.
     pub quality: Option<String>,
+    /// How long the end of the song plays together with the next one. `None`
+    /// until Soloist tells, which it does not for songs that go on without a
+    /// gap, as on albums that are mixed that way.
+    pub overlap: Option<Duration>,
 }
 
 impl Playback {
@@ -231,6 +240,14 @@ pub async fn run(
                     (kept, stopped) = player.leave().await;
                     stopped.map(|()| End::Restart)
                 } else {
+                    // Soloist is gone, and nothing plays any more.
+                    if result.is_err()
+                        && let Some(mut shown) = player.shown.clone()
+                        && shown.clock.playing
+                    {
+                        shown.clock = stopped_at(shown.clock.now());
+                        events.send(Event::Playback(shown));
+                    }
                     let queued = player.queue.queued().cloned().collect();
                     kept.queue = Queue::with_queued(player.queue.options(), queued);
                     result
@@ -378,6 +395,7 @@ impl Kept {
                 volume: last_time.volume.unwrap_or(100),
                 is_here: true,
                 quality: None,
+                overlap: None,
             }),
             queue,
             list,
@@ -706,6 +724,23 @@ impl<'a> Player<'a> {
     }
 
     fn tell_up_next(&mut self) {
+        // On every turn of the loop, so nothing is copied to find out that
+        // nothing changed.
+        let songs = &self.songs;
+        let upcoming = self.queue.rest_of_list().take(UPCOMING);
+        let mut upcoming = upcoming.filter_map(|(place, index)| Some((place, songs.get(index)?)));
+        let is_told = self.up_next_told.as_ref().is_some_and(|told| {
+            told.source == self.list
+                && told.queued.iter().eq(self.queue.queued())
+                && told
+                    .list
+                    .iter()
+                    .all(|told| upcoming.next() == Some((told.place, &told.song)))
+                && upcoming.next().is_none()
+        });
+        if is_told {
+            return;
+        }
         let list = self
             .queue
             .rest_of_list()
@@ -722,10 +757,8 @@ impl<'a> Player<'a> {
             list,
             source,
         };
-        if self.up_next_told.as_ref() != Some(&up_next) {
-            self.events.send(Event::UpNext(up_next.clone()));
-            self.up_next_told = Some(up_next);
-        }
+        self.events.send(Event::UpNext(up_next.clone()));
+        self.up_next_told = Some(up_next);
     }
 
     async fn act(&mut self, action: Option<Action>) -> Result<()> {
@@ -770,7 +803,7 @@ impl<'a> Player<'a> {
         let was_asked = std::mem::take(&mut self.asks_for_queue);
         if !was_asked {
             // An empty queue can also mean that its last song is about to play.
-            return Ok(());
+            return self.ask_for_overlap().await;
         }
         let Some(first) = self.waiting_in_soloist.first() else {
             self.queue.nothing_is_left_over();
@@ -840,7 +873,8 @@ impl<'a> Player<'a> {
     async fn hear_sign_in(&mut self, event: &Value) -> Result<()> {
         let signed_in = event["logged_in"] == true;
         self.events.send(Event::PlayerProblem((!signed_in).then(|| {
-            format!("In Spotify, open the device list and choose \"{DEVICE_NAME}\" once.")
+            let name = soloist::device_name();
+            format!("In Spotify, open the device list and choose \"{name}\" once.")
         })));
         if signed_in && self.left.is_some_and(|left| left.playing) {
             self.go_on().await?;
@@ -884,9 +918,11 @@ impl<'a> Player<'a> {
         if let Some(uri) = self.queue.current() {
             uri.clone_into(&mut track.uri);
         }
+        let plays_for = Duration::from_millis(track.duration_ms);
         if let Some(known) = song(&self.queue, &self.songs, &track.uri) {
             track = known.as_played(track);
         }
+        let overlap = overlap(&track, plays_for);
         let repeats = state["options"]["repeat"] == "track";
         let is_told = self.repeat_told_for.as_ref() == Some(&track.uri);
         if self.active
@@ -910,8 +946,19 @@ impl<'a> Player<'a> {
             volume: volume(state),
             is_here: self.active,
             quality: quality(&state["audio_quality"]),
+            overlap,
         });
         Ok(())
+    }
+
+    /// Soloist decides whether two songs overlap once it has the next one, and
+    /// tells by the length of the one that plays, but only when it is asked.
+    async fn ask_for_overlap(&mut self) -> Result<()> {
+        let is_unknown = self.shown.as_ref().is_some_and(|it| it.overlap.is_none());
+        if !self.active || !is_unknown || self.waiting_in_soloist.is_empty() {
+            return Ok(());
+        }
+        self.soloist.send(json!({"command": "get_state"})).await
     }
 
     fn is_unexpected(&self, reported: &Track) -> bool {
@@ -954,7 +1001,7 @@ impl<'a> Player<'a> {
             self.notice_start_over(&shown.clock);
             self.show(shown);
         }
-        Ok(())
+        self.ask_for_overlap().await
     }
 
     /// Soloist reports the same song twice in a row only with its position.
@@ -982,6 +1029,7 @@ impl<'a> Player<'a> {
                 playing: true,
                 position,
                 at: Instant::now(),
+                speed: shown.clock.speed,
             };
             self.queue.started_over();
             self.show(shown);
@@ -1044,15 +1092,23 @@ fn unix_ms() -> Result<u64> {
 
 fn clock(position: &Value, playing: bool, now_ms: u64) -> Clock {
     let measured_at = position["timestamp_ms"].as_u64().unwrap_or(now_ms);
-    let since = if playing {
-        now_ms.saturating_sub(measured_at)
+    // Soloist tells 0 for a song that stands still, which `playing` tells already.
+    let told = position["speed"].as_f64().unwrap_or(1.0) as f32;
+    let speed = if told.is_finite() && told > 0.0 {
+        told
     } else {
-        0
+        1.0
+    };
+    let since = if playing {
+        Duration::from_millis(now_ms.saturating_sub(measured_at)).mul_f32(speed)
+    } else {
+        Duration::ZERO
     };
     Clock {
         playing,
-        position: Duration::from_millis(position["position_ms"].as_u64().unwrap_or(0) + since),
+        position: Duration::from_millis(position["position_ms"].as_u64().unwrap_or(0)) + since,
         at: Instant::now(),
+        speed,
     }
 }
 
@@ -1061,7 +1117,19 @@ fn stopped_at(position: Duration) -> Clock {
         playing: false,
         position,
         at: Instant::now(),
+        speed: 1.0,
     }
+}
+
+/// Soloist leaves what overlaps the next song out of the length it tells.
+fn overlap(song: &Track, plays_for: Duration) -> Option<Duration> {
+    if is_episode(&song.uri) || plays_for.is_zero() {
+        return None;
+    }
+    let whole = Duration::from_millis(song.duration_ms);
+    whole
+        .checked_sub(plays_for)
+        .filter(|overlap| *overlap >= SHORTEST_OVERLAP)
 }
 
 fn quality(reported: &Value) -> Option<String> {
@@ -1143,6 +1211,32 @@ mod tests {
     fn a_playing_position_counts_the_time_since_it_was_measured() {
         assert_eq!(position_at(5400, true), Duration::from_millis(1400));
         assert_eq!(position_at(5400, false), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_podcast_that_plays_faster_is_further_than_the_time_since() {
+        let at_speed = |speed: Value| {
+            let position = json!({"position_ms": 1000, "timestamp_ms": 5000, "speed": speed});
+            clock(&position, true, 5400)
+        };
+        let fast = at_speed(json!(1.5));
+        assert_eq!(fast.position, Duration::from_millis(1600));
+        assert_eq!(fast.speed, 1.5);
+        let later = Clock {
+            at: fast.at - Duration::from_secs(2),
+            ..fast
+        };
+        assert!(
+            later.now() >= Duration::from_millis(4600),
+            "and goes on faster"
+        );
+        assert!(later.now() < Duration::from_millis(4700));
+        // What cannot be a speed counts as the usual one.
+        for odd in [json!(0.0), json!(-2.0), json!(null), json!("fast")] {
+            let clock = at_speed(odd);
+            assert_eq!(clock.speed, 1.0);
+            assert_eq!(clock.position, Duration::from_millis(1400));
+        }
     }
 
     #[test]
@@ -1330,17 +1424,39 @@ mod restart_tests {
     }
 
     impl Connection {
-        /// Answers what is in the queue on the way.
+        /// Answers what is in the queue on the way, and leaves a question about
+        /// the state unanswered.
         async fn command(&mut self) -> Value {
             loop {
-                let message = timeout(LONGEST_WAIT, self.socket.next()).await;
-                let message = message.expect("no command came").unwrap().unwrap();
-                let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-                if command["command"] != "get_queue" {
-                    return command;
+                let command = self.next_command().await;
+                match command["command"].as_str() {
+                    Some("get_queue") => self.tell_queue().await,
+                    Some("get_state") => {}
+                    _ => return command,
                 }
-                self.tell_queue().await;
             }
+        }
+
+        async fn next_command(&mut self) -> Value {
+            let message = timeout(LONGEST_WAIT, self.socket.next()).await;
+            let message = message.expect("no command came").unwrap().unwrap();
+            serde_json::from_str(message.to_text().unwrap()).unwrap()
+        }
+
+        /// Tells how long the song plays before the next one begins.
+        async fn plays_for(&mut self, song: &str, position_ms: u64, duration_ms: u64) {
+            self.say(json!({
+                "type": "playback_state",
+                "status": "playing",
+                "is_active": true,
+                "volume": 65,
+                "item": {
+                    "uri": song,
+                    "decorations": {"playback": {"duration_ms": duration_ms}},
+                },
+                "position": {"position_ms": position_ms},
+            }))
+            .await;
         }
 
         async fn tell_queue(&mut self) {
@@ -1858,6 +1974,82 @@ mod restart_tests {
         );
         close(commands, &events).await;
         fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    /// The overlap of the next playback that is shown at `seconds`.
+    async fn overlap_shown_at(events: &Receiver<Event>, seconds: u64) -> Option<Duration> {
+        let shown = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::Playback(playback)) if playback.clock.now().as_secs() == seconds => {
+                        return playback.overlap;
+                    }
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, shown).await.expect("it is not shown")
+    }
+
+    #[tokio::test]
+    async fn soloist_is_asked_whether_the_next_song_overlaps_once_it_has_it() {
+        let stand_in = StandIn::new("overlap").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        play(&commands);
+        soloist.expect_play("b").await;
+        soloist.plays_for("b", 150_000, 200_000).await;
+        assert_eq!(overlap_shown_at(&events, 150).await, None);
+        soloist.plays_for("b", 190_000, 200_000).await;
+        assert_eq!(soloist.command().await["uri"], "c", "handed over");
+        soloist.queue = vec!["c"];
+        soloist.tell_queue().await;
+        assert_eq!(soloist.next_command().await["command"], "get_state");
+
+        // The two go on without a gap, as on an album that is mixed that way.
+        soloist.plays_for("b", 191_000, 200_000).await;
+        assert_eq!(overlap_shown_at(&events, 191).await, None);
+        soloist
+            .say(json!({"type": "position_sync", "position": {"position_ms": 192_000}}))
+            .await;
+        let asked_again = soloist.next_command().await;
+        assert_eq!(asked_again["command"], "get_state", "it may tell later");
+
+        soloist.plays_for("b", 193_000, 195_000).await;
+        let five_seconds = Some(Duration::from_secs(5));
+        assert_eq!(overlap_shown_at(&events, 193).await, five_seconds);
+        soloist
+            .say(json!({"type": "position_sync", "position": {"position_ms": 194_000}}))
+            .await;
+        assert_eq!(overlap_shown_at(&events, 194).await, five_seconds, "kept");
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        let next = soloist.next_command().await;
+        assert_eq!(next["command"], "set_volume", "it is not asked again");
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[test]
+    fn a_song_overlaps_the_next_by_what_soloist_leaves_out_of_its_length() {
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            duration_ms: 281_693,
+            ..Track::default()
+        };
+        let overlap = |uri: &str, plays_for_ms: u64| {
+            overlap(&song(uri), Duration::from_millis(plays_for_ms)).map(|it| it.as_millis())
+        };
+        assert_eq!(overlap("spotify:track:a", 276_693), Some(5000));
+        assert_eq!(overlap("spotify:track:a", 269_693), Some(12_000));
+        assert_eq!(overlap("spotify:track:a", 280_693), Some(1000));
+        assert_eq!(overlap("spotify:track:a", 281_693), None, "without a gap");
+        assert_eq!(overlap("spotify:track:a", 281_200), None, "rounded");
+        assert_eq!(overlap("spotify:track:a", 290_000), None, "longer");
+        assert_eq!(overlap("spotify:track:a", u64::MAX), None);
+        assert_eq!(overlap("spotify:track:a", 0), None, "Soloist does not know");
+        assert_eq!(overlap("spotify:episode:a", 276_693), None, "adverts");
     }
 
     /// Plays "b" until "c" waits in Soloist's queue.

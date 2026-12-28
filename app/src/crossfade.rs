@@ -1,8 +1,6 @@
 //! How long a song overlaps the next. Spotify keeps it with the account, where
 //! Soloist and Spotify's own apps read it.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use prost::Message;
 
@@ -30,8 +28,9 @@ impl Crossfade {
         self.0 >= LONG
     }
 
-    pub fn duration(self) -> Duration {
-        Duration::from_secs(self.0.into())
+    #[cfg(test)]
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.0.into())
     }
 
     pub fn name(self) -> String {

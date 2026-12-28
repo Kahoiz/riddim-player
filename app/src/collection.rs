@@ -2,6 +2,7 @@
 //! The sidebar and the folder page show it and report clicks back.
 
 use std::{
+    collections::HashSet,
     f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
@@ -120,8 +121,21 @@ pub struct NewPlaylist {
 /// A song on its way to a playlist, the liked songs or the queue.
 pub struct DraggedSong {
     pub song: Track,
+    /// Every song that is dragged, in the order they are shown, when several
+    /// were picked.
+    pub picked: Vec<Track>,
     /// Its id, when it is dragged out of the queue.
     pub queued: Option<u64>,
+}
+
+impl DraggedSong {
+    pub fn songs(&self) -> Vec<Track> {
+        if self.picked.is_empty() {
+            vec![self.song.clone()]
+        } else {
+            self.picked.clone()
+        }
+    }
 }
 
 /// A folder on its way to another place among the folders.
@@ -365,15 +379,31 @@ impl Collection {
 
     /// The playlists that are in no folder.
     pub fn loose(&self) -> Vec<&Playlist> {
+        // Asked on every frame: each playlist is looked up once, and not in
+        // every folder.
+        let held: HashSet<&str> = self
+            .folders
+            .iter()
+            .flat_map(|folder| folder.items.iter().map(String::as_str))
+            .collect();
         self.playlists
             .iter()
-            .filter(|playlist| self.folders.holding(&playlist.uri).is_none())
+            .filter(|playlist| !held.contains(playlist.uri.as_str()))
             .collect()
     }
 
     /// Several are picked, and this is one of them.
     pub fn is_among_picked(&self, uri: &str) -> bool {
         self.selection.len() > 1 && self.selection.contains(uri)
+    }
+
+    pub fn has_several_picked(&self) -> bool {
+        self.selection.len() > 1
+    }
+
+    /// When songs are picked instead: only one kind is picked at a time.
+    pub fn drop_picked(&mut self) {
+        self.selection.clear();
     }
 
     pub fn obey(&mut self, click: Click) -> Result<Option<Opened>> {
@@ -652,7 +682,8 @@ impl Collection {
             return Some(Load::Items(playlists.map(Item::from).collect()));
         }
         if let Some(dragged) = DragAndDrop::payload::<DraggedSong>(context) {
-            return Some(Load::Items(vec![Item::Song(dragged.song.clone())]));
+            let songs = dragged.songs().into_iter().map(Item::Song);
+            return Some(Load::Items(songs.collect()));
         }
         let folder = DragAndDrop::payload::<DraggedFolder>(context)?;
         Some(Load::Folder(folder.name.clone()))
@@ -824,15 +855,20 @@ pub fn held_beside<T: Send + Sync + 'static>(ui: &Ui, area: Rect) -> Option<(Arc
     Some((dragged, side))
 }
 
-/// The song being dropped on `response`. Playlists take no episodes.
-pub fn dropped_song(ui: &Ui, response: &Response) -> Option<Track> {
+/// The songs being dropped on `response`. Playlists take no episodes.
+pub fn dropped_songs(ui: &Ui, response: &Response) -> Option<Vec<Track>> {
+    let songs = |dragged: &DraggedSong| -> Vec<Track> {
+        let mut songs = dragged.songs();
+        songs.retain(|song| !is_episode(&song.uri));
+        songs
+    };
     let held = response.dnd_hover_payload::<DraggedSong>()?;
-    if is_episode(&held.song.uri) {
+    if songs(&held).is_empty() {
         return None;
     }
     paint_drop_target(ui, response.rect);
     let dragged = response.dnd_release_payload::<DraggedSong>()?;
-    Some(dragged.song.clone())
+    Some(songs(&dragged))
 }
 
 pub fn paint_drop_target(ui: &Ui, area: Rect) {

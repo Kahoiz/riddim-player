@@ -306,10 +306,12 @@ mod tests {
                 playing: true,
                 position: Duration::from_secs(position),
                 at: Instant::now(),
+                speed: 1.0,
             },
             volume: 50,
             is_here: true,
             quality: None,
+            overlap: None,
         }
     }
 

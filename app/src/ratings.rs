@@ -13,8 +13,47 @@ use crate::model::Track;
 pub const STARS: u8 = 5;
 
 /// Counted in half stars, from 1 to 10.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Rating(u8);
+
+/// Which rated songs belong together, as those of four stars and more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rule {
+    pub stars: Rating,
+    /// Not those with more stars.
+    pub is_exact: bool,
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Self {
+            stars: Rating(2 * STARS - 2),
+            is_exact: false,
+        }
+    }
+}
+
+impl Rule {
+    pub fn takes(self, rating: Rating) -> bool {
+        if self.is_exact {
+            rating == self.stars
+        } else {
+            rating >= self.stars
+        }
+    }
+
+    /// Such as "4.5 stars and up".
+    pub fn name(self) -> String {
+        let stars = self.stars.stars();
+        let counted = if stars == 1.0 { "star" } else { "stars" };
+        let highest = self.stars.0 == 2 * STARS;
+        if self.is_exact || highest {
+            format!("{stars} {counted}")
+        } else {
+            format!("{stars} {counted} and up")
+        }
+    }
+}
 
 impl Rating {
     /// The nearest rating there is.
@@ -46,6 +85,22 @@ impl Ratings {
             Some(rating) => self.songs.insert(song.to_owned(), rating),
             None => self.songs.remove(song),
         };
+    }
+
+    pub fn rated(&self) -> impl Iterator<Item = &str> {
+        self.songs.keys().map(String::as_str)
+    }
+
+    /// The songs `rule` takes, the best first.
+    pub fn songs_by(&self, rule: Rule) -> Vec<&str> {
+        let mut songs: Vec<(&str, Rating)> = self
+            .songs
+            .iter()
+            .filter(|(_, rating)| rule.takes(**rating))
+            .map(|(song, rating)| (song.as_str(), *rating))
+            .collect();
+        songs.sort_by_key(|(_, rating)| Reverse(*rating));
+        songs.into_iter().map(|(song, _)| song).collect()
     }
 
     pub fn sorts(&self, list: &str) -> bool {
@@ -92,6 +147,44 @@ mod tests {
     fn ratings_stay_between_half_a_star_and_five() {
         assert_eq!(Rating::from_half_stars(0).stars(), 0.5);
         assert_eq!(Rating::from_half_stars(200).stars(), 5.0);
+    }
+
+    #[test]
+    fn a_rule_takes_the_songs_with_its_stars_or_more_the_best_first() {
+        let mut ratings = Ratings::default();
+        for (song, half_stars) in [("d", 8), ("a", 1), ("c", 10), ("b", 8), ("e", 9)] {
+            ratings.rate(song, Some(Rating::from_half_stars(half_stars)));
+        }
+        let rule = |half_stars, is_exact| Rule {
+            stars: Rating::from_half_stars(half_stars),
+            is_exact,
+        };
+        assert_eq!(ratings.songs_by(Rule::default()), ["c", "e", "b", "d"]);
+        assert_eq!(ratings.songs_by(rule(8, true)), ["b", "d"]);
+        assert_eq!(ratings.songs_by(rule(10, false)), ["c"]);
+        assert_eq!(ratings.songs_by(rule(1, false)).len(), 5);
+        assert_eq!(ratings.songs_by(rule(1, true)), ["a"]);
+        assert!(ratings.songs_by(rule(6, true)).is_empty());
+        assert!(Ratings::default().songs_by(Rule::default()).is_empty());
+
+        ratings.rate("c", None);
+        assert_eq!(ratings.songs_by(rule(9, false)), ["e"], "it follows");
+        let rated: Vec<&str> = ratings.rated().collect();
+        assert_eq!(rated, ["a", "b", "d", "e"]);
+    }
+
+    #[test]
+    fn a_rule_is_named_by_its_stars() {
+        let name = |half_stars, is_exact| {
+            let stars = Rating::from_half_stars(half_stars);
+            Rule { stars, is_exact }.name()
+        };
+        assert_eq!(Rule::default().name(), "4 stars and up");
+        assert_eq!(name(9, false), "4.5 stars and up");
+        assert_eq!(name(9, true), "4.5 stars");
+        assert_eq!(name(10, false), "5 stars", "there are no more");
+        assert_eq!(name(2, true), "1 star");
+        assert_eq!(name(1, false), "0.5 stars and up");
     }
 
     #[test]

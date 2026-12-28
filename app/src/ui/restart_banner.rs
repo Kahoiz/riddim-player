@@ -45,6 +45,12 @@ impl Restart {
     }
 }
 
+impl Restart {
+    pub(super) fn is_wanted(&self) -> bool {
+        self.is_wanted
+    }
+}
+
 impl App {
     /// Slides in over the top of the page, and moves nothing.
     pub(super) fn restart_banner(&mut self, context: &Context) {
@@ -109,7 +115,13 @@ impl App {
         if !self.restart.is_wanted {
             return;
         }
-        let started = self.program().and_then(|it| Command::new(it).spawn());
+        let started = self.program().and_then(|it| {
+            let mut program = Command::new(it);
+            // This one is still there when the next one starts.
+            #[cfg(windows)]
+            program.env(crate::instance::TAKES_OVER, "1");
+            program.spawn()
+        });
         if let Err(error) = started {
             log::error!("starting Riddim again: {error}");
         }
@@ -123,7 +135,7 @@ impl App {
     }
 }
 
-fn readable_on(color: Color32) -> Color32 {
+pub(super) fn readable_on(color: Color32) -> Color32 {
     if color.intensity() > 0.5 {
         Color32::BLACK
     } else {

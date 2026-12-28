@@ -40,6 +40,10 @@ pub struct Settings {
     pub shows_pickup: bool,
     /// While songs overlap for long enough.
     pub changes_record: bool,
+    /// Closing the window hides it, and Riddim plays on in the tray.
+    pub closes_to_tray: bool,
+    /// Scratches on the records of songs that were played a lot.
+    pub shows_wear: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
     /// second click.
     pub double_click_plays_lists: bool,
@@ -75,6 +79,8 @@ impl Default for Settings {
             random_vinyl: false,
             shows_pickup: false,
             changes_record: false,
+            shows_wear: false,
+            closes_to_tray: false,
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,
@@ -107,7 +113,13 @@ fn place_or_switch<'de, D: Deserializer<'de>>(saved: D) -> Result<Place, D::Erro
 
 impl Settings {
     pub fn saved_in(store: &Store) -> Self {
-        store.read(NAME).unwrap_or_else(|| Self {
+        // A file that cannot be read is set aside, and not overwritten by
+        // the next choice.
+        let saved = store.read_own(NAME).unwrap_or_else(|error| {
+            log::error!("settings: {error:#}");
+            None
+        });
+        saved.unwrap_or_else(|| Self {
             theme: store.read(THEME).unwrap_or_default(),
             ..Self::default()
         })
@@ -126,6 +138,21 @@ mod tests {
 
     use super::*;
     use crate::vinyl::VinylColor;
+
+    #[test]
+    fn settings_that_cannot_be_read_are_set_aside_and_not_overwritten() {
+        let root = std::env::temp_dir().join(format!("riddim-damaged-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        for damaged in ["", "{\"theme\": 12", "[1, 2]", "{\"size\": \"large\"}"] {
+            let file = root.join("lists").join(format!("{NAME}.json"));
+            fs::write(&file, damaged).unwrap();
+            assert_eq!(Settings::saved_in(&store), Settings::default(), "{damaged}");
+            assert!(!file.exists(), "{damaged}");
+            let aside = fs::read_to_string(file.with_extension("damaged")).unwrap();
+            assert_eq!(aside, damaged);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_theme_chosen_before_there_were_other_settings_is_kept() {

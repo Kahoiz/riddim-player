@@ -8,6 +8,7 @@ mod collection;
 mod color_picker;
 mod covers;
 mod crossfade;
+mod devices;
 mod discord;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
@@ -20,10 +21,13 @@ mod found;
 mod home;
 mod icons;
 mod installation;
+#[cfg(windows)]
+mod instance;
 mod landing;
 mod liking;
 mod links;
 mod lyrics;
+mod mark;
 mod media_keys;
 #[cfg(windows)]
 mod memory;
@@ -34,6 +38,7 @@ mod pictures;
 mod play_button;
 mod playback_settings;
 mod player;
+mod plays;
 #[cfg_attr(unix, path = "process_group_unix.rs")]
 mod process_group;
 mod quality;
@@ -51,6 +56,7 @@ mod smoothness;
 mod soloist;
 mod song_cache;
 mod sound;
+mod speed;
 mod spotify;
 mod stars;
 mod store;
@@ -60,10 +66,13 @@ mod taskbar;
 mod themes;
 mod tone;
 mod tone_graph;
+#[cfg(windows)]
+mod tray;
 mod ui;
 mod unfolding;
 mod updates;
 mod vinyl;
+mod whats_new;
 mod wheel;
 mod widgets;
 mod window_size;
@@ -72,7 +81,7 @@ mod worker;
 use std::{env, fs::File, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
-use eframe::{egui::ViewportBuilder, icon_data::from_png_bytes};
+use eframe::egui::ViewportBuilder;
 
 use crate::{
     store::Store,
@@ -82,6 +91,11 @@ use crate::{
 
 fn main() -> Result<()> {
     let started = Instant::now();
+    // Before anything of the Riddim that runs is touched, such as its log.
+    #[cfg(windows)]
+    let Some(first) = instance::claim()? else {
+        return Ok(());
+    };
     let store = Store::open(data_directory()?)?;
     let log = File::create(store.root().join("riddim.log")).context("creating the log")?;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,riddim=info"))
@@ -100,7 +114,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: replace_title_bar(ViewportBuilder::default())
             .with_title("Riddim")
-            .with_icon(from_png_bytes(include_bytes!("../assets/riddim.png"))?)
+            .with_icon(mark::icon_of_program())
             .with_inner_size(window.size())
             .with_maximized(window.is_maximized)
             .with_min_inner_size(SMALLEST_WINDOW),
@@ -109,7 +123,14 @@ fn main() -> Result<()> {
     eframe::run_native(
         "riddim",
         options,
-        Box::new(move |creation| Ok(Box::new(App::new(creation, store, started)?))),
+        Box::new(move |creation| {
+            #[cfg(windows)]
+            {
+                let woken = creation.egui_ctx.clone();
+                first.listen(move || woken.request_repaint());
+            }
+            Ok(Box::new(App::new(creation, store, started)?))
+        }),
     )
     .map_err(|error| anyhow::anyhow!("opening the window: {error}"))
 }

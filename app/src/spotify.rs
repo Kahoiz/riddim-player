@@ -61,6 +61,11 @@ pub struct PlaylistSongs {
     pub songs: Vec<String>,
 }
 
+/// Of each artist's albums and of their singles, when looking for new releases.
+const NEWEST_OF_AN_ARTIST: usize = 3;
+const MOST_NEW_RELEASES: usize = 60;
+mod connect;
+
 const PLAYBACK_SETTINGS: &str =
     "/playback-settings/spotify.playbacksettings.PlaybackSettingsService";
 const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
@@ -128,6 +133,7 @@ struct WriteRequest {
 pub struct Spotify {
     cache: Cache,
     session: Mutex<Option<Session>>,
+    connection: connect::Connection,
 }
 
 impl Spotify {
@@ -136,6 +142,7 @@ impl Spotify {
         Ok(Self {
             cache,
             session: Mutex::new(None),
+            connection: connect::Connection::default(),
         })
     }
 
@@ -305,6 +312,20 @@ impl Spotify {
         Ok(uris.iter().filter_map(|uri| albums.remove(uri)).collect())
     }
 
+    /// What these artists released last, newest first: albums, EPs and singles.
+    pub async fn new_releases(&self, artists: &[String]) -> Result<Vec<Album>> {
+        let artists: HashMap<String, metadata::Artist> =
+            self.details(artists, ExtensionKind::ARTIST_V4).await?;
+        let mut uris = Vec::new();
+        for artist in artists.values() {
+            uris.extend(newest_releases(artist)?);
+        }
+        uris.sort();
+        uris.dedup();
+        let albums = self.albums(&uris).await?;
+        Ok(newest_first(albums.into_values().collect()))
+    }
+
     /// The popular ones first, then those of each release.
     pub async fn songs_by(&self, artist: &str) -> Result<Vec<Track>> {
         let artist = self.artist(artist).await?;
@@ -417,6 +438,31 @@ impl Spotify {
     }
 
     /// Of the device Spotify knows by `device_id`.
+    /// `this` is Riddim's own player, if it has one that Spotify knows.
+    pub async fn devices(&self, this: Option<&str>) -> Result<Vec<crate::devices::Device>> {
+        connect::devices(&self.session().await?, &self.connection, this).await
+    }
+
+    pub async fn play_on(&self, device: &str) -> Result<()> {
+        connect::play_on(&self.session().await?, device).await
+    }
+
+    /// Of podcasts.
+    pub async fn speed(&self) -> Result<f32> {
+        let session = self.session().await?;
+        let request = crate::speed::request();
+        let answer = playback_settings(&session, "GetAllStoredContentValues", request).await;
+        crate::speed::read(&answer.context("asking for the speed")?)
+    }
+
+    pub async fn set_speed(&self, speed: f32) -> Result<()> {
+        let session = self.session().await?;
+        let change = crate::speed::change(speed);
+        let answer = playback_settings(&session, "WriteContentValue", change).await;
+        answer.context("changing the speed")?;
+        Ok(())
+    }
+
     pub async fn quality(&self, device_id: &str) -> Result<Quality> {
         let session = self.session().await?;
         let device = DeviceDescriptor::new(device_id, &session.client_id());
@@ -681,26 +727,36 @@ impl Spotify {
         self.change(&endpoint, list.revision(), changes).await
     }
 
-    pub async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
-        self.change_playlist(playlist, |_| vec![add_last(&[song.to_owned()])])
+    /// At its end, in this order.
+    pub async fn add_songs(&self, playlist: &str, songs: &[String]) -> Result<()> {
+        self.change_playlist(playlist, |_| vec![add_last(songs)])
             .await
-            .context("adding the song to the playlist")
+            .context("adding the songs to the playlist")
     }
 
-    /// Every copy of it. Gives where they were.
-    pub async fn remove_song(&self, playlist: &str, song: &str) -> Result<Vec<Place>> {
-        let songs = [song.to_owned()];
-        let places = places_of(&songs, &self.playlist_items(playlist).await?);
-        self.change_playlist(playlist, |_| vec![remove(song)])
-            .await
-            .context("removing the song from the playlist")?;
+    /// Every copy of each, in one change however many they are. Gives where
+    /// each was once those before it were gone.
+    pub async fn remove_songs(&self, playlist: &str, songs: &[String]) -> Result<Vec<Vec<Place>>> {
+        let places = places_one_by_one(songs, self.playlist_items(playlist).await?);
+        // Spotify refuses the whole change for one song that is not there.
+        let there = songs
+            .iter()
+            .zip(&places)
+            .filter(|(_, places)| !places.is_empty());
+        let changes: Vec<Op> = there.map(|(song, _)| remove(song)).collect();
+        if !changes.is_empty() {
+            self.change_playlist(playlist, |_| changes)
+                .await
+                .context("removing the songs from the playlist")?;
+        }
         Ok(places)
     }
 
-    pub async fn put_back(&self, playlist: &str, places: &[Place]) -> Result<()> {
-        self.change_playlist(playlist, |length| put_back(places, length))
+    /// In one change. The song that was removed last is first.
+    pub async fn put_back(&self, playlist: &str, songs: &[Vec<Place>]) -> Result<()> {
+        self.change_playlist(playlist, |length| put_all_back(songs, length))
             .await
-            .context("putting the song back in the playlist")
+            .context("putting the songs back in the playlist")
     }
 
     /// `changes` gets the length of the playlist.
@@ -939,6 +995,30 @@ fn places_of(uris: &[String], items: &[Item]) -> Vec<Place> {
         .collect()
 }
 
+/// As if they were removed one after the other, so that they can be put back
+/// one after the other, the last first.
+fn places_one_by_one(songs: &[String], mut items: Vec<Item>) -> Vec<Vec<Place>> {
+    let one = |song: &String| {
+        let places = places_of(std::slice::from_ref(song), &items);
+        if !places.is_empty() {
+            items.retain(|item| item.uri() != song);
+        }
+        places
+    };
+    songs.iter().map(one).collect()
+}
+
+/// The list is longer by each song that is back.
+fn put_all_back(songs: &[Vec<Place>], length: usize) -> Vec<Op> {
+    let mut back = 0;
+    let mut changes = Vec::new();
+    for places in songs {
+        changes.extend(put_back(places, length + back));
+        back += places.len();
+    }
+    changes
+}
+
 /// `length` is that of the list now, which may have changed meanwhile.
 fn put_back(places: &[Place], length: usize) -> Vec<Op> {
     let put_back = |(earlier, place): (usize, &Place)| {
@@ -1156,6 +1236,30 @@ fn releases(artist: &metadata::Artist) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The first few albums and the first few singles: Spotify lists the newest
+/// first, so those that came out last are among them.
+fn newest_releases(artist: &metadata::Artist) -> Result<Vec<String>> {
+    let albums = artist.album_group.iter().take(NEWEST_OF_AN_ARTIST);
+    let singles = artist.single_group.iter().take(NEWEST_OF_AN_ARTIST);
+    albums
+        .chain(singles)
+        .filter_map(|group| group.album.first())
+        .map(|album| uri_of("album", album.gid()))
+        .collect()
+}
+
+/// Those without a day of release are left out, as they are old. Of the same
+/// day, in the order of their names.
+fn newest_first(mut albums: Vec<Album>) -> Vec<Album> {
+    albums.retain(|album| matches!(album.released, Some(ReleaseDate::Day(..))));
+    albums.sort_by(|one, other| {
+        let newer = other.released.cmp(&one.released);
+        newer.then_with(|| one.name.cmp(&other.name))
+    });
+    albums.truncate(MOST_NEW_RELEASES);
+    albums
+}
+
 /// A single is often on an album too, as another song to Spotify.
 fn each_recording(
     songs: impl Iterator<Item = (String, metadata::Track)>,
@@ -1334,6 +1438,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_releases_are_those_with_a_day_the_latest_first() {
+        let album = |name: &str, released: Option<ReleaseDate>| Album {
+            uri: format!("spotify:album:{name}"),
+            name: name.to_owned(),
+            released,
+            ..Album::default()
+        };
+        let day = |year, month, day| Some(ReleaseDate::Day(year, month, day));
+        let albums = vec![
+            album("old", day(1999, 12, 31)),
+            album("b today", day(2026, 12, 28)),
+            album("only a year", Some(ReleaseDate::Year(2027))),
+            album("last month", day(2026, 11, 30)),
+            album("only a month", Some(ReleaseDate::Month(2027, 1))),
+            album("a today", day(2026, 12, 28)),
+            album("undated", None),
+            album("this month", day(2026, 12, 1)),
+        ];
+        let names = |albums: Vec<Album>| -> Vec<String> {
+            albums.into_iter().map(|album| album.name).collect()
+        };
+        assert_eq!(
+            names(newest_first(albums)),
+            ["a today", "b today", "this month", "last month", "old"]
+        );
+        assert!(newest_first(Vec::new()).is_empty());
+
+        let many = (1..=28).flat_map(|date| (1..=12).map(move |month| (month, date)));
+        let many: Vec<Album> = many
+            .map(|(month, date)| album(&format!("{month}-{date}"), day(2026, month, date)))
+            .collect();
+        let newest = newest_first(many);
+        assert_eq!(newest.len(), MOST_NEW_RELEASES);
+        assert_eq!(newest[0].name, "12-28");
+        assert_eq!(newest[MOST_NEW_RELEASES - 1].name, "10-25");
+    }
+
+    #[test]
+    fn the_first_few_albums_and_singles_of_an_artist_are_looked_at() {
+        let group = |ids: &[u8]| {
+            let mut group = metadata::AlbumGroup::new();
+            for id in ids {
+                let mut album = metadata::Album::new();
+                album.set_gid(vec![*id; 16]);
+                group.album.push(album);
+            }
+            group
+        };
+        let uri = |id: u8| uri_of("album", &[id; 16]).unwrap();
+        let mut artist = metadata::Artist::new();
+        artist.album_group = vec![
+            group(&[1, 91]),
+            group(&[2]),
+            group(&[]),
+            group(&[4]),
+            group(&[5]),
+        ];
+        artist.single_group = vec![group(&[6]), group(&[7])];
+        assert_eq!(
+            newest_releases(&artist).unwrap(),
+            [uri(1), uri(2), uri(6), uri(7)],
+            "the first edition of each, and a group without one is skipped"
+        );
+        assert!(
+            newest_releases(&metadata::Artist::new())
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut odd = metadata::Album::new();
+        odd.set_gid(vec![1, 2, 3]);
+        let mut odd_group = metadata::AlbumGroup::new();
+        odd_group.album.push(odd);
+        artist.single_group.insert(0, odd_group);
+        assert!(newest_releases(&artist).is_err(), "not an id of Spotify");
+    }
+
+    #[test]
     fn only_the_songs_of_a_page_are_taken_and_in_their_order() {
         let item = |uri: &str| {
             let mut item = Item::new();
@@ -1420,6 +1602,27 @@ mod tests {
         ] {
             assert!(file_id(id).is_none(), "{id}");
         }
+    }
+
+    #[test]
+    fn several_removed_songs_go_back_where_they_were_in_one_change() {
+        let whole = ["a", "b", "c", "a", "d", "e"];
+        let items: Vec<Item> = whole.into_iter().map(item).collect();
+        // One that is not there, and one that is named twice.
+        let removed = ["a", "x", "d", "a", "b"].map(str::to_owned);
+
+        let places = places_one_by_one(&removed, items);
+
+        let counts: Vec<usize> = places.iter().map(Vec::len).collect();
+        assert_eq!(counts, [2, 0, 1, 0, 1], "every copy, once");
+        let mut left: Vec<String> = ["c", "e"].map(str::to_owned).to_vec();
+        let last_first: Vec<Vec<Place>> = places.into_iter().rev().collect();
+        for op in put_all_back(&last_first, left.len()) {
+            let at = usize::try_from(op.add.from_index()).unwrap();
+            left.insert(at, op.add.items[0].uri().to_owned());
+        }
+        assert_eq!(left, whole);
+        assert!(put_all_back(&[], 3).is_empty());
     }
 
     #[test]

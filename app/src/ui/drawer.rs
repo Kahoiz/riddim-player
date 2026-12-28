@@ -166,7 +166,7 @@ impl App {
         let is_escaped =
             context.input(|input| input.key_pressed(Key::Escape)) && !self.drawer.was_busy;
         // Those only close a menu that is open.
-        (is_clicked || is_escaped) && !Popup::is_any_open(context)
+        (is_clicked || is_escaped) && !Popup::is_any_open(context) && self.whats_new.is_none()
     }
 
     /// Before the page is drawn: what is dragged from under the cover is what

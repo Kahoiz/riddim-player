@@ -48,10 +48,11 @@ impl App {
         }
         if let Some(dragged) = response.dnd_release_payload::<DraggedSong>() {
             landing::land(ui.ctx(), response.rect.center());
-            self.command(Command::AddToQueue {
-                song: dragged.song.clone(),
-                before: None,
-            });
+            // One that is queued already goes to the end, and is not added again.
+            match dragged.queued {
+                Some(id) => self.command(Command::MoveQueued { id, before: None }),
+                None => self.queue_all(&dragged, None),
+            }
         }
         if !pressed(ui, &response) {
             return;
@@ -143,10 +144,7 @@ impl App {
         }
         if let Some(dragged) = response.dnd_release_payload::<DraggedSong>() {
             landing::land_in(ui.ctx(), area);
-            self.command(Command::AddToQueue {
-                song: dragged.song.clone(),
-                before: None,
-            });
+            self.queue_all(&dragged, None);
         }
     }
 
@@ -163,13 +161,17 @@ impl App {
             Side::Above => Some(id),
             Side::Below => next,
         };
-        self.command(match dragged.queued {
-            Some(id) => Command::MoveQueued { id, before },
-            None => Command::AddToQueue {
-                song: dragged.song.clone(),
-                before,
-            },
-        });
+        match dragged.queued {
+            Some(id) => self.command(Command::MoveQueued { id, before }),
+            None => self.queue_all(&dragged, before),
+        }
+    }
+
+    /// Every song that is dragged, in their order, before the same one.
+    fn queue_all(&self, dragged: &DraggedSong, before: Option<u64>) {
+        for song in dragged.songs() {
+            self.command(Command::AddToQueue { song, before });
+        }
     }
 
     fn queue_row(
@@ -225,6 +227,7 @@ impl App {
                     Row::Queued(id) => Some(id),
                     Row::Playing | Row::InList(_) => None,
                 },
+                picked: Vec::new(),
             });
         }
         if response.double_clicked() && !is_on_button {

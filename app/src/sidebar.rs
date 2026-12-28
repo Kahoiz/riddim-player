@@ -15,7 +15,7 @@ use crate::{
     add_to_home,
     collection::{
         Click, Collection, Dragged, DraggedFolder, DraggedSong, Opened, Tab, accept_among,
-        accept_folder, dropped_song,
+        accept_folder, dropped_songs,
     },
     folders::Folder,
     home::{HOME, Item, Kind},
@@ -241,9 +241,11 @@ fn new_menu(ui: &mut Ui, click: &mut Option<Click>) {
 fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) -> Option<Opened> {
     let name = "Liked Songs";
     let (area, response) = row(ui, LIKED_SONGS, name, 0.0, around);
-    if let Some(song) = dropped_song(ui, &response) {
+    if let Some(songs) = dropped_songs(ui, &response) {
         landing::land_in(ui.ctx(), area);
-        (around.request)(Request::Like { song, liked: true });
+        for song in songs {
+            (around.request)(Request::Like { song, liked: true });
+        }
     }
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
     let joy = liking::show(ui, Goal::LikedSongs, area, picture.center());
@@ -476,11 +478,11 @@ fn accept_song(
     if !playlist.editable {
         return;
     }
-    if let Some(song) = dropped_song(ui, response) {
+    if let Some(songs) = dropped_songs(ui, response) {
         landing::land_in(ui.ctx(), landing_area);
-        request(Request::AddSong {
+        request(Request::AddSongs {
             playlist: playlist.uri.clone(),
-            song: song.uri,
+            songs: songs.into_iter().map(|song| song.uri).collect(),
         });
     }
 }

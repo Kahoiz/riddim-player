@@ -9,11 +9,15 @@ mod pickup;
 mod platter;
 mod surface;
 
-use std::{f32::consts::TAU, ops::Range, time::Duration};
+use std::{
+    f32::consts::{PI, TAU},
+    ops::{Range, RangeInclusive},
+    time::Duration,
+};
 
 use eframe::egui::{
     Color32, Context, Id, Mesh, Pos2, Rect, Shape, Stroke, TextureFilter, TextureHandle, TextureId,
-    TextureOptions, Ui, Vec2, epaint::Vertex, pos2,
+    TextureOptions, Ui, Vec2, epaint::Vertex, lerp, pos2,
 };
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +26,7 @@ use crate::{model::Track, widgets::accent};
 
 pub use change::Change;
 use change::Disc;
-pub use pickup::Pickup;
+pub use pickup::{Held, Pickup};
 pub use surface::{Finish, Look, VinylColor};
 
 /// Slower than a real one, so the cover can still be seen.
@@ -42,6 +46,23 @@ const GAPS: [f32; 3] = [0.75, 0.83, 0.91];
 
 /// In points, however large the record is.
 const GROOVE_DISTANCE: f32 = 2.4;
+/// On a record that is worn all the way.
+const MOST_SCUFFS: u8 = 18;
+/// Of 255. How much one darkens or lightens the record below it.
+const SCUFF_STRENGTH: u8 = 46;
+/// In points.
+const SCUFF_WIDTH: f32 = 0.9;
+/// How far around the record one goes, in radians.
+const SCUFF_SWEEP: RangeInclusive<f32> = 0.12..=0.7;
+/// Of the radius.
+const SCUFF_DRIFT: f32 = 0.03;
+/// The share of them that cross the grooves instead of following them.
+const SCUFFS_ACROSS: f32 = 0.35;
+/// The share of them that are on the label.
+const SCUFFS_ON_LABEL: f32 = 0.2;
+/// How far around the record one that crosses gets at most, in radians.
+const SCUFF_TURN: f32 = 0.3;
+const SCUFF_STEP: f32 = 0.07;
 /// Of what is drawn as round.
 const CORNERS: u32 = 96;
 /// Where the covers of a collage lie, counted as `Record::quarter_ring` does.
@@ -115,10 +136,61 @@ pub struct Vinyl {
     pub pickup: Pickup,
 }
 
+/// What many plays have done to a record.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Wear {
+    /// From 0 for a record that looks new to 1.
+    pub amount: f32,
+    /// Another one puts the scratches elsewhere.
+    pub seed: u64,
+}
+
+/// Where a scratch lies.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Grooves,
+    Label,
+}
+
+/// A thin band along `line`, faint at both ends.
+fn streak(mesh: &mut Mesh, line: &[Pos2], color: Color32) {
+    let last = line.len().saturating_sub(1).max(1);
+    for (index, point) in line.iter().enumerate() {
+        let before = line[index.saturating_sub(1)];
+        let after = line[(index + 1).min(line.len() - 1)];
+        let aside = (SCUFF_WIDTH / 2.0) * (after - before).normalized().rot90();
+        let share = index as f32 / last as f32;
+        let color = color.gamma_multiply((PI * share).sin().max(0.15));
+        let first = mesh.vertices.len() as u32;
+        mesh.colored_vertex(*point - aside, color);
+        mesh.colored_vertex(*point + aside, color);
+        if index > 0 {
+            mesh.add_triangle(first - 2, first - 1, first);
+            mesh.add_triangle(first - 1, first, first + 1);
+        }
+    }
+}
+
+/// Numbers from 0 to 1 that are always the same for the same start.
+struct Noise(u64);
+
+impl Noise {
+    /// One step of SplitMix64.
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        (mixed >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
 /// Of a record, as it is seen from above.
 #[derive(Clone)]
 struct Side {
     look: Look,
+    wear: Wear,
     /// Kept as long as it is drawn.
     surface: TextureHandle,
     label: Label,
@@ -167,7 +239,14 @@ impl Vinyl {
         self.changing = None;
     }
 
-    pub fn show(&mut self, ui: &Ui, area: Rect, look: Look, label: Label, playing: bool) {
+    pub fn show(
+        &mut self,
+        ui: &Ui,
+        area: Rect,
+        (look, wear): (Look, Wear),
+        label: Label,
+        playing: bool,
+    ) {
         let changing = self.changing.as_ref();
         let pose = changing.map(|changing| changing.change.pose(changing.until_landed));
         let is_in_place = changing.is_none_or(|changing| changing.until_landed <= 0.0);
@@ -178,13 +257,16 @@ impl Vinyl {
         // A frame after a long wait must not make the record jump.
         let elapsed = ui.input(|input| input.stable_dt).min(0.1);
         self.angle = (self.angle + speed * elapsed * TAU / SECONDS_PER_TURN) % TAU;
-        if playing {
+        // Nobody sees a minimized window turn.
+        let is_minimized = ui.input(|input| input.viewport().minimized == Some(true));
+        if playing && !is_minimized {
             // A change is too fast to leave out frames.
             let wait = if is_in_place { FRAME } else { Duration::ZERO };
             ui.ctx().request_repaint_after(wait);
         }
         let side = Side {
             look,
+            wear,
             surface: self.surface(ui, look),
             label,
         };
@@ -287,6 +369,7 @@ impl Record {
 
         shapes.push(self.ring((label, edge), edge, side.surface.id()));
         shapes.extend(self.grooves(look, circle));
+        shapes.extend(self.scuffs(look, side.wear, Part::Grooves));
         if look.shine() > 0 {
             for direction in [-0.8, -0.8 + TAU / 2.0] {
                 shapes.push(self.shine(direction, look.shine()));
@@ -312,6 +395,7 @@ impl Record {
                 }
             }
         }
+        shapes.extend(self.scuffs(look, side.wear, Part::Label));
         // These hide the hard edges of the pictures.
         shapes.push(circle(edge - 0.5, 1.0, look.groove(0.25)));
         shapes.push(circle(label - 0.5, 1.5, look.groove(0.15)));
@@ -349,6 +433,72 @@ impl Record {
             mesh.add_triangle(corner + 1, corner + 2, corner + 3);
         }
         Shape::mesh(mesh)
+    }
+
+    /// Fine scratches, more of them the more it is worn: most follow the grooves,
+    /// some cross them, and some are on the label. Only those that lie `on` one
+    /// of the two are given. They are a mesh, as that is what a change of the
+    /// record turns along with it.
+    fn scuffs(&self, look: Look, wear: Wear, on: Part) -> Option<Shape> {
+        let count = (wear.amount.clamp(0.0, 1.0) * MOST_SCUFFS as f32).round() as u64;
+        let mut mesh = Mesh::default();
+        for scuff in 0..count {
+            let mut random = Noise(wear.seed ^ (scuff + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let part = if random.next() < SCUFFS_ON_LABEL {
+                Part::Label
+            } else {
+                Part::Grooves
+            };
+            let crosses = random.next() < SCUFFS_ACROSS;
+            if part != on {
+                continue;
+            }
+            let (within, color) = match part {
+                Part::Grooves => (FIRST_GROOVE..=LAST_GROOVE, look.scratch(SCUFF_STRENGTH)),
+                // Paper shows white where it is scratched.
+                Part::Label => (
+                    HOLE + 0.04..=LABEL - 0.03,
+                    Color32::from_white_alpha(SCUFF_STRENGTH),
+                ),
+            };
+            let line = if crosses {
+                self.line_across(&mut random, within)
+            } else {
+                self.line_along(&mut random, within)
+            };
+            streak(&mut mesh, &line, color);
+        }
+        (!mesh.vertices.is_empty()).then(|| Shape::mesh(mesh))
+    }
+
+    /// Around the middle, as the needle goes, but drifting a little towards the
+    /// edge or away from it.
+    fn line_along(&self, random: &mut Noise, within: RangeInclusive<f32>) -> Vec<Pos2> {
+        let radius = lerp(within.clone(), random.next());
+        let start = self.angle + TAU * random.next();
+        let sweep = lerp(SCUFF_SWEEP, random.next());
+        let drift = lerp(-SCUFF_DRIFT..=SCUFF_DRIFT, random.next());
+        let steps = (sweep / SCUFF_STEP).ceil().max(1.0) as u32;
+        let points = (0..=steps).map(|step| {
+            let share = step as f32 / steps as f32;
+            let distance = (radius + share * drift).clamp(*within.start(), *within.end());
+            self.center + distance * self.radius * Vec2::angled(start + share * sweep)
+        });
+        points.collect()
+    }
+
+    /// Straight from one distance from the middle to another.
+    fn line_across(&self, random: &mut Noise, within: RangeInclusive<f32>) -> Vec<Pos2> {
+        let start = self.angle + TAU * random.next();
+        let turn = lerp(-SCUFF_TURN..=SCUFF_TURN, random.next());
+        let ends = [(random.next(), start), (random.next(), start + turn)];
+        let [from, to] = ends.map(|(share, direction)| {
+            let distance = lerp(within.clone(), share) * self.radius;
+            self.center + distance * Vec2::angled(direction)
+        });
+        let steps = 4;
+        let points = (0..=steps).map(|step| from.lerp(to, step as f32 / steps as f32));
+        points.collect()
     }
 
     /// The part of a round picture between two distances from its middle.
@@ -434,6 +584,83 @@ mod tests {
     }
 
     #[test]
+    fn a_worn_record_has_scratches_on_its_grooves_and_its_label() {
+        let record = Record {
+            center: pos2(200.0, 200.0),
+            radius: 100.0,
+            angle: 1.0,
+        };
+        let scuffs = |amount: f32, seed: u64, on: Part| -> Vec<f32> {
+            let wear = Wear { amount, seed };
+            let Some(shape) = record.scuffs(Look::default(), wear, on) else {
+                return Vec::new();
+            };
+            let Shape::Mesh(mesh) = shape else {
+                panic!("a change of the record only turns meshes");
+            };
+            let from_middle = |vertex: &Vertex| (vertex.pos - record.center).length();
+            mesh.vertices.iter().map(from_middle).collect()
+        };
+        for part in [Part::Grooves, Part::Label] {
+            for like_new in [0.0, -1.0, f32::NAN, 0.02] {
+                assert!(scuffs(like_new, 7, part).is_empty(), "{like_new}");
+            }
+        }
+        let many = scuffs(1.0, 7, Part::Grooves);
+        assert!(scuffs(0.3, 7, Part::Grooves).len() < many.len());
+        assert_eq!(scuffs(9.0, 7, Part::Grooves), many, "no worse than worn");
+        assert_eq!(scuffs(1.0, 7, Part::Grooves), many, "the same every frame");
+        assert_ne!(scuffs(1.0, 8, Part::Grooves), many, "another record");
+
+        let mut on_label = 0;
+        for seed in 0..40 {
+            let grooves = scuffs(1.0, seed, Part::Grooves);
+            let label = scuffs(1.0, seed, Part::Label);
+            let within = |places: &[f32], inner: f32, outer: f32| {
+                let fits =
+                    |place: &f32| (100.0 * inner - 1.0..=100.0 * outer + 1.0).contains(place);
+                places.iter().all(fits)
+            };
+            assert!(within(&grooves, FIRST_GROOVE, LAST_GROOVE), "{seed}");
+            assert!(within(&label, HOLE, LABEL), "{seed}");
+            assert!(!grooves.is_empty(), "{seed}");
+            on_label += usize::from(!label.is_empty());
+        }
+        assert!(on_label > 30, "most worn records have some: {on_label}");
+    }
+
+    #[test]
+    fn some_scratches_cross_the_grooves_in_a_straight_line() {
+        let record = Record {
+            center: pos2(200.0, 200.0),
+            radius: 100.0,
+            angle: 0.0,
+        };
+        let from_middle = |place: &Pos2| (*place - record.center).length();
+        let mut widest: f32 = 0.0;
+        for seed in 0..40 {
+            let across = record.line_across(&mut Noise(seed), FIRST_GROOVE..=LAST_GROOVE);
+            let [first, .., last] = across.as_slice() else {
+                panic!("it has two ends");
+            };
+            for place in &across {
+                let off_the_line = (*place - *first).rot90().dot((*last - *first).normalized());
+                assert!(off_the_line.abs() < 0.01, "{seed}: {off_the_line}");
+            }
+            widest = widest.max((from_middle(first) - from_middle(last)).abs());
+
+            let along = record.line_along(&mut Noise(seed), FIRST_GROOVE..=LAST_GROOVE);
+            let places: Vec<f32> = along.iter().map(from_middle).collect();
+            let drifted = places[0] - places[places.len() - 1];
+            assert!(
+                drifted.abs() <= 100.0 * SCUFF_DRIFT + 0.01,
+                "{seed}: {drifted}"
+            );
+        }
+        assert!(widest > 15.0, "over many grooves: {widest}");
+    }
+
+    #[test]
     fn a_random_look_stays_for_the_whole_album() {
         let song = |uri: &str, album: &str, album_uri: Option<&str>| Track {
             uri: uri.into(),
@@ -489,7 +716,13 @@ mod tests {
         let show = |vinyl: &mut Vinyl, label: Label| {
             let mut output = context.run_ui(RawInput::default(), |ui| {
                 let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
-                vinyl.show(ui, area, Look::default(), label.clone(), true);
+                vinyl.show(
+                    ui,
+                    area,
+                    (Look::default(), Wear::default()),
+                    label.clone(),
+                    true,
+                );
             });
             output.textures_delta.clear();
         };
@@ -557,6 +790,7 @@ mod tests {
                     is_painted(CENTER + from_center, |ui| {
                         let side = Side {
                             look,
+                            wear: Wear::default(),
                             surface: Vinyl::default().surface(ui, look),
                             label: label.clone(),
                         };
@@ -580,7 +814,13 @@ mod tests {
                     assert!(vinyl.change(Change::Swap, 3.0));
                 }
                 let area = Rect::from_center_size(CENTER, Vec2::splat(200.0));
-                vinyl.show(ui, area, Look::default(), Label::Picture(None), true);
+                vinyl.show(
+                    ui,
+                    area,
+                    (Look::default(), Wear::default()),
+                    Label::Picture(None),
+                    true,
+                );
             })
         };
         assert!(is_seen(false), "while the record lies there");

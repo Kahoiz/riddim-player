@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     fmt, fs,
+    io::Cursor,
     path::PathBuf,
     sync::{
         Arc,
@@ -16,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use eframe::egui::{self, ColorImage};
-use image::{DynamicImage, imageops::FilterType};
+use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
 use tokio::{
     runtime,
     sync::{
@@ -45,7 +46,7 @@ use crate::{
     spotify::{Place, Spotify, is_album, is_artist, is_show},
     store::{Store, write_whole},
     tone::Tone,
-    updates::{CHECKED_EVERY, Installed, Updates},
+    updates::{CHECKED_EVERY, Installed, Notes, Updates},
 };
 
 pub const PLAYLISTS: &str = "playlists";
@@ -65,6 +66,8 @@ const WIDEST_BANNER: u32 = 1280;
 const GLOW_SIZE: u32 = 64;
 const GLOW_BLUR: f32 = 3.0;
 const LONGEST_CHANGE: Duration = Duration::from_secs(20);
+/// Enough for a picture of 4000 points each way.
+const MOST_MEMORY_FOR_A_PICTURE: u64 = 64 * 1024 * 1024;
 
 pub enum Request {
     Playlists,
@@ -92,8 +95,26 @@ pub enum Request {
     SoundDevices,
     Crossfade,
     SetCrossfade(Crossfade),
+    /// The notes of the releases after `after`, or only of the one that runs.
+    /// A failure is only told when the user asked.
+    WhatsNew {
+        after: Option<String>,
+        is_asked_for: bool,
+    },
+    /// What there is to show of these songs, which are only known by their
+    /// rating.
+    RatedSongs(Vec<String>),
+    /// What the followed artists released last.
+    NewReleases,
     /// The one Soloist streams in.
     Quality,
+    /// How fast podcasts play.
+    Speed,
+    SetSpeed(f32),
+    /// Where the account can play.
+    Devices,
+    /// Moves what plays to this device.
+    PlayOn(String),
     SetQuality(Quality),
     /// Whether the computer is to open Riddim.
     OpenAtStartup(bool),
@@ -105,18 +126,19 @@ pub enum Request {
     /// After they were deleted.
     RestorePlaylists,
     ChangeFolder(FolderChange),
-    AddSong {
+    /// Those the playlist has already are left out.
+    AddSongs {
         playlist: String,
-        song: String,
+        songs: Vec<String>,
     },
-    RemoveSong {
+    RemoveSongs {
         playlist: String,
-        song: String,
+        songs: Vec<String>,
     },
-    /// After it was removed.
+    /// After they were removed together.
     PutBack {
         playlist: String,
-        song: Track,
+        songs: Vec<Track>,
     },
     /// Puts the song among the liked songs, or takes it away.
     Like {
@@ -181,6 +203,16 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Crossfade(Crossfade),
     Quality(Quality),
+    /// It could not be loaded, and may be asked for again.
+    CoverFailed(String),
+    /// `None` when Spotify did not tell.
+    Devices(Option<Vec<crate::devices::Device>>),
+    Speed(f32),
+    RatedSongs(Vec<Track>),
+    /// Newest first.
+    NewReleases(Vec<Album>),
+    /// Newest first. None when the releases tell nothing.
+    WhatsNew(Vec<Notes>),
     Playback(Playback),
     UpNext(UpNext),
     /// The song asked for, before it plays, and the list it is from.
@@ -289,7 +321,7 @@ impl Worker {
                         events: sender.clone(),
                         cover_downloads: Semaphore::new(COVER_DOWNLOADS),
                         playlist_changes: Mutex::new(()),
-                        last_removal: Mutex::new(None),
+                        last_removal: Mutex::new(Vec::new()),
                         last_deleted: Mutex::new(Vec::new()),
                         playlist_reads: Mutex::new(()),
                         revisions: Mutex::new(()),
@@ -369,6 +401,17 @@ impl fmt::Display for Failed {
     }
 }
 
+/// Those of `added` that are not among `songs`, each once, in their order.
+fn missing_from(songs: &[String], added: &[String]) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for song in added {
+        if !songs.contains(song) && !missing.contains(song) {
+            missing.push(song.clone());
+        }
+    }
+    missing
+}
+
 /// What it takes to undo it.
 struct Removal {
     playlist: String,
@@ -385,7 +428,8 @@ struct Library {
     cover_downloads: Semaphore,
     /// One at a time, as each builds on the playlist as it is.
     playlist_changes: Mutex<()>,
-    last_removal: Mutex<Option<Removal>>,
+    /// Of the songs that were removed together last, in that order.
+    last_removal: Mutex<Vec<Removal>>,
     /// Where the playlists that were deleted last had been.
     last_deleted: Mutex<Vec<Place>>,
     /// One at a time, so that the newest answer is shown last.
@@ -407,7 +451,10 @@ impl Library {
                 // A missing cover only leaves its placeholder.
                 match self.cover(id, decode).await {
                     Ok(image) => self.show_cover(id, image),
-                    Err(error) => log::warn!("cover {id}: {error:#}"),
+                    Err(error) => {
+                        log::warn!("cover {id}: {error:#}");
+                        self.events.send(Event::CoverFailed(id.clone()));
+                    }
                 }
                 return;
             }
@@ -417,7 +464,10 @@ impl Library {
                         self.show_cover(&glow_of(id), glow);
                         self.show_cover(id, picture);
                     }
-                    Err(error) => log::warn!("banner {id}: {error:#}"),
+                    Err(error) => {
+                        log::warn!("banner {id}: {error:#}");
+                        self.events.send(Event::CoverFailed(id.clone()));
+                    }
                 }
                 return;
             }
@@ -451,6 +501,26 @@ impl Library {
                 self.quality().await;
                 return;
             }
+            Request::RatedSongs(songs) => {
+                // Without them the modules show the songs that are known.
+                match self.spotify.tracks(songs).await {
+                    Ok(known) => {
+                        let known = known.into_values().collect();
+                        self.events.send(Event::RatedSongs(known));
+                    }
+                    Err(error) => log::warn!("rated songs: {error:#}"),
+                }
+                return;
+            }
+            Request::WhatsNew {
+                after,
+                is_asked_for: false,
+            } => {
+                if let Err(error) = self.whats_new(after.as_deref()).await {
+                    log::warn!("{error:#}");
+                }
+                return;
+            }
             Request::OpenAtStartup(is_wanted) => {
                 if let Err(error) = autostart::set(*is_wanted) {
                     log::error!("startup: {error:#}");
@@ -478,11 +548,17 @@ impl Library {
             Request::DeletePlaylists(playlists) => self.delete_playlists(playlists).await,
             Request::RestorePlaylists => self.restore_playlists().await,
             Request::ChangeFolder(change) => self.change_folder(change).await,
-            Request::AddSong { playlist, song } => self.add_song(playlist, song).await,
-            Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
-            Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
+            Request::AddSongs { playlist, songs } => self.add_songs(playlist, songs).await,
+            Request::RemoveSongs { playlist, songs } => self.remove_songs(playlist, songs).await,
+            Request::PutBack { playlist, songs } => self.put_back(playlist, songs).await,
             Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
             Request::SetQuality(quality) => self.set_quality(*quality).await,
+            Request::NewReleases => self.new_releases().await,
+            Request::Devices => self.devices().await,
+            Request::Speed => self.speed().await,
+            Request::SetSpeed(speed) => self.set_speed(*speed).await,
+            Request::PlayOn(device) => self.play_on(device).await,
+            Request::WhatsNew { after, .. } => self.whats_new(after.as_deref()).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
         };
@@ -596,6 +672,65 @@ impl Library {
             self.crossfade().await;
         }
         result.context(Failed("Crossfade was not changed."))
+    }
+
+    async fn whats_new(&self, after: Option<&str>) -> Result<()> {
+        let notes = self.notes(after).await;
+        let notes = notes.context(Failed("What is new could not be read."))?;
+        self.events.send(Event::WhatsNew(notes));
+        Ok(())
+    }
+
+    async fn notes(&self, after: Option<&str>) -> Result<Vec<Notes>> {
+        // A Riddim that is not released has none.
+        let Some(updates) = Updates::new(self.store.root())? else {
+            return Ok(Vec::new());
+        };
+        updates.notes(after, env!("CARGO_PKG_VERSION")).await
+    }
+
+    async fn new_releases(&self) -> Result<()> {
+        let albums = async {
+            let artists = self.spotify.followed_artists().await?;
+            self.spotify.new_releases(&artists).await
+        };
+        let failed = Failed("The new releases could not be read.");
+        self.events
+            .send(Event::NewReleases(albums.await.context(failed)?));
+        Ok(())
+    }
+
+    async fn speed(&self) -> Result<()> {
+        let speed = self.spotify.speed().await;
+        let failed = Failed("Couldn't find out how fast podcasts play");
+        self.events.send(Event::Speed(speed.context(failed)?));
+        Ok(())
+    }
+
+    async fn set_speed(&self, speed: f32) -> Result<()> {
+        let changed = self.spotify.set_speed(speed).await;
+        if changed.is_err()
+            // The window shows the one that was chosen.
+            && let Err(error) = self.speed().await
+        {
+            log::warn!("{error:#}");
+        }
+        changed.context(Failed("Couldn't change the speed"))
+    }
+
+    async fn devices(&self) -> Result<()> {
+        // Without a Soloist that has run, no device is this computer.
+        let this = soloist::device_id(&self.store.root().join(SOLOIST)).await;
+        let devices = self.spotify.devices(this.ok().as_deref()).await;
+        let devices = devices.context(Failed("Couldn't find your devices"));
+        self.events
+            .send(Event::Devices(devices.as_ref().ok().cloned()));
+        devices.map(|_| ())
+    }
+
+    async fn play_on(&self, device: &str) -> Result<()> {
+        let moved = self.spotify.play_on(device).await;
+        moved.context(Failed("Couldn't play on that device"))
     }
 
     async fn quality(&self) {
@@ -794,11 +929,11 @@ impl Library {
         }
     }
 
-    async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
+    async fn add_songs(&self, playlist: &str, added: &[String]) -> Result<()> {
         let (is_added, songs) = self
-            .change(self.add_missing(playlist, song))
+            .change(self.add_missing(playlist, added))
             .await
-            .context(Failed("The song was not added to the playlist."))?;
+            .context(Failed("Nothing was added to the playlist."))?;
         let told = if is_added {
             Event::TookSong(playlist.to_owned())
         } else {
@@ -814,58 +949,78 @@ impl Library {
         self.playlists().await
     }
 
-    /// False when the playlist already has it. Asks Spotify, as the saved copy
-    /// may be old. Gives the songs that are in it afterwards.
-    async fn add_missing(&self, playlist: &str, song: &str) -> Result<(bool, Vec<String>)> {
+    /// False when the playlist already has all of them. Asks Spotify, as the
+    /// saved copy may be old. Gives the songs that are in it afterwards.
+    async fn add_missing(&self, playlist: &str, added: &[String]) -> Result<(bool, Vec<String>)> {
         let mut songs = self.spotify.songs(playlist).await?;
-        if songs.iter().any(|known| known == song) {
+        let missing = missing_from(&songs, added);
+        if missing.is_empty() {
             return Ok((false, songs));
         }
-        self.spotify.add_song(playlist, song).await?;
-        songs.push(song.to_owned());
+        self.spotify.add_songs(playlist, &missing).await?;
+        songs.extend(missing);
         Ok((true, songs))
     }
 
-    /// The window has taken the song away already. It comes back if this fails.
-    async fn remove_song(&self, playlist: &str, song: &str) -> Result<()> {
+    /// The window has taken the songs away already. Those that are still in
+    /// the playlist come back if this fails.
+    async fn remove_songs(&self, playlist: &str, songs: &[String]) -> Result<()> {
         let remove = async {
-            let places = self.spotify.remove_song(playlist, song).await?;
+            let mut removed = self.last_removal.lock().await;
+            removed.clear();
+            // One change and one saved list, however many songs they are.
+            let places = self.spotify.remove_songs(playlist, songs).await?;
             let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
-            let index = saved.iter().position(|track| track.uri == song);
-            *self.last_removal.lock().await = Some(Removal {
-                playlist: playlist.to_owned(),
-                song: song.to_owned(),
-                places,
-                index: index.unwrap_or(saved.len()),
-            });
-            saved.retain(|track| track.uri != song);
+            for (song, places) in songs.iter().zip(places) {
+                let index = saved.iter().position(|track| track.uri == *song);
+                removed.push(Removal {
+                    playlist: playlist.to_owned(),
+                    song: song.clone(),
+                    places,
+                    index: index.unwrap_or(saved.len()),
+                });
+                saved.retain(|track| track.uri != *song);
+            }
             self.store.write(playlist, &saved)
         };
         if let Err(error) = self.change(remove).await {
             self.show_saved(playlist);
-            return Err(error.context(Failed("The song is still in the playlist.")));
+            return Err(error.context(Failed("Not everything was removed from the playlist.")));
         }
         self.playlists().await
     }
 
-    /// The window shows it already. It goes away again if this fails.
-    async fn put_back(&self, playlist: &str, song: &Track) -> Result<()> {
+    /// The window shows them already. They go away again if this fails. The
+    /// one removed last goes back first, so that each finds its place.
+    async fn put_back(&self, playlist: &str, songs: &[Track]) -> Result<()> {
         let put_back = async {
-            let mut last = self.last_removal.lock().await;
-            let is_it =
-                |removal: &mut Removal| removal.playlist == playlist && removal.song == song.uri;
-            // It was not removed after all.
-            let Some(removal) = last.take_if(is_it) else {
+            let mut removed = self.last_removal.lock().await;
+            let mut back = Vec::new();
+            while let Some(removal) = removed.pop() {
+                let song = songs.iter().find(|song| song.uri == removal.song);
+                // It was not removed after all, or from another playlist.
+                if let Some(song) = song.filter(|_| removal.playlist == playlist) {
+                    back.push((song, removal));
+                }
+            }
+            if back.is_empty() {
                 return Ok(());
-            };
-            self.spotify.put_back(playlist, &removal.places).await?;
+            }
+            // One change and one saved list, however many songs they are.
+            let places: Vec<Vec<Place>> = back
+                .iter_mut()
+                .map(|(_, removal)| std::mem::take(&mut removal.places))
+                .collect();
+            self.spotify.put_back(playlist, &places).await?;
             let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
-            saved.insert(removal.index.min(saved.len()), song.clone());
+            for (song, removal) in back {
+                saved.insert(removal.index.min(saved.len()), song.clone());
+            }
             self.store.write(playlist, &saved)
         };
         let result = self.change(put_back).await;
         self.show_saved(playlist);
-        result.context(Failed("The song was not put back in the playlist."))?;
+        result.context(Failed("Not everything was put back in the playlist."))?;
         self.playlists().await
     }
 
@@ -980,7 +1135,7 @@ impl Library {
             let bytes = self.spotify.picture(id).await?;
             return tokio::task::spawn_blocking(move || decode(&bytes)).await?;
         }
-        let path = self.store.cover_path(id);
+        let path = self.store.cover_path(id)?;
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -1059,8 +1214,18 @@ struct Banner {
     glow: ColorImage,
 }
 
+/// Pictures come from the network: one that claims to be huge is refused
+/// instead of filling the memory.
+fn picture(bytes: &[u8]) -> Result<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MOST_MEMORY_FOR_A_PICTURE);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
 fn decode_banner(bytes: &[u8]) -> Result<Banner> {
-    let mut image = image::load_from_memory(bytes).context("decoding a banner")?;
+    let mut image = picture(bytes).context("decoding a banner")?;
     if image.width() > WIDEST_BANNER {
         image = image.resize(WIDEST_BANNER, WIDEST_BANNER, FilterType::Triangle);
     }
@@ -1074,7 +1239,7 @@ fn decode_banner(bytes: &[u8]) -> Result<Banner> {
 /// Always a square, cut from the middle: portraits come in any shape, and music
 /// videos have a wide picture instead of a cover, many times as large.
 pub fn decode(bytes: &[u8]) -> Result<ColorImage> {
-    let mut image = image::load_from_memory(bytes).context("decoding a cover")?;
+    let mut image = picture(bytes).context("decoding a cover")?;
     let side = image.width().min(image.height()).min(LARGEST_COVER);
     if (image.width(), image.height()) != (side, side) {
         image = image.resize_to_fill(side, side, FilterType::Triangle);
@@ -1187,6 +1352,23 @@ mod tests {
         assert_eq!(size(2560, 1000), [1280, 500]);
         assert_eq!(size(640, 640), [640, 640]);
         assert!(decode_banner(b"no picture").is_err());
+    }
+
+    #[test]
+    fn only_the_songs_a_playlist_lacks_are_added_and_each_once() {
+        let songs =
+            |uris: &[&str]| -> Vec<String> { uris.iter().map(|uri| (*uri).to_owned()).collect() };
+        let in_it = songs(&["a", "b"]);
+        let missing = |added: &[&str]| missing_from(&in_it, &songs(added));
+        assert_eq!(missing(&["c", "a", "d", "c", "b"]), ["c", "d"]);
+        assert!(missing(&["a", "b", "a"]).is_empty());
+        assert!(missing(&[]).is_empty());
+        assert_eq!(
+            missing(&["", "A", " a"]),
+            ["", "A", " a"],
+            "only the same URI"
+        );
+        assert_eq!(missing_from(&[], &songs(&["x", "x"])), ["x"]);
     }
 
     #[test]

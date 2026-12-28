@@ -19,12 +19,12 @@ way of that are left out.
 
 ### Library
 
-- **Home**: your own page of albums, artists, songs, playlists, podcasts and recents
+- **Home**: your own page of albums, artists, songs, playlists, podcasts, recents, new releases and your rated songs
 - **Star ratings**: half stars, sortable
-- **Playlists**: create, delete, drag songs in
+- **Playlists**: create, delete, drag songs in, several at once with Ctrl or Shift
 - **Folders** for playlists
 - **Favourites**: songs, albums, artists and podcasts
-- **Podcasts**
+- **Podcasts**: at any speed from 0.5× to 3×
 - **Search**: songs, artists, albums, playlists and podcasts
 - **Find on a page**: within a playlist, an album, an artist or a podcast
 
@@ -37,6 +37,8 @@ way of that are left out.
 - **Sound**: your choice of quality up to lossless, crossfade, volume levelling, exclusive mode
 - **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
 - **Queue**: in a side panel, drag songs in
+- **Devices**: move the music to your phone, a speaker or another computer, and back
+- **Tray** (Windows): a small player on its icon, and the window can close to it
 - **Shuffle**: truly random
 - **Lyrics**
 - **Discord status**: the song, its cover and the time
@@ -45,7 +47,7 @@ way of that are left out.
 
 - **Themes**: ten, among them Catppuccin, Dracula and Nord, with any accent colour
 - **Layout**: shelves or a board for Home, compact list, resizable side panels
-- **Vinyl**: any colour, 16 finishes from marble to splatter, a tonearm that follows the song, a flip or swap between songs
+- **Vinyl**: any colour, 16 finishes from marble to splatter, a tonearm that follows the song and seeks when you drag it, a flip or swap between songs, wear on records you play a lot
 
 ## Numbers
 
@@ -127,7 +129,8 @@ other Macs that takes a paid Apple Developer Program membership.
 ## Updates
 
 Riddim checks GitHub for a newer release when it starts and every hour, installs it,
-and offers to restart.
+and offers to restart. It only installs a release that is signed with the key of
+Riddim's releases, and shows what is new afterwards.
 
 ## Privacy
 
@@ -149,7 +152,7 @@ without a window. Riddim runs it hidden to make the sound.
 
 - **Download**: automatic, from Spotify, at the first start
 - **API key**: [get your own from Spotify](#get-your-api-key); it stays on your computer
-- **Sign-in**: choose "Riddim" once in the device list of the Spotify app
+- **Sign-in**: choose "Riddim", with the name of your computer, once in the device list of the Spotify app
 - **Song cache**: 2 GB, or what you choose under Options
 - **Expiry**: 90 days after Spotify built it; Riddim replaces it by itself
 

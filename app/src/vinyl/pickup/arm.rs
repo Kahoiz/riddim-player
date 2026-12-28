@@ -68,6 +68,19 @@ impl Parts {
     }
 }
 
+/// The middle of the head when the needle is at `place`, to take hold of.
+pub fn head(middle: Pos2, radius: f32, place: f32) -> Pos2 {
+    let parts = Parts::at(place);
+    middle + radius * 0.5 * (parts.neck + parts.needle)
+}
+
+/// The place of the needle when the head is held at `pointer`: by how far that
+/// is from the middle of the record, from 0 at the edge to 1 at the label.
+pub fn place_at(middle: Pos2, radius: f32, pointer: Pos2) -> f32 {
+    let distance = (pointer - middle).length() / radius;
+    ((FIRST - distance) / (FIRST - LAST)).clamp(0.0, 1.0)
+}
+
 /// `height` is from 0 on the record to 1.
 pub fn paint(ui: &Ui, middle: Pos2, radius: f32, place: f32, height: f32) {
     let painter = ui.painter();

@@ -1,6 +1,6 @@
 [package]
 name = "riddim"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -22,6 +22,10 @@ percent-encoding = "2"
 prost = "0.14"
 protobuf = "3"
 raw-window-handle = "0.6"
+# The name of the computer, which the session with Spotify brings along already.
+gethostname = "1.1.0"
+# Checks who signed an update. The session with Spotify brings it along already.
+ring = "0.17.14"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,7 +42,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # For the equalizer. The first builds on the second, which can also set volumes,
 # and makes the buttons at the taskbar.
 wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# The icon in the tray, with its menu.
+tray-icon = { version = "0.29", default-features = false }
 
 # Lists the sound devices.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

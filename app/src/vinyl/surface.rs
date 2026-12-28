@@ -213,6 +213,17 @@ impl Look {
         }
     }
 
+    /// For a fine line across the record. It only darkens what is below it, or
+    /// lightens it on a dark record, as a colour of its own would look like a
+    /// hole in a record with a pattern.
+    pub fn scratch(self, strength: u8) -> Color32 {
+        if brightness(self.color.color()) < DARK {
+            Color32::from_white_alpha(strength)
+        } else {
+            Color32::from_black_alpha(strength)
+        }
+    }
+
     /// Grooves and edges have to stand out from the rest.
     pub fn groove(self, strength: f32) -> Color32 {
         let color = self.color.color();

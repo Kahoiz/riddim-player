@@ -3,6 +3,7 @@
 
 mod board;
 mod preset;
+mod rated;
 mod recents;
 mod tiles;
 
@@ -10,11 +11,13 @@ use serde::{Deserialize, Serialize};
 
 pub use board::{Block, COLUMNS, place, settle};
 pub use preset::Preset;
+pub use rated::{NEW_RELEASES, RATED, Rated};
 pub use recents::Recents;
 pub use tiles::{LINE_HEIGHT, ROW_HEIGHT, Tiles};
 
 use crate::{
     model::{Album, Artist, LIKED_SONGS, List, Playlist, Show, Track},
+    ratings::Rule,
     rgb::Rgb,
     spotify::{is_album, is_artist, is_show},
 };
@@ -31,17 +34,28 @@ pub enum Kind {
     Podcasts,
     /// Filled by what is played.
     Recents,
+    /// Filled by the songs with the ratings of its rule.
+    Rated,
+    /// Filled by what the followed artists released last.
+    NewReleases,
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Albums,
         Self::Artists,
         Self::Songs,
         Self::Playlists,
         Self::Podcasts,
         Self::Recents,
+        Self::Rated,
+        Self::NewReleases,
     ];
+
+    /// Nothing can be put into it or taken out of it.
+    pub fn fills_itself(self) -> bool {
+        matches!(self, Self::Recents | Self::Rated | Self::NewReleases)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -51,12 +65,14 @@ impl Kind {
             Self::Playlists => "Playlists",
             Self::Podcasts => "Podcasts",
             Self::Recents => "Recents",
+            Self::Rated => "Rated",
+            Self::NewReleases => "New releases",
         }
     }
 
     fn look(self) -> Look {
         match self {
-            Self::Songs | Self::Recents => Look::Rows,
+            Self::Songs | Self::Recents | Self::Rated => Look::Rows,
             _ => Look::Covers,
         }
     }
@@ -247,6 +263,8 @@ pub struct Module {
     pub kind: Kind,
     /// What it shows, if it is one of recents.
     pub recent: Kind,
+    /// Which songs it shows, if it is one of rated songs.
+    pub rule: Rule,
     /// Without one, it has no heading.
     pub name: String,
     pub items: Vec<Item>,
@@ -274,9 +292,19 @@ impl Module {
         }
     }
 
+    /// The name goes along, unless the user chose another.
+    pub fn set_rule(&mut self, rule: Rule) {
+        let is_usual_name = self.name == self.usual_name() || self.name == self.kind.name();
+        self.rule = rule;
+        if is_usual_name {
+            self.name = self.usual_name();
+        }
+    }
+
     fn usual_name(&self) -> String {
         match self.kind {
             Kind::Recents => format!("Recent {}", self.recent.name().to_lowercase()),
+            Kind::Rated => self.rule.name(),
             kind => kind.name().to_owned(),
         }
     }
@@ -436,11 +464,12 @@ mod tests {
         }
         let before = home.clone();
         let (index, removed) = home.remove(3).unwrap();
-        assert_eq!(home.modules.len(), 5);
+        assert_eq!(home.modules.len(), Kind::ALL.len() - 1);
         home.put_back(index, removed);
         assert_eq!(home, before);
         assert!(home.remove(99).is_none());
-        assert_eq!(home.create(Kind::Songs), 7, "ids are not used again");
+        let next = Kind::ALL.len() as u64 + 1;
+        assert_eq!(home.create(Kind::Songs), next, "ids are not used again");
     }
 
     #[test]
