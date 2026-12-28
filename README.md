@@ -19,12 +19,13 @@ way of that are left out.
 
 ### Library
 
-- **Home**: your own page of albums, artists, songs, playlists, podcasts, recents, new releases and your rated songs
+- **Home**: a landing page you can customize with modules of your recent songs, albums, playlists, artists and more
+  - If customization isn't your thing, there are a few presets
 - **Star ratings**: half stars, sortable
-- **Playlists**: create, delete, drag songs in, several at once with Ctrl or Shift
+- **Playlists**: two-way synced with Spotify
 - **Folders** for playlists
 - **Favourites**: songs, albums, artists and podcasts
-- **Podcasts**: at any speed from 0.5× to 3×
+- **Podcasts**: with the ability to speed them up, from 0.5× to 3×
 - **Search**: songs, artists, albums, playlists and podcasts
 - **Find on a page**: within a playlist, an album, an artist or a podcast
 
@@ -37,8 +38,8 @@ way of that are left out.
 - **Sound**: your choice of quality up to lossless, crossfade, volume levelling, exclusive mode
 - **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
 - **Queue**: in a side panel, drag songs in
-- **Devices**: move the music to your phone, a speaker or another computer, and back
-- **Tray** (Windows): a small player on its icon, and the window can close to it
+- **Devices**: you can change the playback device. It's new and might be wonky, because Riddim is PC and Mac only and the other devices are Spotify's, so please report it if it's not smooth
+- **Tray** (Windows): there's a tray icon with a matching accent color. If configured, Riddim stays open when you close the window and you can use its smaller media player
 - **Shuffle**: truly random
 - **Lyrics**
 - **Discord status**: the song, its cover and the time
@@ -47,7 +48,7 @@ way of that are left out.
 
 - **Themes**: ten, among them Catppuccin, Dracula and Nord, with any accent colour
 - **Layout**: shelves or a board for Home, compact list, resizable side panels
-- **Vinyl**: any colour, 16 finishes from marble to splatter, a tonearm that follows the song and seeks when you drag it, a flip or swap between songs, wear on records you play a lot
+- **Vinyl**: many colors and finishes. A stupid amount of combinations, roughly 1.1k without using the color picker
 
 ## Numbers
 
@@ -128,9 +129,7 @@ other Macs that takes a paid Apple Developer Program membership.
 
 ## Updates
 
-Riddim checks GitHub for a newer release when it starts and every hour, installs it,
-and offers to restart. It only installs a release that is signed with the key of
-Riddim's releases, and shows what is new afterwards.
+Auto updates, but only certified releases.
 
 ## Privacy
 
