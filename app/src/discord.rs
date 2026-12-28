@@ -310,6 +310,7 @@ mod tests {
             volume: 50,
             is_here: true,
             quality: None,
+            overlap: None,
         }
     }
 

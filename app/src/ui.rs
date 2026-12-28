@@ -368,6 +368,7 @@ impl App {
             volume: 50,
             is_here: true,
             quality: None,
+            overlap: None,
         });
         let volume = saved_volume(&store);
         let settings = Settings::saved_in(&store);
@@ -561,6 +562,7 @@ impl App {
             volume: self.volume.unwrap_or(100),
             is_here: true,
             quality: None,
+            overlap: None,
         });
         self.remember_played();
     }
@@ -863,7 +865,10 @@ impl App {
         let next_label = ahead
             .as_ref()
             .map(|ahead| self.label_for(ui, &ahead.next, is_large));
-        let ahead = ahead.filter(|ahead| self.vinyl.change(ahead.change, ahead.until_landed));
+        let ahead = ahead.filter(|ahead| {
+            let until_landed = ahead.until_landed;
+            until_landed.is_some_and(|until| self.vinyl.change(ahead.change, until))
+        });
         if ahead.is_none() {
             self.vinyl.end_change();
         }
@@ -885,10 +890,13 @@ impl App {
         };
         self.vinyl.show(ui, area, look, label, is_playing);
         if self.settings.shows_pickup {
-            let (playback, progress) = match &ahead {
-                Some(ahead) if ahead.seconds <= motion::SWING => (Some(&ahead.next), Some(0.0)),
-                Some(_) => (self.playback.as_ref(), None),
-                None => (self.playback.as_ref(), Some(self.song_progress())),
+            // It is down just as the next song begins.
+            let landing = self.next_song();
+            let landing = landing.filter(|landing| landing.seconds <= motion::SWING);
+            let (playback, progress) = match (&landing, &ahead) {
+                (Some(landing), _) => (Some(&landing.next), Some(0.0)),
+                (None, Some(_)) => (self.playback.as_ref(), None),
+                (None, None) => (self.playback.as_ref(), Some(self.song_progress())),
             };
             let song = playback.map(|playback| playback.track.uri.as_str());
             self.vinyl.pickup.show(ui, area, song, progress);
@@ -5789,36 +5797,50 @@ mod tests {
             duration_ms: 100_000,
             ..named(uri)
         };
+        let overlap = std::cell::Cell::new(Some(Duration::from_secs(5)));
         let ahead = |window: &mut Window, seconds: f32, next: Track| {
             window.app.show_at_once(song("a", "Blue"), None);
             let shown = window.app.playback.as_mut().unwrap();
             shown.clock.playing = false;
             shown.clock.position = Duration::from_secs_f32(seconds);
+            shown.overlap = overlap.get();
             window.app.up_next.list = vec![Upcoming {
                 place: 1,
                 song: next,
             }];
             let ahead = window.app.song_ahead()?;
-            Some((ahead.change, ahead.seconds.round(), ahead.next.track.uri))
+            let seconds = ahead.until_landed.map(f32::round);
+            Some((ahead.change, seconds, ahead.next.track.uri))
         };
         let crossfade = |seconds| Crossfade::all().nth(seconds);
         window.app.crossfade = crossfade(5);
         window.app.settings.changes_record = true;
+        window.app.settings.shows_pickup = false;
         assert_eq!(
             ahead(&mut window, 93.0, song("b", "Blue")),
-            Some((Change::Flip, 2.0, "b".into()))
+            Some((Change::Flip, Some(2.0), "b".into()))
         );
         assert_eq!(
             ahead(&mut window, 95.0, song("c", "Red")),
-            Some((Change::Swap, 0.0, "c".into()))
+            Some((Change::Swap, Some(0.0), "c".into()))
         );
         assert_eq!(ahead(&mut window, 99.0, song("c", "Red")), None, "overdue");
         assert_eq!(ahead(&mut window, 93.0, song("a", "Blue")), None, "itself");
         let episode = song("spotify:episode:e", "Show");
         assert_eq!(ahead(&mut window, 93.0, episode), None, "no overlap");
 
+        overlap.set(None);
+        for seconds in [20.0, 93.0, 99.0] {
+            assert_eq!(
+                ahead(&mut window, seconds, song("b", "Blue")),
+                Some((Change::Flip, None, "b".into())),
+                "it goes on without a gap, so the record stays"
+            );
+        }
+
+        overlap.set(Some(Duration::from_secs(12)));
         window.app.crossfade = crossfade(12);
-        let swap = Some((Change::Swap, 2.0, "c".into()));
+        let swap = Some((Change::Swap, Some(2.0), "c".into()));
         assert_eq!(ahead(&mut window, 86.0, song("c", "Red")), swap);
         for seconds in [Some(4), None] {
             window.app.crossfade = seconds.and_then(crossfade);
@@ -5850,12 +5872,63 @@ mod tests {
         shown.track.duration_ms = 100_000;
         shown.clock.playing = false;
         shown.clock.position = Duration::from_secs(95);
+        shown.overlap = Some(Duration::from_secs(5));
+        let until_landed = |window: &Window| window.app.song_ahead().unwrap().until_landed;
         window.app.settings.shows_pickup = false;
-        assert_eq!(window.app.song_ahead().unwrap().until_landed, 0.0);
+        assert_eq!(until_landed(&window), Some(0.0));
         window.app.settings.shows_pickup = true;
-        let ahead = window.app.song_ahead().unwrap();
-        assert_eq!(ahead.seconds, 0.0, "the pickup is down");
-        assert!(ahead.until_landed < -motion::SWING, "it already spins");
+        let seconds = window.app.next_song().unwrap().seconds;
+        assert_eq!(seconds, 0.0, "the pickup is down");
+        assert!(until_landed(&window).unwrap() < -motion::SWING, "it spins");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_next_song_begins_at_the_end_or_earlier_by_what_they_overlap() {
+        let (store, mut window) = with_playlists("next-song");
+        window.app.show_at_once(named("a"), None);
+        let b = || {
+            vec![Upcoming {
+                place: 1,
+                song: named("b"),
+            }]
+        };
+        window.app.up_next.list = b();
+        let next = |window: &mut Window, seconds: f32, overlap: Option<u64>| {
+            let shown = window.app.playback.as_mut().unwrap();
+            shown.track.duration_ms = 100_000;
+            shown.clock.playing = false;
+            shown.clock.position = Duration::from_secs_f32(seconds);
+            shown.overlap = overlap.map(Duration::from_secs);
+            let next = window.app.next_song()?;
+            Some((next.next.track.uri, next.seconds.round()))
+        };
+        let in_seconds = |song: &str, seconds: f32| Some((song.to_owned(), seconds));
+        assert_eq!(next(&mut window, 99.0, None), in_seconds("b", 1.0));
+        assert_eq!(next(&mut window, 100.0, None), in_seconds("b", 0.0));
+        assert_eq!(next(&mut window, 102.0, None), in_seconds("b", -2.0));
+        assert_eq!(next(&mut window, 104.0, None), None, "it did not come");
+        assert_eq!(next(&mut window, 94.0, Some(5)), in_seconds("b", 1.0));
+        assert_eq!(next(&mut window, 87.0, Some(12)), in_seconds("b", 1.0));
+        assert_eq!(next(&mut window, 99.0, Some(200)), None, "odd overlap");
+
+        window.app.options.repeat = Repeat::One;
+        assert_eq!(next(&mut window, 99.0, None), in_seconds("a", 1.0));
+        window.app.up_next.list.clear();
+        assert_eq!(next(&mut window, 99.0, None), in_seconds("a", 1.0));
+        window.app.options.repeat = Repeat::Off;
+        assert_eq!(next(&mut window, 99.0, None), None, "the last song");
+
+        window.app.up_next.list = b();
+        let shown = window.app.playback.as_mut().unwrap();
+        shown.track.duration_ms = 0;
+        shown.clock.position = Duration::from_secs(1);
+        assert!(window.app.next_song().is_none(), "of unknown length");
+        let shown = window.app.playback.as_mut().unwrap();
+        shown.track.duration_ms = 100_000;
+        shown.clock.position = Duration::from_secs(99);
+        shown.is_here = false;
+        assert!(window.app.next_song().is_none(), "another device plays");
         fs::remove_dir_all(store.root()).unwrap();
     }
 
@@ -5869,14 +5942,20 @@ mod tests {
             place: 1,
             song: named("b"),
         }];
+        let overlap = std::cell::Cell::new(None);
         let go_to = |window: &mut Window, seconds: f32| {
             let shown = window.app.playback.as_mut().unwrap();
             shown.track.duration_ms = 100_000;
             shown.clock.playing = false;
             shown.clock.position = Duration::from_secs_f32(seconds);
+            shown.overlap = overlap.get();
             window.draw(Vec::new());
             window.app.vinyl.is_changing()
         };
+        for seconds in [60.0, 91.9, 94.0, 96.9, 99.9] {
+            assert!(!go_to(&mut window, seconds), "it goes on without a gap");
+        }
+        overlap.set(Some(Duration::from_secs(5)));
         assert!(!go_to(&mut window, 60.0));
         assert!(!go_to(&mut window, 94.0), "sought to there");
         assert!(!go_to(&mut window, 60.0));
