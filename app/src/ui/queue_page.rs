@@ -48,7 +48,11 @@ impl App {
         }
         if let Some(dragged) = response.dnd_release_payload::<DraggedSong>() {
             landing::land(ui.ctx(), response.rect.center());
-            self.queue_all(&dragged, None);
+            // One that is queued already goes to the end, and is not added again.
+            match dragged.queued {
+                Some(id) => self.command(Command::MoveQueued { id, before: None }),
+                None => self.queue_all(&dragged, None),
+            }
         }
         if !pressed(ui, &response) {
             return;

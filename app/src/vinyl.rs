@@ -257,7 +257,9 @@ impl Vinyl {
         // A frame after a long wait must not make the record jump.
         let elapsed = ui.input(|input| input.stable_dt).min(0.1);
         self.angle = (self.angle + speed * elapsed * TAU / SECONDS_PER_TURN) % TAU;
-        if playing {
+        // Nobody sees a minimized window turn.
+        let is_minimized = ui.input(|input| input.viewport().minimized == Some(true));
+        if playing && !is_minimized {
             // A change is too fast to leave out frames.
             let wait = if is_in_place { FRAME } else { Duration::ZERO };
             ui.ctx().request_repaint_after(wait);

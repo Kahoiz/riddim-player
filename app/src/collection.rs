@@ -2,6 +2,7 @@
 //! The sidebar and the folder page show it and report clicks back.
 
 use std::{
+    collections::HashSet,
     f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
@@ -378,9 +379,16 @@ impl Collection {
 
     /// The playlists that are in no folder.
     pub fn loose(&self) -> Vec<&Playlist> {
+        // Asked on every frame: each playlist is looked up once, and not in
+        // every folder.
+        let held: HashSet<&str> = self
+            .folders
+            .iter()
+            .flat_map(|folder| folder.items.iter().map(String::as_str))
+            .collect();
         self.playlists
             .iter()
-            .filter(|playlist| self.folders.holding(&playlist.uri).is_none())
+            .filter(|playlist| !held.contains(playlist.uri.as_str()))
             .collect()
     }
 

@@ -9,10 +9,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use tokio::process::Command;
 
 use crate::soloist::{self, EXECUTABLE, without_window};
+
+/// Many times a Soloist or a Riddim.
+pub const LARGEST_DOWNLOAD: usize = 512 * 1024 * 1024;
 
 const DOWNLOADS: &str = "https://soloist-builds.spotifycdn.com";
 const ARCHIVE: Option<&str> = if cfg!(all(windows, target_arch = "x86_64")) {
@@ -139,7 +142,21 @@ fn age(built: SystemTime) -> Duration {
 
 async fn fetch(address: &str) -> Result<Vec<u8>> {
     let answer = client()?.get(address).send().await?.error_for_status()?;
-    Ok(answer.bytes().await?.into())
+    body(answer, LARGEST_DOWNLOAD).await
+}
+
+/// All of an answer, which is kept in memory: one that goes on and on is
+/// given up at `most` bytes.
+pub async fn body(mut answer: reqwest::Response, most: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= most,
+            "the download is larger than {most} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub fn client() -> Result<reqwest::Client> {

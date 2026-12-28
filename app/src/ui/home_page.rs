@@ -1,7 +1,12 @@
 //! The front page. Its modules are moved by their heading and resized by their
 //! corner, and always fit the grid.
 
-use std::{fmt::Debug, hash::Hash, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    hash::Hash,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id,
@@ -42,6 +47,8 @@ mod presets;
 use adding::Adding;
 
 /// Between modules, both ways.
+/// Spotify has new music on most days.
+const NEW_RELEASES_ASKED_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const GAP: f32 = 10.0;
 const ROW: f32 = 48.0;
 /// Clear of the corners that modules are resized by.
@@ -170,6 +177,7 @@ impl Grid {
 
 impl App {
     pub(super) fn home_page(&mut self, ui: &mut Ui) {
+        self.ask_for_new_releases();
         // Below all that is on the page, which has menus of its own.
         let page = ui.interact(ui.max_rect(), Id::unique("home page"), Sense::CLICK);
         page.context_menu(|ui| self.kinds(ui));
@@ -253,11 +261,18 @@ impl App {
         }
     }
 
-    /// Once, when a module shows them.
+    /// When a module shows them, and again now and then: Riddim can stay
+    /// open for days, and the first time may have failed.
     pub(super) fn ask_for_new_releases(&mut self) {
+        let is_due = self
+            .new_releases_asked
+            .is_none_or(|asked| asked.elapsed() >= NEW_RELEASES_ASKED_EVERY);
+        if !is_due {
+            return;
+        }
         let mut modules = self.home.modules.iter();
-        let is_shown = modules.any(|module| module.kind == Kind::NewReleases);
-        if is_shown && !std::mem::replace(&mut self.new_releases_asked, true) {
+        if modules.any(|module| module.kind == Kind::NewReleases) {
+            self.new_releases_asked = Some(Instant::now());
             self.request(Request::NewReleases);
         }
     }

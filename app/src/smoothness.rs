@@ -125,7 +125,7 @@ impl Test {
         let mut cover_ids = Vec::new();
         for entry in fs::read_dir(store.root().join("covers"))?.take(200) {
             let id = entry?.file_name().to_string_lossy().into_owned();
-            let image = decode(&fs::read(store.cover_path(&id))?)?;
+            let image = decode(&fs::read(store.cover_path(&id)?)?)?;
             covers.loaded(context, id.clone(), image);
             cover_ids.push(id);
         }

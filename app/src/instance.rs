@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     },
     core::w,
@@ -68,7 +68,12 @@ impl First {
         thread::spawn(move || {
             loop {
                 // SAFETY: the event is never closed while Riddim runs.
-                unsafe { WaitForSingleObject(HANDLE(self.event as _), INFINITE) };
+                let waited = unsafe { WaitForSingleObject(HANDLE(self.event as _), INFINITE) };
+                if waited != WAIT_OBJECT_0 {
+                    // Waiting again would fail again, at once and for ever.
+                    log::warn!("no longer hearing other Riddims: {waited:?}");
+                    return;
+                }
                 IS_ASKED_TO_OPEN.store(true, Ordering::Relaxed);
                 wake();
             }

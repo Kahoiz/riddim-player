@@ -11,6 +11,14 @@ pub struct Device {
     pub is_this: bool,
 }
 
+/// What is known of the devices since they were last asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Listed {
+    Awaited,
+    Failed,
+    Known(Vec<Device>),
+}
+
 impl Device {
     pub fn shown_name(&self) -> &str {
         if self.is_this {

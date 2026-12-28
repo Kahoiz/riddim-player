@@ -4000,6 +4000,7 @@ dependencies = [
  "protobuf",
  "raw-window-handle",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "souvlaki",

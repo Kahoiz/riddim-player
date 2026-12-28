@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     fmt, fs,
+    io::Cursor,
     path::PathBuf,
     sync::{
         Arc,
@@ -16,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use eframe::egui::{self, ColorImage};
-use image::{DynamicImage, imageops::FilterType};
+use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
 use tokio::{
     runtime,
     sync::{
@@ -65,6 +66,8 @@ const WIDEST_BANNER: u32 = 1280;
 const GLOW_SIZE: u32 = 64;
 const GLOW_BLUR: f32 = 3.0;
 const LONGEST_CHANGE: Duration = Duration::from_secs(20);
+/// Enough for a picture of 4000 points each way.
+const MOST_MEMORY_FOR_A_PICTURE: u64 = 64 * 1024 * 1024;
 
 pub enum Request {
     Playlists,
@@ -200,7 +203,10 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Crossfade(Crossfade),
     Quality(Quality),
-    Devices(Vec<crate::devices::Device>),
+    /// It could not be loaded, and may be asked for again.
+    CoverFailed(String),
+    /// `None` when Spotify did not tell.
+    Devices(Option<Vec<crate::devices::Device>>),
     Speed(f32),
     RatedSongs(Vec<Track>),
     /// Newest first.
@@ -445,7 +451,10 @@ impl Library {
                 // A missing cover only leaves its placeholder.
                 match self.cover(id, decode).await {
                     Ok(image) => self.show_cover(id, image),
-                    Err(error) => log::warn!("cover {id}: {error:#}"),
+                    Err(error) => {
+                        log::warn!("cover {id}: {error:#}");
+                        self.events.send(Event::CoverFailed(id.clone()));
+                    }
                 }
                 return;
             }
@@ -455,7 +464,10 @@ impl Library {
                         self.show_cover(&glow_of(id), glow);
                         self.show_cover(id, picture);
                     }
-                    Err(error) => log::warn!("banner {id}: {error:#}"),
+                    Err(error) => {
+                        log::warn!("banner {id}: {error:#}");
+                        self.events.send(Event::CoverFailed(id.clone()));
+                    }
                 }
                 return;
             }
@@ -697,9 +709,11 @@ impl Library {
 
     async fn set_speed(&self, speed: f32) -> Result<()> {
         let changed = self.spotify.set_speed(speed).await;
-        if changed.is_err() {
+        if changed.is_err()
             // The window shows the one that was chosen.
-            self.speed().await?;
+            && let Err(error) = self.speed().await
+        {
+            log::warn!("{error:#}");
         }
         changed.context(Failed("Couldn't change the speed"))
     }
@@ -708,15 +722,15 @@ impl Library {
         // Without a Soloist that has run, no device is this computer.
         let this = soloist::device_id(&self.store.root().join(SOLOIST)).await;
         let devices = self.spotify.devices(this.ok().as_deref()).await;
-        let failed = Failed("Couldn't find your devices");
-        self.events.send(Event::Devices(devices.context(failed)?));
-        Ok(())
+        let devices = devices.context(Failed("Couldn't find your devices"));
+        self.events
+            .send(Event::Devices(devices.as_ref().ok().cloned()));
+        devices.map(|_| ())
     }
 
     async fn play_on(&self, device: &str) -> Result<()> {
         let moved = self.spotify.play_on(device).await;
-        moved.context(Failed("Couldn't play on that device"))?;
-        self.devices().await
+        moved.context(Failed("Couldn't play on that device"))
     }
 
     async fn quality(&self) {
@@ -954,9 +968,10 @@ impl Library {
         let remove = async {
             let mut removed = self.last_removal.lock().await;
             removed.clear();
-            for song in songs {
-                let places = self.spotify.remove_song(playlist, song).await?;
-                let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+            // One change and one saved list, however many songs they are.
+            let places = self.spotify.remove_songs(playlist, songs).await?;
+            let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+            for (song, places) in songs.iter().zip(places) {
                 let index = saved.iter().position(|track| track.uri == *song);
                 removed.push(Removal {
                     playlist: playlist.to_owned(),
@@ -965,9 +980,8 @@ impl Library {
                     index: index.unwrap_or(saved.len()),
                 });
                 saved.retain(|track| track.uri != *song);
-                self.store.write(playlist, &saved)?;
             }
-            Ok(())
+            self.store.write(playlist, &saved)
         };
         if let Err(error) = self.change(remove).await {
             self.show_saved(playlist);
@@ -981,18 +995,28 @@ impl Library {
     async fn put_back(&self, playlist: &str, songs: &[Track]) -> Result<()> {
         let put_back = async {
             let mut removed = self.last_removal.lock().await;
+            let mut back = Vec::new();
             while let Some(removal) = removed.pop() {
                 let song = songs.iter().find(|song| song.uri == removal.song);
                 // It was not removed after all, or from another playlist.
-                let Some(song) = song.filter(|_| removal.playlist == playlist) else {
-                    continue;
-                };
-                self.spotify.put_back(playlist, &removal.places).await?;
-                let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
-                saved.insert(removal.index.min(saved.len()), song.clone());
-                self.store.write(playlist, &saved)?;
+                if let Some(song) = song.filter(|_| removal.playlist == playlist) {
+                    back.push((song, removal));
+                }
             }
-            Ok(())
+            if back.is_empty() {
+                return Ok(());
+            }
+            // One change and one saved list, however many songs they are.
+            let places: Vec<Vec<Place>> = back
+                .iter_mut()
+                .map(|(_, removal)| std::mem::take(&mut removal.places))
+                .collect();
+            self.spotify.put_back(playlist, &places).await?;
+            let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+            for (song, removal) in back {
+                saved.insert(removal.index.min(saved.len()), song.clone());
+            }
+            self.store.write(playlist, &saved)
         };
         let result = self.change(put_back).await;
         self.show_saved(playlist);
@@ -1111,7 +1135,7 @@ impl Library {
             let bytes = self.spotify.picture(id).await?;
             return tokio::task::spawn_blocking(move || decode(&bytes)).await?;
         }
-        let path = self.store.cover_path(id);
+        let path = self.store.cover_path(id)?;
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -1190,8 +1214,18 @@ struct Banner {
     glow: ColorImage,
 }
 
+/// Pictures come from the network: one that claims to be huge is refused
+/// instead of filling the memory.
+fn picture(bytes: &[u8]) -> Result<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MOST_MEMORY_FOR_A_PICTURE);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
 fn decode_banner(bytes: &[u8]) -> Result<Banner> {
-    let mut image = image::load_from_memory(bytes).context("decoding a banner")?;
+    let mut image = picture(bytes).context("decoding a banner")?;
     if image.width() > WIDEST_BANNER {
         image = image.resize(WIDEST_BANNER, WIDEST_BANNER, FilterType::Triangle);
     }
@@ -1205,7 +1239,7 @@ fn decode_banner(bytes: &[u8]) -> Result<Banner> {
 /// Always a square, cut from the middle: portraits come in any shape, and music
 /// videos have a wide picture instead of a cover, many times as large.
 pub fn decode(bytes: &[u8]) -> Result<ColorImage> {
-    let mut image = image::load_from_memory(bytes).context("decoding a cover")?;
+    let mut image = picture(bytes).context("decoding a cover")?;
     let side = image.width().min(image.height()).min(LARGEST_COVER);
     if (image.width(), image.height()) != (side, side) {
         image = image.resize_to_fill(side, side, FilterType::Triangle);

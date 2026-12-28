@@ -107,12 +107,14 @@ pub struct Clock {
     pub playing: bool,
     pub position: Duration,
     pub at: Instant,
+    /// How much faster than time the position moves, as podcasts can.
+    pub speed: f32,
 }
 
 impl Clock {
     pub fn now(&self) -> Duration {
         if self.playing {
-            self.position + self.at.elapsed()
+            self.position + self.at.elapsed().mul_f32(self.speed)
         } else {
             self.position
         }
@@ -238,6 +240,14 @@ pub async fn run(
                     (kept, stopped) = player.leave().await;
                     stopped.map(|()| End::Restart)
                 } else {
+                    // Soloist is gone, and nothing plays any more.
+                    if result.is_err()
+                        && let Some(mut shown) = player.shown.clone()
+                        && shown.clock.playing
+                    {
+                        shown.clock = stopped_at(shown.clock.now());
+                        events.send(Event::Playback(shown));
+                    }
                     let queued = player.queue.queued().cloned().collect();
                     kept.queue = Queue::with_queued(player.queue.options(), queued);
                     result
@@ -714,6 +724,23 @@ impl<'a> Player<'a> {
     }
 
     fn tell_up_next(&mut self) {
+        // On every turn of the loop, so nothing is copied to find out that
+        // nothing changed.
+        let songs = &self.songs;
+        let upcoming = self.queue.rest_of_list().take(UPCOMING);
+        let mut upcoming = upcoming.filter_map(|(place, index)| Some((place, songs.get(index)?)));
+        let is_told = self.up_next_told.as_ref().is_some_and(|told| {
+            told.source == self.list
+                && told.queued.iter().eq(self.queue.queued())
+                && told
+                    .list
+                    .iter()
+                    .all(|told| upcoming.next() == Some((told.place, &told.song)))
+                && upcoming.next().is_none()
+        });
+        if is_told {
+            return;
+        }
         let list = self
             .queue
             .rest_of_list()
@@ -730,10 +757,8 @@ impl<'a> Player<'a> {
             list,
             source,
         };
-        if self.up_next_told.as_ref() != Some(&up_next) {
-            self.events.send(Event::UpNext(up_next.clone()));
-            self.up_next_told = Some(up_next);
-        }
+        self.events.send(Event::UpNext(up_next.clone()));
+        self.up_next_told = Some(up_next);
     }
 
     async fn act(&mut self, action: Option<Action>) -> Result<()> {
@@ -1003,6 +1028,7 @@ impl<'a> Player<'a> {
                 playing: true,
                 position,
                 at: Instant::now(),
+                speed: shown.clock.speed,
             };
             self.queue.started_over();
             self.show(shown);
@@ -1065,15 +1091,23 @@ fn unix_ms() -> Result<u64> {
 
 fn clock(position: &Value, playing: bool, now_ms: u64) -> Clock {
     let measured_at = position["timestamp_ms"].as_u64().unwrap_or(now_ms);
-    let since = if playing {
-        now_ms.saturating_sub(measured_at)
+    // Soloist tells 0 for a song that stands still, which `playing` tells already.
+    let told = position["speed"].as_f64().unwrap_or(1.0) as f32;
+    let speed = if told.is_finite() && told > 0.0 {
+        told
     } else {
-        0
+        1.0
+    };
+    let since = if playing {
+        Duration::from_millis(now_ms.saturating_sub(measured_at)).mul_f32(speed)
+    } else {
+        Duration::ZERO
     };
     Clock {
         playing,
-        position: Duration::from_millis(position["position_ms"].as_u64().unwrap_or(0) + since),
+        position: Duration::from_millis(position["position_ms"].as_u64().unwrap_or(0)) + since,
         at: Instant::now(),
+        speed,
     }
 }
 
@@ -1082,6 +1116,7 @@ fn stopped_at(position: Duration) -> Clock {
         playing: false,
         position,
         at: Instant::now(),
+        speed: 1.0,
     }
 }
 
@@ -1175,6 +1210,32 @@ mod tests {
     fn a_playing_position_counts_the_time_since_it_was_measured() {
         assert_eq!(position_at(5400, true), Duration::from_millis(1400));
         assert_eq!(position_at(5400, false), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_podcast_that_plays_faster_is_further_than_the_time_since() {
+        let at_speed = |speed: Value| {
+            let position = json!({"position_ms": 1000, "timestamp_ms": 5000, "speed": speed});
+            clock(&position, true, 5400)
+        };
+        let fast = at_speed(json!(1.5));
+        assert_eq!(fast.position, Duration::from_millis(1600));
+        assert_eq!(fast.speed, 1.5);
+        let later = Clock {
+            at: fast.at - Duration::from_secs(2),
+            ..fast
+        };
+        assert!(
+            later.now() >= Duration::from_millis(4600),
+            "and goes on faster"
+        );
+        assert!(later.now() < Duration::from_millis(4700));
+        // What cannot be a speed counts as the usual one.
+        for odd in [json!(0.0), json!(-2.0), json!(null), json!("fast")] {
+            let clock = at_speed(odd);
+            assert_eq!(clock.speed, 1.0);
+            assert_eq!(clock.position, Duration::from_millis(1400));
+        }
     }
 
     #[test]

@@ -2,13 +2,16 @@
 //! each other informed through. The Web API refuses to list them for the
 //! session Riddim has.
 
+use std::time::Duration;
+
 use anyhow::{Context as _, Result};
-use futures_util::StreamExt;
-use librespot_core::Session;
+use futures_util::{FutureExt, StreamExt};
+use librespot_core::{Session, dealer::Subscription};
 use librespot_protocol::connect::{
     Capabilities, Cluster, Device as Told, DeviceInfo, PutStateReason, PutStateRequest,
 };
 use protobuf::Message as _;
+use tokio::{sync::Mutex, time::timeout};
 
 use crate::devices::Device;
 
@@ -16,12 +19,28 @@ const CONNECTIONS: &str = "hm://pusher/v1/connections/";
 const CONNECTION_ID: &str = "Spotify-Connection-Id";
 /// Never shown: it does not play and is hidden.
 const NAME: &str = "Riddim";
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+/// Where Spotify tells which connection it answers on. Only one asks at a
+/// time: a session can be connected just once, and Riddim is one device.
+#[derive(Default)]
+pub struct Connection(Mutex<Option<Subscription>>);
 
 /// Spotify only tells a device about the others, so Riddim is one for as long
 /// as it asks: a hidden one that cannot play. `this` is the id of Riddim's
 /// own player.
-pub async fn devices(session: &Session, this: Option<&str>) -> Result<Vec<Device>> {
-    connect(session).await?;
+pub async fn devices(
+    session: &Session,
+    connection: &Connection,
+    this: Option<&str>,
+) -> Result<Vec<Device>> {
+    let mut told = connection.0.lock().await;
+    if let Err(error) = connect(session, &mut told).await {
+        // It cannot be connected a second time, so the next try gets a new one.
+        session.shutdown();
+        *told = None;
+        return Err(error);
+    }
     let hello = hello(session);
     let told = session.spclient().put_connect_state_request(&hello).await;
     let told = told.context("asking Spotify for the devices");
@@ -41,15 +60,27 @@ pub async fn play_on(session: &Session, device: &str) -> Result<()> {
 }
 
 /// Once for a session: the service asks for the connection it may answer on.
-async fn connect(session: &Session) -> Result<()> {
-    if !session.connection_id().is_empty() {
+/// Spotify names a new one whenever the session had to connect again.
+async fn connect(session: &Session, told: &mut Option<Subscription>) -> Result<()> {
+    if let Some(connections) = told
+        .as_mut()
+        .filter(|_| !session.connection_id().is_empty())
+    {
+        while let Some(Some(connection)) = connections.next().now_or_never() {
+            if let Some(id) = connection.headers.get(CONNECTION_ID) {
+                session.set_connection_id(id);
+            }
+        }
         return Ok(());
     }
     let mut connections = session.dealer().add_listen_for(CONNECTIONS)?;
     session.dealer().start().await?;
-    let connection = connections.next().await.context("Spotify hung up")?;
+    let connection = timeout(LONGEST_WAIT, connections.next()).await;
+    let connection = connection.context("Spotify named no connection in time")?;
+    let connection = connection.context("Spotify hung up")?;
     let id = connection.headers.get(CONNECTION_ID);
     session.set_connection_id(id.context("Spotify named no connection")?);
+    *told = Some(connections);
     Ok(())
 }
 

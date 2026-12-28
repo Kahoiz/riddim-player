@@ -133,6 +133,7 @@ struct WriteRequest {
 pub struct Spotify {
     cache: Cache,
     session: Mutex<Option<Session>>,
+    connection: connect::Connection,
 }
 
 impl Spotify {
@@ -141,6 +142,7 @@ impl Spotify {
         Ok(Self {
             cache,
             session: Mutex::new(None),
+            connection: connect::Connection::default(),
         })
     }
 
@@ -438,7 +440,7 @@ impl Spotify {
     /// Of the device Spotify knows by `device_id`.
     /// `this` is Riddim's own player, if it has one that Spotify knows.
     pub async fn devices(&self, this: Option<&str>) -> Result<Vec<crate::devices::Device>> {
-        connect::devices(&self.session().await?, this).await
+        connect::devices(&self.session().await?, &self.connection, this).await
     }
 
     pub async fn play_on(&self, device: &str) -> Result<()> {
@@ -732,20 +734,29 @@ impl Spotify {
             .context("adding the songs to the playlist")
     }
 
-    /// Every copy of it. Gives where they were.
-    pub async fn remove_song(&self, playlist: &str, song: &str) -> Result<Vec<Place>> {
-        let songs = [song.to_owned()];
-        let places = places_of(&songs, &self.playlist_items(playlist).await?);
-        self.change_playlist(playlist, |_| vec![remove(song)])
-            .await
-            .context("removing the song from the playlist")?;
+    /// Every copy of each, in one change however many they are. Gives where
+    /// each was once those before it were gone.
+    pub async fn remove_songs(&self, playlist: &str, songs: &[String]) -> Result<Vec<Vec<Place>>> {
+        let places = places_one_by_one(songs, self.playlist_items(playlist).await?);
+        // Spotify refuses the whole change for one song that is not there.
+        let there = songs
+            .iter()
+            .zip(&places)
+            .filter(|(_, places)| !places.is_empty());
+        let changes: Vec<Op> = there.map(|(song, _)| remove(song)).collect();
+        if !changes.is_empty() {
+            self.change_playlist(playlist, |_| changes)
+                .await
+                .context("removing the songs from the playlist")?;
+        }
         Ok(places)
     }
 
-    pub async fn put_back(&self, playlist: &str, places: &[Place]) -> Result<()> {
-        self.change_playlist(playlist, |length| put_back(places, length))
+    /// In one change. The song that was removed last is first.
+    pub async fn put_back(&self, playlist: &str, songs: &[Vec<Place>]) -> Result<()> {
+        self.change_playlist(playlist, |length| put_all_back(songs, length))
             .await
-            .context("putting the song back in the playlist")
+            .context("putting the songs back in the playlist")
     }
 
     /// `changes` gets the length of the playlist.
@@ -982,6 +993,30 @@ fn places_of(uris: &[String], items: &[Item]) -> Vec<Place> {
             added_at: item.attributes.timestamp,
         })
         .collect()
+}
+
+/// As if they were removed one after the other, so that they can be put back
+/// one after the other, the last first.
+fn places_one_by_one(songs: &[String], mut items: Vec<Item>) -> Vec<Vec<Place>> {
+    let one = |song: &String| {
+        let places = places_of(std::slice::from_ref(song), &items);
+        if !places.is_empty() {
+            items.retain(|item| item.uri() != song);
+        }
+        places
+    };
+    songs.iter().map(one).collect()
+}
+
+/// The list is longer by each song that is back.
+fn put_all_back(songs: &[Vec<Place>], length: usize) -> Vec<Op> {
+    let mut back = 0;
+    let mut changes = Vec::new();
+    for places in songs {
+        changes.extend(put_back(places, length + back));
+        back += places.len();
+    }
+    changes
 }
 
 /// `length` is that of the list now, which may have changed meanwhile.
@@ -1567,6 +1602,27 @@ mod tests {
         ] {
             assert!(file_id(id).is_none(), "{id}");
         }
+    }
+
+    #[test]
+    fn several_removed_songs_go_back_where_they_were_in_one_change() {
+        let whole = ["a", "b", "c", "a", "d", "e"];
+        let items: Vec<Item> = whole.into_iter().map(item).collect();
+        // One that is not there, and one that is named twice.
+        let removed = ["a", "x", "d", "a", "b"].map(str::to_owned);
+
+        let places = places_one_by_one(&removed, items);
+
+        let counts: Vec<usize> = places.iter().map(Vec::len).collect();
+        assert_eq!(counts, [2, 0, 1, 0, 1], "every copy, once");
+        let mut left: Vec<String> = ["c", "e"].map(str::to_owned).to_vec();
+        let last_first: Vec<Vec<Place>> = places.into_iter().rev().collect();
+        for op in put_all_back(&last_first, left.len()) {
+            let at = usize::try_from(op.add.from_index()).unwrap();
+            left.insert(at, op.add.items[0].uri().to_owned());
+        }
+        assert_eq!(left, whole);
+        assert!(put_all_back(&[], 3).is_empty());
     }
 
     #[test]

@@ -8,14 +8,15 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     StatusCode,
     header::{ACCEPT, USER_AGENT},
 };
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 
-use crate::installation::{client, remove_folder, unpack};
+use crate::installation::{LARGEST_DOWNLOAD, body, client, remove_folder, unpack};
 
 pub const CHECKED_EVERY: Duration = Duration::from_secs(60 * 60);
 const LATEST: &str = "https://api.github.com/repos/Kahoiz/riddim-player/releases/latest";
@@ -31,6 +32,17 @@ const PACKAGE: Option<(&str, &str)> = if cfg!(debug_assertions) {
 } else {
     None
 };
+/// The public half of the key that every release is signed with. Its other
+/// half is with whoever releases Riddim, so that nobody else can make
+/// installed Riddims run their program: not even with the account on GitHub.
+const RELEASE_KEY: [u8; 32] = [
+    231, 166, 127, 89, 51, 43, 232, 11, 162, 227, 6, 167, 124, 60, 143, 13, 1, 57, 186, 226, 135,
+    18, 239, 80, 111, 11, 165, 84, 43, 71, 107, 100,
+];
+/// What the file with the signature of an archive is called after it.
+const SIGNATURE: &str = ".sig";
+/// An Ed25519 signature has 64 bytes.
+const LARGEST_SIGNATURE: usize = 1024;
 /// Among the data of Riddim, where nobody comes across it.
 const FOLDER: &str = "update";
 /// Beside a program that is on another drive than the data, as only on the same
@@ -46,6 +58,8 @@ pub struct Updates {
     releases: String,
     archive: &'static str,
     program: &'static str,
+    /// Whose signature an archive needs.
+    key: Vec<u8>,
     running: PathBuf,
     /// The program itself, or on a Mac the app it is in.
     installed: PathBuf,
@@ -105,6 +119,7 @@ impl Updates {
             releases: format!("{all}?per_page={MOST_RELEASES}"),
             archive,
             program,
+            key: RELEASE_KEY.to_vec(),
             running,
             folder: data.join(FOLDER),
             folder_beside: installed.with_file_name(FOLDER_BESIDE),
@@ -140,10 +155,14 @@ impl Updates {
         }
         let asset = release.assets.iter().find(|it| it.name == self.archive);
         let asset = asset.with_context(|| format!("{tag} has no {}", self.archive))?;
-        match self.install(asset, &self.folder).await {
+        let signature = format!("{}{SIGNATURE}", self.archive);
+        let signature = release.assets.iter().find(|it| it.name == signature);
+        let signature = signature.with_context(|| format!("{tag} is not signed"))?;
+        let content = self.signed(asset, signature).await?;
+        match self.install(&content, &self.folder).await {
             Err(error) if is_on_another_drive(&error) => {
                 remove_folder(&self.folder)?;
-                self.install(asset, &self.folder_beside).await?;
+                self.install(&content, &self.folder_beside).await?;
             }
             result => result?,
         }
@@ -186,13 +205,29 @@ impl Updates {
             .collect())
     }
 
-    async fn install(&self, asset: &Asset, folder: &Path) -> Result<()> {
+    /// The archive, once it is sure that it was made by who releases Riddim.
+    async fn signed(&self, archive: &Asset, signature: &Asset) -> Result<Vec<u8>> {
+        let content = self.download(archive, LARGEST_DOWNLOAD).await?;
+        let signature = self.download(signature, LARGEST_SIGNATURE).await?;
+        let is_signed = UnparsedPublicKey::new(&ED25519, &self.key).verify(&content, &signature);
+        ensure!(
+            is_signed.is_ok(),
+            "{} is not signed with the key of Riddim's releases",
+            archive.name
+        );
+        Ok(content)
+    }
+
+    async fn download(&self, asset: &Asset, most: usize) -> Result<Vec<u8>> {
+        let answer = self.ask(&asset.url, "application/octet-stream").await?;
+        body(answer.error_for_status()?, most).await
+    }
+
+    async fn install(&self, content: &[u8], folder: &Path) -> Result<()> {
         remove_folder(folder)?;
         let files = folder.join("files");
         fs::create_dir_all(&files).with_context(|| format!("creating {}", files.display()))?;
         let archive = folder.join(self.archive);
-        let answer = self.ask(&asset.url, "application/octet-stream").await?;
-        let content = answer.error_for_status()?.bytes().await?;
         tokio::fs::write(&archive, content)
             .await
             .with_context(|| format!("writing {}", archive.display()))?;
@@ -252,6 +287,10 @@ fn version(tag: &str) -> Option<[u32; 3]> {
 mod tests {
     use std::process::{self, Command};
 
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -274,6 +313,9 @@ mod tests {
             .output()
             .unwrap();
         assert!(tar.status.success());
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+        let signature = key.sign(&tar.stdout).as_ref().to_vec();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -282,6 +324,8 @@ mod tests {
             "assets": [
                 {"name": "licences.txt", "url": "elsewhere"},
                 {"name": "Riddim.tar.gz", "url": format!("{address}/file")},
+                {"name": "Riddim.tar.gz.sig", "url": format!("{address}/signature")},
+                {"name": "Riddim-Unsigned.tar.gz", "url": format!("{address}/file")},
             ],
         });
         let release = release.to_string().into_bytes();
@@ -305,6 +349,8 @@ mod tests {
                     ("200 OK", release.clone())
                 } else if request.starts_with("get /releases ") {
                     ("200 OK", all.clone())
+                } else if request.starts_with("get /signature ") {
+                    ("200 OK", signature.clone())
                 } else if request.starts_with("get /file ") {
                     ("200 OK", tar.stdout.clone())
                 } else {
@@ -323,6 +369,7 @@ mod tests {
             releases: format!("{address}/releases"),
             archive: "Riddim.tar.gz",
             program: "riddim",
+            key: key.public_key().as_ref().to_vec(),
             running: directory.join("riddim"),
             installed: directory.join("riddim"),
             folder: directory.join("data/update"),
@@ -336,6 +383,43 @@ mod tests {
 
     fn remove(updates: &Updates) {
         fs::remove_dir_all(updates.installed.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_that_is_not_signed_with_the_key_is_not_installed() {
+        let mut updates = github("forged", "v0.10.0", "riddim").await;
+        let own = std::mem::take(&mut updates.key);
+        let mut others = own.clone();
+        others[0] ^= 1;
+        for key in [others, Vec::new(), RELEASE_KEY.to_vec()] {
+            updates.key = key;
+            let refused = updates.install_newer("0.9.1").await.unwrap_err();
+            assert!(format!("{refused:#}").contains("not signed with the key"));
+            assert_eq!(installed(&updates), "old");
+            assert!(!updates.folder.exists(), "nothing of it is kept");
+        }
+
+        updates.key = own;
+        updates.archive = "Riddim-Unsigned.tar.gz";
+        let refused = updates.install_newer("0.9.1").await.unwrap_err();
+        assert!(format!("{refused:#}").contains("is not signed"));
+        assert_eq!(installed(&updates), "old");
+        remove(&updates);
+    }
+
+    #[test]
+    fn the_key_of_the_releases_is_one_that_signatures_are_checked_with() {
+        // What sign.sh made of a file that holds "Riddim".
+        let signature = [
+            255, 157, 115, 145, 160, 148, 254, 85, 210, 92, 135, 213, 78, 42, 4, 214, 2, 29, 171,
+            104, 115, 147, 210, 240, 75, 126, 15, 32, 21, 78, 6, 221, 149, 135, 98, 33, 168, 46,
+            179, 226, 54, 83, 16, 102, 88, 53, 206, 170, 182, 163, 193, 93, 177, 184, 67, 168, 15,
+            73, 245, 156, 114, 196, 160, 0,
+        ];
+        let key = UnparsedPublicKey::new(&ED25519, RELEASE_KEY);
+        assert!(key.verify(b"Riddim", &signature).is_ok());
+        assert!(key.verify(b"riddim", &signature).is_err());
+        assert!(key.verify(b"", &[0; 64]).is_err());
     }
 
     #[tokio::test]

@@ -71,6 +71,7 @@ use crate::{
     collection::{Collection, DraggedSong, Opened},
     covers::{self, Covers},
     crossfade::Crossfade,
+    devices::Listed,
     discord::{self, Listening},
     folder_page, found,
     home::{HOME, Home, Item, Kind, NEW_RELEASES, RATED, Rated, Recents},
@@ -163,7 +164,7 @@ pub struct App {
     rated_asked: HashSet<String>,
     /// What the followed artists released last, newest first.
     new_releases: Arc<Vec<Item>>,
-    new_releases_asked: bool,
+    new_releases_asked: Option<Instant>,
     home_page: HomePage,
     phantom: Phantom,
     /// Playlists that have shaken before Spotify has answered.
@@ -221,9 +222,12 @@ pub struct App {
     quality: Option<Quality>,
     /// How fast podcasts play, once Spotify has told.
     speed: Option<f32>,
-    has_asked_for_speed: bool,
+    /// The episode the speed was last asked for, to ask again with the next
+    /// one if Spotify did not tell.
+    asked_speed_for: Option<String>,
     /// Where the account can play, once Spotify has told.
-    devices: Option<Vec<crate::devices::Device>>,
+    devices: crate::devices::Listed,
+    devices_are_open: bool,
     /// The notes of the releases, while they are shown.
     whats_new: Option<Vec<Notes>>,
     in_tray: InTray,
@@ -314,7 +318,7 @@ impl App {
             counted: None,
             rated_asked: HashSet::new(),
             new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
-            new_releases_asked: false,
+            new_releases_asked: None,
             home_page: HomePage::default(),
             phantom: Phantom::default(),
             refused_early: HashSet::new(),
@@ -354,9 +358,10 @@ impl App {
             equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
-            devices: None,
+            devices: crate::devices::Listed::Awaited,
+            devices_are_open: false,
             speed: None,
-            has_asked_for_speed: false,
+            asked_speed_for: None,
             crossfade: None,
             quality: None,
             whats_new: None,
@@ -420,6 +425,7 @@ impl App {
                 playing: true,
                 position: Duration::ZERO,
                 at: Instant::now(),
+                speed: 1.0,
             },
             volume: 50,
             is_here: true,
@@ -441,7 +447,7 @@ impl App {
             counted: None,
             rated_asked: HashSet::new(),
             new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
-            new_releases_asked: false,
+            new_releases_asked: None,
             home_page: HomePage::default(),
             phantom: Phantom::default(),
             refused_early: HashSet::new(),
@@ -481,9 +487,10 @@ impl App {
             equalizer_is_deaf: false,
             restart: Restart::new(settings.song_cache),
             sound_devices: Vec::new(),
-            devices: None,
+            devices: crate::devices::Listed::Awaited,
+            devices_are_open: false,
             speed: None,
-            has_asked_for_speed: false,
+            asked_speed_for: None,
             crossfade: None,
             quality: None,
             whats_new: None,
@@ -628,6 +635,7 @@ impl App {
                 playing: true,
                 position: Duration::ZERO,
                 at: now,
+                speed: 1.0,
             },
             volume: self.volume.unwrap_or(100),
             is_here: true,
@@ -692,6 +700,7 @@ impl App {
             playing,
             position: playback.clock.now(),
             at: Instant::now(),
+            speed: playback.clock.speed,
         };
         self.command(if playing {
             Command::Resume
@@ -753,7 +762,12 @@ impl App {
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
                 Event::Quality(quality) => self.quality = Some(quality),
-                Event::Devices(devices) => self.devices = Some(devices),
+                Event::Devices(devices) => {
+                    self.devices = match devices {
+                        Some(devices) => Listed::Known(devices),
+                        None => Listed::Failed,
+                    }
+                }
                 Event::Speed(speed) => self.speed = Some(speed),
                 Event::WhatsNew(notes) => self.hear_whats_new(notes),
                 Event::RatedSongs(songs) => self.learn_rated(songs),
@@ -816,6 +830,7 @@ impl App {
                     self.collection.took_song(context, playlist);
                 }
                 Event::Cover { id, image } => self.covers.loaded(context, id, image),
+                Event::CoverFailed(id) => self.covers.failed(&id, Instant::now()),
                 Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
                 Event::Playback(playback) => self.hear(playback),
                 Event::UpNext(up_next) => self.up_next = up_next,
@@ -1607,7 +1622,7 @@ impl App {
                 self.volume_slider(ui, playback.volume);
                 self.devices_button(ui, playback.is_here);
                 if is_episode(&playback.track.uri) {
-                    self.speed_button(ui);
+                    self.speed_button(ui, &playback.track.uri);
                 }
                 self.seek_slider(ui, &playback);
             });
@@ -1837,9 +1852,9 @@ impl App {
     }
 
     /// Only for podcasts: songs always play as they are.
-    fn speed_button(&mut self, ui: &mut Ui) {
-        if !self.has_asked_for_speed {
-            self.has_asked_for_speed = true;
+    fn speed_button(&mut self, ui: &mut Ui, episode: &str) {
+        if self.speed.is_none() && self.asked_speed_for.as_deref() != Some(episode) {
+            self.asked_speed_for = Some(episode.to_owned());
             self.request(Request::Speed);
         }
         // It cannot be chosen until it is known.
@@ -1871,20 +1886,18 @@ impl App {
     /// Lit while another device plays.
     fn devices_button(&mut self, ui: &mut Ui, is_here: bool) {
         let button = icons::toggle_response(ui, Icon::Devices, 16.0, "Devices", !is_here);
-        if button.clicked() {
-            // They are asked for again each time, as they come and go.
-            self.devices = None;
-            self.request(Request::Devices);
-        }
         let mut chosen = None;
-        egui::Popup::menu(&button).show(|ui| match &self.devices {
-            None => {
+        let shown = egui::Popup::menu(&button).show(|ui| match &self.devices {
+            Listed::Awaited => {
                 ui.weak("Looking for devices…");
             }
-            Some(devices) if devices.is_empty() => {
+            Listed::Failed => {
+                ui.weak("Couldn't find your devices");
+            }
+            Listed::Known(devices) if devices.is_empty() => {
                 ui.weak("No devices found");
             }
-            Some(devices) => {
+            Listed::Known(devices) => {
                 for device in devices {
                     let name = device.shown_name();
                     if ui.selectable_label(device.plays, name).clicked() {
@@ -1893,6 +1906,13 @@ impl App {
                 }
             }
         });
+        // They are asked for each time the list opens, as they come and go.
+        let is_open = shown.is_some();
+        if is_open && !self.devices_are_open {
+            self.devices = Listed::Awaited;
+            self.request(Request::Devices);
+        }
+        self.devices_are_open = is_open;
         if let Some(device) = chosen {
             self.request(Request::PlayOn(device));
         }
@@ -4820,7 +4840,7 @@ mod tests {
             device("here", "Riddim", true),
             device("phone", "A phone", false),
         ];
-        events.send(Event::Devices(devices)).unwrap();
+        events.send(Event::Devices(Some(devices))).unwrap();
         window.settle();
         assert!(window.find("This computer").is_some());
         window.click(window.find("A phone").unwrap());
@@ -4830,12 +4850,23 @@ mod tests {
         };
         assert_eq!(chosen, "phone");
 
-        events.send(Event::Devices(Vec::new())).unwrap();
+        assert!(
+            asked.try_recv().is_err(),
+            "not asked again as the list closes"
+        );
         window.click(button.unwrap().center());
         window.settle();
-        events.send(Event::Devices(Vec::new())).unwrap();
+        assert!(
+            matches!(asked.try_recv(), Ok(Request::Devices)),
+            "but as it opens"
+        );
+        assert!(window.find("Looking for devices…").is_some());
+        events.send(Event::Devices(Some(Vec::new()))).unwrap();
         window.settle();
         assert!(window.find("No devices found").is_some());
+        events.send(Event::Devices(None)).unwrap();
+        window.settle();
+        assert!(window.find("Couldn't find your devices").is_some());
         fs::remove_dir_all(store.root()).unwrap();
     }
 
@@ -4867,6 +4898,13 @@ mod tests {
 
         play(&mut window, "spotify:episode:a");
         assert!(speed_is_asked(&mut asked));
+        window.settle();
+        assert!(!speed_is_asked(&mut asked), "once for an episode");
+        play(&mut window, "spotify:episode:b");
+        assert!(
+            speed_is_asked(&mut asked),
+            "again for the next, as nothing was told"
+        );
         assert_eq!(window.find("1×"), None, "not until it is known");
         events.send(Event::Speed(1.0)).unwrap();
         window.settle();

@@ -1,7 +1,10 @@
 //! The covers on screen, as textures. Old ones are dropped, so memory stays
 //! level however far the user scrolls.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 
@@ -39,7 +42,13 @@ struct Entry {
     /// `None` while it loads.
     texture: Option<TextureHandle>,
     last_used: u64,
+    /// When it could not be loaded, to ask again later.
+    failed_at: Option<Instant>,
 }
+
+/// A cover that could not be loaded is asked for again after this long, as
+/// the computer may have been offline for a moment.
+const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Covers {
@@ -56,13 +65,20 @@ impl Covers {
 
     /// The cover, if it is here. Calls `request` the first time it is asked for.
     pub fn get(&mut self, id: &str, request: impl FnOnce(&str)) -> Option<&TextureHandle> {
-        if !self.entries.contains_key(id) {
+        let failed_at = self.entries.get(id).map(|entry| entry.failed_at);
+        let is_due = match failed_at {
+            None => true,
+            Some(None) => false,
+            Some(Some(failed_at)) => failed_at.elapsed() >= ASKED_AGAIN_AFTER,
+        };
+        if is_due {
             request(id);
             self.entries.insert(
                 id.to_owned(),
                 Entry {
                     texture: None,
                     last_used: self.frame,
+                    failed_at: None,
                 },
             );
         }
@@ -79,9 +95,19 @@ impl Covers {
             Entry {
                 texture: Some(texture),
                 last_used: self.frame,
+                failed_at: None,
             },
         );
         self.drop_oldest();
+    }
+
+    /// It could not be loaded at `failed_at`. One that is here stays.
+    pub fn failed(&mut self, id: &str, failed_at: Instant) {
+        if let Some(entry) = self.entries.get_mut(id)
+            && entry.texture.is_none()
+        {
+            entry.failed_at = Some(failed_at);
+        }
     }
 
     /// The one that stands out in it, once it was here.
@@ -137,6 +163,26 @@ fn main_color(image: &ColorImage) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cover_that_could_not_be_loaded_is_asked_for_again_later() {
+        let mut covers = Covers::default();
+        let mut asked = 0;
+        let mut get = |covers: &mut Covers| {
+            covers.get("a", |_| asked += 1);
+            asked
+        };
+        assert_eq!(get(&mut covers), 1);
+        assert_eq!(get(&mut covers), 1, "it is on its way");
+        covers.failed("a", Instant::now());
+        assert_eq!(get(&mut covers), 1, "not at once");
+        let long_ago = Instant::now().checked_sub(ASKED_AGAIN_AFTER).unwrap();
+        covers.failed("a", long_ago);
+        assert_eq!(get(&mut covers), 2);
+        assert_eq!(get(&mut covers), 2, "and is on its way again");
+        covers.failed("never asked for", long_ago);
+        assert_eq!(covers.entries.len(), 1);
+    }
 
     #[test]
     fn covers_of_albums_and_podcasts_have_a_large_version() {
