@@ -888,6 +888,7 @@ impl App {
                 response.dnd_set_drag_payload(DraggedSong {
                     song: song.clone(),
                     queued: None,
+                    picked: Vec::new(),
                 });
             }
         }

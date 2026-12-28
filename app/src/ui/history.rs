@@ -79,6 +79,7 @@ impl App {
         self.drawer.close();
         self.page_turned = Instant::now();
         self.first_click = None;
+        self.picked.clear();
         self.entrance = Entrance::new(way);
         self.search.running = false;
         self.search.before = None;
@@ -155,6 +156,7 @@ impl App {
         self.drawer.close();
         self.page_turned = Instant::now();
         self.first_click = None;
+        self.picked.clear();
         self.entrance = Entrance::new(way);
         self.found_entrance = None;
         self.page = shown.page;

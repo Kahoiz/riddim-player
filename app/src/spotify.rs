@@ -698,10 +698,11 @@ impl Spotify {
         self.change(&endpoint, list.revision(), changes).await
     }
 
-    pub async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
-        self.change_playlist(playlist, |_| vec![add_last(&[song.to_owned()])])
+    /// At its end, in this order.
+    pub async fn add_songs(&self, playlist: &str, songs: &[String]) -> Result<()> {
+        self.change_playlist(playlist, |_| vec![add_last(songs)])
             .await
-            .context("adding the song to the playlist")
+            .context("adding the songs to the playlist")
     }
 
     /// Every copy of it. Gives where they were.

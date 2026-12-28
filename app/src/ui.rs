@@ -83,6 +83,7 @@ use crate::{
     queue::{Options, Repeat},
     ratings::{Rating, Ratings},
     search::{SEARCH, is_search},
+    selection::{Pick, Selection},
     settings::Settings,
     sidebar, slider,
     soloist::Wanted,
@@ -187,6 +188,8 @@ pub struct App {
     removed: Option<Removed>,
     found: Found,
     selected: Option<usize>,
+    /// The songs on the page that are picked, as in a file manager.
+    picked: Selection,
     ratings: Ratings,
 
     playback: Option<Playback>,
@@ -319,6 +322,7 @@ impl App {
             removed: None,
             found: Found::default(),
             selected: None,
+            picked: Selection::default(),
             ratings: store.read_own(RATINGS)?.unwrap_or_default(),
             playback: None,
             volume,
@@ -438,6 +442,7 @@ impl App {
             removed: None,
             found: Found::default(),
             selected: None,
+            picked: Selection::default(),
             ratings: store.read_own(RATINGS)?.unwrap_or_default(),
             playback,
             volume,
@@ -853,6 +858,10 @@ impl App {
         if up || down {
             self.artist_pages.fold();
             self.selected = self.song_beside_selected(down);
+            self.picked.clear();
+        }
+        if context.input(|input| input.key_pressed(Key::Escape)) {
+            self.picked.clear();
         }
     }
 
@@ -1025,7 +1034,9 @@ impl App {
         for request in requests {
             match request {
                 Request::Like { song, .. } => self.like_dropped(ui.ctx(), song),
-                Request::AddSong { playlist, song } => self.add_song(ui.ctx(), playlist, song),
+                Request::AddSongs { playlist, songs } => {
+                    self.add_songs(ui.ctx(), playlist, songs);
+                }
                 request => self.request(request),
             }
         }
@@ -1281,13 +1292,18 @@ impl App {
         // Songs that are not shown may have been between two rows.
         let after = |row: usize| row.checked_sub(1).map_or(0, |above| index_of(above) + 1);
         let is_last_shown = rows.end == count;
+        if self.collection.has_several_picked() {
+            // Only one kind is picked at a time.
+            self.picked.clear();
+        }
         let mut gaps = Vec::new();
+        let mut picking = None;
         for row in rows {
             let index = index_of(row);
             gaps.extend(self.leave_gaps(ui, after(row)..=index));
             let track = &self.tracks[index];
             let look = RowLook {
-                selected: self.selected == Some(index),
+                selected: self.selected == Some(index) || self.picked.contains(&track.uri),
                 playing: playing == Some(track.uri.as_str()),
                 rating: self.ratings.get(&track.uri),
                 is_liked: self.liked.contains(&track.uri),
@@ -1305,13 +1321,34 @@ impl App {
                 selects,
                 is_on_button,
             } = song_row(ui, track, cover, look, &list.uri);
+            let is_among_several = self.picked.len() > 1 && self.picked.contains(&track.uri);
+            let modifiers = ui.input(|input| input.modifiers);
             if selects {
-                self.selected = Some(index);
+                picking = if modifiers.command {
+                    Some((index, Pick::Toggle))
+                } else if modifiers.shift {
+                    Some((index, Pick::Range))
+                } else if is_among_several {
+                    // They stay picked for the menu, or to be dragged together.
+                    None
+                } else {
+                    Some((index, Pick::Only))
+                };
+            }
+            if response.clicked() && is_among_several && !modifiers.command && !modifiers.shift {
+                // It was no drag after all.
+                picking = Some((index, Pick::Only));
             }
             if response.drag_started() {
+                let picked = if is_among_several {
+                    self.picked_songs()
+                } else {
+                    Vec::new()
+                };
                 response.dnd_set_drag_payload(DraggedSong {
                     song: track.clone(),
                     queued: None,
+                    picked,
                 });
             }
             if response.double_clicked() && !is_on_button && !is_page_new {
@@ -1329,16 +1366,92 @@ impl App {
         for (which, area) in gaps {
             self.leaving_row(ui, which, area);
         }
+        if let Some((index, pick)) = picking {
+            self.pick_song(index, pick, found);
+        }
         clicked
+    }
+
+    /// Ctrl adds a song or takes it out, and Shift takes all up to it.
+    fn pick_song(&mut self, index: usize, pick: Pick, found: Option<&[usize]>) {
+        let Some(uri) = self.tracks.get(index).map(|track| track.uri.clone()) else {
+            return;
+        };
+        let uri_at = |index: &usize| self.tracks.get(*index).map(|track| track.uri.clone());
+        let shown: Vec<String> = match found {
+            Some(found) => found.iter().filter_map(uri_at).collect(),
+            None => self.tracks.iter().map(|track| track.uri.clone()).collect(),
+        };
+        self.picked.pick(&uri, pick, &shown);
+        self.selected = Some(index);
+        self.collection.drop_picked();
+    }
+
+    /// In the order they are shown.
+    fn picked_songs(&self) -> Vec<Track> {
+        let picked = self
+            .tracks
+            .iter()
+            .filter(|track| self.picked.contains(&track.uri));
+        picked.cloned().collect()
+    }
+
+    /// What is chosen for one of several picked songs is done to all of them.
+    fn obey_for_several(
+        &mut self,
+        context: &egui::Context,
+        list: &List,
+        songs: Vec<Track>,
+        click: SongClick,
+    ) {
+        let uris = |songs: Vec<Track>| songs.into_iter().map(|song| song.uri).collect();
+        match click {
+            SongClick::Remove => self.remove(context, list, songs),
+            SongClick::AddTo(playlist) => self.add_songs(context, playlist, uris(songs)),
+            SongClick::AddToNew => {
+                if let Err(error) = self.collection.start_playlist(uris(songs)) {
+                    log::error!("sidebar: {error:#}");
+                }
+            }
+            // Each goes to the front, so the first one goes last.
+            SongClick::PlayNext => {
+                for song in songs.into_iter().rev() {
+                    self.command(Command::PlayNext(song));
+                }
+            }
+            SongClick::Rate(rating) => {
+                for song in songs {
+                    self.rate(&song.uri, rating);
+                }
+            }
+            SongClick::Like(liked) => {
+                for song in songs {
+                    self.obey_about(context, song, SongClick::Like(liked));
+                }
+                self.picked.clear();
+            }
+            SongClick::AddToQueue => {
+                for song in songs {
+                    self.obey_about(context, song, SongClick::AddToQueue);
+                }
+            }
+            SongClick::Play | SongClick::Open(_) => {}
+        }
     }
 
     fn obey(&mut self, context: &egui::Context, list: &List, index: usize, click: SongClick) {
         let Some(track) = self.tracks.get(index).cloned() else {
             return;
         };
+        let is_for_one = matches!(click, SongClick::Play | SongClick::Open(_));
+        let several = self.picked_songs();
+        let is_among_them = several.iter().any(|picked| picked.uri == track.uri);
+        if several.len() > 1 && is_among_them && !is_for_one {
+            return self.obey_for_several(context, list, several, click);
+        }
         match click {
             SongClick::Play => self.play(index),
-            SongClick::Remove => self.remove(context, list, track),
+            SongClick::Remove => self.remove(context, list, vec![track]),
             click => self.obey_about(context, track, click),
         }
     }
@@ -1373,9 +1486,10 @@ impl App {
 
     /// The saved copy tells at once whether the playlist has the song. Spotify
     /// is asked all the same, as that copy may be old.
-    fn add_song(&mut self, context: &egui::Context, playlist: String, song: String) {
+    fn add_songs(&mut self, context: &egui::Context, playlist: String, songs: Vec<String>) {
         let saved: Vec<Track> = self.store.read(&playlist).unwrap_or_default();
-        if saved.iter().any(|known| known.uri == song) {
+        let has = |song: &String| saved.iter().any(|known| known.uri == *song);
+        if songs.iter().all(has) {
             // It does not go there.
             landing::take(context);
             self.collection.refuse(playlist.clone());
@@ -1383,7 +1497,7 @@ impl App {
         } else {
             self.refused_early.remove(&playlist);
         }
-        self.request(Request::AddSong { playlist, song });
+        self.request(Request::AddSongs { playlist, songs });
     }
 
     /// `list` has just been read into the page.
@@ -1409,7 +1523,7 @@ impl App {
                 }
                 self.like(track, false);
             }
-            SongClick::AddTo(playlist) => self.add_song(context, playlist, song),
+            SongClick::AddTo(playlist) => self.add_songs(context, playlist, vec![song]),
             SongClick::AddToNew => {
                 if let Err(error) = self.collection.start_playlist(vec![song]) {
                     log::error!("sidebar: {error:#}");
@@ -5512,7 +5626,7 @@ mod tests {
     fn added(asked: &mut UnboundedReceiver<Request>) -> Vec<(String, String)> {
         std::iter::from_fn(|| asked.try_recv().ok())
             .filter_map(|request| match request {
-                Request::AddSong { playlist, song } => Some((playlist, song)),
+                Request::AddSongs { playlist, songs } => Some((playlist, songs.join(" "))),
                 _ => None,
             })
             .collect()
@@ -5902,6 +6016,120 @@ mod tests {
     }
 
     #[test]
+    fn several_songs_are_picked_and_dragged_or_changed_together() {
+        let root = std::env::temp_dir().join(format!("riddim-several-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let song = |uri: &str| Track {
+            title: format!("Song {uri}"),
+            ..named(uri)
+        };
+        store
+            .write("list", &["a", "b", "c", "d", "e"].map(song))
+            .unwrap();
+        let mut window = Window::open(&store);
+        window.app.collection.set_playlists(vec![Playlist {
+            uri: "mine".into(),
+            name: "mine".into(),
+            editable: true,
+            ..Playlist::default()
+        }]);
+        let (mut asked, mut commands, _events) = listen_to_all(&mut window.app);
+        let list = List {
+            uri: "list".into(),
+            name: "List".into(),
+        };
+        window.app.open(Page::Songs(list.clone()));
+        window.settle();
+        let picked = |window: &Window| -> String {
+            let songs = window.app.picked_songs();
+            songs.iter().map(|song| song.uri.as_str()).collect()
+        };
+        let click = |window: &mut Window, song: &str, held: Modifiers| {
+            window.draw(vec![Input::ModifiersChanged(held)]);
+            let place = window.find(&format!("Song {song}")).unwrap();
+            window.click(place);
+            window.draw(vec![Input::ModifiersChanged(Modifiers::NONE)]);
+        };
+
+        click(&mut window, "b", Modifiers::NONE);
+        assert_eq!(picked(&window), "b");
+        click(&mut window, "d", Modifiers::SHIFT);
+        assert_eq!(picked(&window), "bcd", "all up to it");
+        click(&mut window, "e", Modifiers::COMMAND);
+        assert_eq!(picked(&window), "bcde");
+        click(&mut window, "c", Modifiers::COMMAND);
+        assert_eq!(picked(&window), "bde", "taken out again");
+
+        let mine = window.drag("Song d", "mine");
+        window.press(mine, false);
+        window.draw(Vec::new());
+        let added_to_mine = vec![("mine".to_owned(), "b d e".to_owned())];
+        assert_eq!(
+            added(&mut asked),
+            added_to_mine,
+            "in the order they are shown"
+        );
+        assert_eq!(picked(&window), "bde", "they stay picked");
+
+        let context = window.context.clone();
+        let queued = |commands: &mut UnboundedReceiver<Command>| -> Vec<String> {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    Command::AddToQueue { song, .. } => Some(format!("queue {}", song.uri)),
+                    Command::PlayNext(song) => Some(format!("next {}", song.uri)),
+                    _ => None,
+                })
+                .collect()
+        };
+        queued(&mut commands);
+        window.app.obey(&context, &list, 3, SongClick::AddToQueue);
+        assert_eq!(queued(&mut commands), ["queue b", "queue d", "queue e"]);
+        window.app.obey(&context, &list, 3, SongClick::PlayNext);
+        let in_turn = ["next e", "next d", "next b"];
+        assert_eq!(queued(&mut commands), in_turn, "so that b plays first");
+        window.app.obey(&context, &list, 0, SongClick::AddToQueue);
+        assert_eq!(queued(&mut commands), ["queue a"], "it is not among them");
+
+        let four = Some(Rating::from_half_stars(8));
+        window.app.obey(&context, &list, 1, SongClick::Rate(four));
+        let rated = ["a", "b", "c", "d", "e"].map(|song| window.stars(song));
+        assert_eq!(rated, [None, Some(4.0), None, Some(4.0), Some(4.0)]);
+
+        click(&mut window, "d", Modifiers::NONE);
+        assert_eq!(picked(&window), "d", "a click on one leaves only that one");
+        click(&mut window, "a", Modifiers::COMMAND);
+        assert_eq!(picked(&window), "ad");
+        window.keys(vec![key(Key::Escape, Modifiers::NONE)]);
+        assert_eq!(picked(&window), "", "Escape drops them");
+
+        // Songs or playlists are picked, never both.
+        click(&mut window, "a", Modifiers::NONE);
+        click(&mut window, "b", Modifiers::COMMAND);
+        let shown = vec!["mine".to_owned(), "theirs".to_owned()];
+        for uri in ["mine", "theirs"] {
+            let pick = Click::Pick {
+                uri: uri.into(),
+                pick: Pick::Toggle,
+                shown: shown.clone(),
+            };
+            window.app.collection.obey(pick).unwrap();
+        }
+        window.draw(Vec::new());
+        assert!(window.app.collection.has_several_picked());
+        assert_eq!(picked(&window), "", "the playlists took over");
+        click(&mut window, "c", Modifiers::COMMAND);
+        assert_eq!(picked(&window), "c");
+        assert!(!window.app.collection.has_several_picked(), "and back");
+
+        click(&mut window, "a", Modifiers::NONE);
+        click(&mut window, "b", Modifiers::COMMAND);
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
+        assert_eq!(window.app.picked.len(), 0, "another page has other songs");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_removed_song_can_be_put_back_for_a_while() {
         let root = std::env::temp_dir().join(format!("riddim-undo-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
@@ -5921,9 +6149,12 @@ mod tests {
         let mut told = || -> Vec<String> {
             std::iter::from_fn(|| asked.try_recv().ok())
                 .filter_map(|request| match request {
-                    Request::RemoveSong { playlist, song } => Some(format!("{playlist} -{song}")),
-                    Request::PutBack { playlist, song } => {
-                        Some(format!("{playlist} +{}", song.uri))
+                    Request::RemoveSongs { playlist, songs } => {
+                        Some(format!("{playlist} -{}", songs.join(" -")))
+                    }
+                    Request::PutBack { playlist, songs } => {
+                        let uris: Vec<&str> = songs.iter().map(|song| song.uri.as_str()).collect();
+                        Some(format!("{playlist} +{}", uris.join(" +")))
                     }
                     _ => None,
                 })
@@ -5955,6 +6186,19 @@ mod tests {
 
         window.app.open(Page::Songs(list.clone()));
         window.settle();
+        // Several that were picked go and come back together.
+        window.app.pick_song(0, Pick::Only, None);
+        window.app.pick_song(2, Pick::Toggle, None);
+        window.app.obey(&context, &list, 2, SongClick::Remove);
+        window.settle();
+        assert_eq!(shown(&window), ["b"]);
+        assert!(window.find("Removed 2 songs").is_some());
+        assert_eq!(window.app.picked.len(), 0);
+        window.click(window.find("Undo").unwrap());
+        window.settle();
+        assert_eq!(shown(&window), ["a", "b", "c"], "each where it was");
+        assert_eq!(told(), ["list -a -c", "list +a +c"]);
+
         window.app.obey(&context, &list, 0, SongClick::Remove);
         window.settle();
         let wait = |window: &mut Window| {

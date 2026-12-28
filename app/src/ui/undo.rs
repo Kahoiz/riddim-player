@@ -26,11 +26,11 @@ pub(super) struct Removed {
 }
 
 enum What {
-    Song {
+    Songs {
         playlist: List,
-        song: Box<Track>,
-        /// Where it was on screen.
-        index: usize,
+        /// With where each was on screen when it was taken away, one after
+        /// the other.
+        songs: Vec<(usize, Track)>,
     },
     Playlists(Vec<(usize, Playlist)>),
     /// Off the front page.
@@ -49,7 +49,10 @@ impl Removed {
 
     fn told(&self) -> String {
         match &self.what {
-            What::Song { song, .. } => format!("Removed \"{}\"", song.title),
+            What::Songs { songs, .. } => match songs.as_slice() {
+                [(_, song)] => format!("Removed \"{}\"", song.title),
+                songs => format!("Removed {} songs", songs.len()),
+            },
             What::Module(_, module) if module.name.is_empty() => "Removed the module".to_owned(),
             What::Module(_, module) => format!("Removed \"{}\"", module.name),
             What::Playlists(deleted) => match deleted.as_slice() {
@@ -61,21 +64,29 @@ impl Removed {
 }
 
 impl App {
-    pub(super) fn remove(&mut self, context: &Context, playlist: &List, song: Track) {
-        let Some(index) = self.position_of(&song.uri) else {
+    /// Together, so that one Undo brings all of them back.
+    pub(super) fn remove(&mut self, context: &Context, playlist: &List, songs: Vec<Track>) {
+        let mut removed = Vec::new();
+        for song in songs {
+            let Some(index) = self.position_of(&song.uri) else {
+                continue;
+            };
+            self.slide_away(context, &playlist.uri, &song);
+            self.tracks.retain(|track| track.uri != song.uri);
+            removed.push((index, song));
+        }
+        if removed.is_empty() {
             return;
-        };
-        self.slide_away(context, &playlist.uri, &song);
-        self.tracks.retain(|track| track.uri != song.uri);
+        }
         self.selected = None;
-        self.request(Request::RemoveSong {
+        self.picked.clear();
+        self.request(Request::RemoveSongs {
             playlist: playlist.uri.clone(),
-            song: song.uri.clone(),
+            songs: removed.iter().map(|(_, song)| song.uri.clone()).collect(),
         });
-        let what = What::Song {
+        let what = What::Songs {
             playlist: playlist.clone(),
-            song: Box::new(song),
-            index,
+            songs: removed,
         };
         self.removed = Some(Removed::new(context, what));
     }
@@ -147,11 +158,7 @@ impl App {
             return;
         };
         match removed.what {
-            What::Song {
-                playlist,
-                song,
-                index,
-            } => self.put_song_back(playlist.uri, *song, index),
+            What::Songs { playlist, songs } => self.put_songs_back(playlist.uri, songs),
             What::Playlists(deleted) => {
                 self.collection.put_back(deleted);
                 self.request(Request::RestorePlaylists);
@@ -160,17 +167,22 @@ impl App {
         }
     }
 
-    fn put_song_back(&mut self, list: String, song: Track, index: usize) {
-        if self.page.shows(&list) && self.position_of(&song.uri).is_none() {
+    /// The one taken away last goes back first, so that each finds its place.
+    fn put_songs_back(&mut self, list: String, songs: Vec<(usize, Track)>) {
+        if self.page.shows(&list) {
             let mut tracks = std::mem::take(&mut self.tracks);
-            tracks.insert(index.min(tracks.len()), song.clone());
+            for (index, song) in songs.iter().rev() {
+                if !tracks.iter().any(|track| track.uri == song.uri) {
+                    tracks.insert((*index).min(tracks.len()), song.clone());
+                }
+            }
             self.arrange(&list, &mut tracks);
             self.tracks = tracks;
             self.selected = None;
         }
         self.request(Request::PutBack {
             playlist: list,
-            song,
+            songs: songs.into_iter().map(|(_, song)| song).collect(),
         });
     }
 }

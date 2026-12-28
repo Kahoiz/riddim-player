@@ -116,18 +116,19 @@ pub enum Request {
     /// After they were deleted.
     RestorePlaylists,
     ChangeFolder(FolderChange),
-    AddSong {
+    /// Those the playlist has already are left out.
+    AddSongs {
         playlist: String,
-        song: String,
+        songs: Vec<String>,
     },
-    RemoveSong {
+    RemoveSongs {
         playlist: String,
-        song: String,
+        songs: Vec<String>,
     },
-    /// After it was removed.
+    /// After they were removed together.
     PutBack {
         playlist: String,
-        song: Track,
+        songs: Vec<Track>,
     },
     /// Puts the song among the liked songs, or takes it away.
     Like {
@@ -305,7 +306,7 @@ impl Worker {
                         events: sender.clone(),
                         cover_downloads: Semaphore::new(COVER_DOWNLOADS),
                         playlist_changes: Mutex::new(()),
-                        last_removal: Mutex::new(None),
+                        last_removal: Mutex::new(Vec::new()),
                         last_deleted: Mutex::new(Vec::new()),
                         playlist_reads: Mutex::new(()),
                         revisions: Mutex::new(()),
@@ -385,6 +386,17 @@ impl fmt::Display for Failed {
     }
 }
 
+/// Those of `added` that are not among `songs`, each once, in their order.
+fn missing_from(songs: &[String], added: &[String]) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for song in added {
+        if !songs.contains(song) && !missing.contains(song) {
+            missing.push(song.clone());
+        }
+    }
+    missing
+}
+
 /// What it takes to undo it.
 struct Removal {
     playlist: String,
@@ -401,7 +413,8 @@ struct Library {
     cover_downloads: Semaphore,
     /// One at a time, as each builds on the playlist as it is.
     playlist_changes: Mutex<()>,
-    last_removal: Mutex<Option<Removal>>,
+    /// Of the songs that were removed together last, in that order.
+    last_removal: Mutex<Vec<Removal>>,
     /// Where the playlists that were deleted last had been.
     last_deleted: Mutex<Vec<Place>>,
     /// One at a time, so that the newest answer is shown last.
@@ -514,9 +527,9 @@ impl Library {
             Request::DeletePlaylists(playlists) => self.delete_playlists(playlists).await,
             Request::RestorePlaylists => self.restore_playlists().await,
             Request::ChangeFolder(change) => self.change_folder(change).await,
-            Request::AddSong { playlist, song } => self.add_song(playlist, song).await,
-            Request::RemoveSong { playlist, song } => self.remove_song(playlist, song).await,
-            Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
+            Request::AddSongs { playlist, songs } => self.add_songs(playlist, songs).await,
+            Request::RemoveSongs { playlist, songs } => self.remove_songs(playlist, songs).await,
+            Request::PutBack { playlist, songs } => self.put_back(playlist, songs).await,
             Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
             Request::SetQuality(quality) => self.set_quality(*quality).await,
             Request::NewReleases => self.new_releases().await,
@@ -858,11 +871,11 @@ impl Library {
         }
     }
 
-    async fn add_song(&self, playlist: &str, song: &str) -> Result<()> {
+    async fn add_songs(&self, playlist: &str, added: &[String]) -> Result<()> {
         let (is_added, songs) = self
-            .change(self.add_missing(playlist, song))
+            .change(self.add_missing(playlist, added))
             .await
-            .context(Failed("The song was not added to the playlist."))?;
+            .context(Failed("Nothing was added to the playlist."))?;
         let told = if is_added {
             Event::TookSong(playlist.to_owned())
         } else {
@@ -878,58 +891,68 @@ impl Library {
         self.playlists().await
     }
 
-    /// False when the playlist already has it. Asks Spotify, as the saved copy
-    /// may be old. Gives the songs that are in it afterwards.
-    async fn add_missing(&self, playlist: &str, song: &str) -> Result<(bool, Vec<String>)> {
+    /// False when the playlist already has all of them. Asks Spotify, as the
+    /// saved copy may be old. Gives the songs that are in it afterwards.
+    async fn add_missing(&self, playlist: &str, added: &[String]) -> Result<(bool, Vec<String>)> {
         let mut songs = self.spotify.songs(playlist).await?;
-        if songs.iter().any(|known| known == song) {
+        let missing = missing_from(&songs, added);
+        if missing.is_empty() {
             return Ok((false, songs));
         }
-        self.spotify.add_song(playlist, song).await?;
-        songs.push(song.to_owned());
+        self.spotify.add_songs(playlist, &missing).await?;
+        songs.extend(missing);
         Ok((true, songs))
     }
 
-    /// The window has taken the song away already. It comes back if this fails.
-    async fn remove_song(&self, playlist: &str, song: &str) -> Result<()> {
+    /// The window has taken the songs away already. Those that are still in
+    /// the playlist come back if this fails.
+    async fn remove_songs(&self, playlist: &str, songs: &[String]) -> Result<()> {
         let remove = async {
-            let places = self.spotify.remove_song(playlist, song).await?;
-            let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
-            let index = saved.iter().position(|track| track.uri == song);
-            *self.last_removal.lock().await = Some(Removal {
-                playlist: playlist.to_owned(),
-                song: song.to_owned(),
-                places,
-                index: index.unwrap_or(saved.len()),
-            });
-            saved.retain(|track| track.uri != song);
-            self.store.write(playlist, &saved)
+            let mut removed = self.last_removal.lock().await;
+            removed.clear();
+            for song in songs {
+                let places = self.spotify.remove_song(playlist, song).await?;
+                let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+                let index = saved.iter().position(|track| track.uri == *song);
+                removed.push(Removal {
+                    playlist: playlist.to_owned(),
+                    song: song.clone(),
+                    places,
+                    index: index.unwrap_or(saved.len()),
+                });
+                saved.retain(|track| track.uri != *song);
+                self.store.write(playlist, &saved)?;
+            }
+            Ok(())
         };
         if let Err(error) = self.change(remove).await {
             self.show_saved(playlist);
-            return Err(error.context(Failed("The song is still in the playlist.")));
+            return Err(error.context(Failed("Not everything was removed from the playlist.")));
         }
         self.playlists().await
     }
 
-    /// The window shows it already. It goes away again if this fails.
-    async fn put_back(&self, playlist: &str, song: &Track) -> Result<()> {
+    /// The window shows them already. They go away again if this fails. The
+    /// one removed last goes back first, so that each finds its place.
+    async fn put_back(&self, playlist: &str, songs: &[Track]) -> Result<()> {
         let put_back = async {
-            let mut last = self.last_removal.lock().await;
-            let is_it =
-                |removal: &mut Removal| removal.playlist == playlist && removal.song == song.uri;
-            // It was not removed after all.
-            let Some(removal) = last.take_if(is_it) else {
-                return Ok(());
-            };
-            self.spotify.put_back(playlist, &removal.places).await?;
-            let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
-            saved.insert(removal.index.min(saved.len()), song.clone());
-            self.store.write(playlist, &saved)
+            let mut removed = self.last_removal.lock().await;
+            while let Some(removal) = removed.pop() {
+                let song = songs.iter().find(|song| song.uri == removal.song);
+                // It was not removed after all, or from another playlist.
+                let Some(song) = song.filter(|_| removal.playlist == playlist) else {
+                    continue;
+                };
+                self.spotify.put_back(playlist, &removal.places).await?;
+                let mut saved: Vec<Track> = self.store.read(playlist).unwrap_or_default();
+                saved.insert(removal.index.min(saved.len()), song.clone());
+                self.store.write(playlist, &saved)?;
+            }
+            Ok(())
         };
         let result = self.change(put_back).await;
         self.show_saved(playlist);
-        result.context(Failed("The song was not put back in the playlist."))?;
+        result.context(Failed("Not everything was put back in the playlist."))?;
         self.playlists().await
     }
 
@@ -1251,6 +1274,23 @@ mod tests {
         assert_eq!(size(2560, 1000), [1280, 500]);
         assert_eq!(size(640, 640), [640, 640]);
         assert!(decode_banner(b"no picture").is_err());
+    }
+
+    #[test]
+    fn only_the_songs_a_playlist_lacks_are_added_and_each_once() {
+        let songs =
+            |uris: &[&str]| -> Vec<String> { uris.iter().map(|uri| (*uri).to_owned()).collect() };
+        let in_it = songs(&["a", "b"]);
+        let missing = |added: &[&str]| missing_from(&in_it, &songs(added));
+        assert_eq!(missing(&["c", "a", "d", "c", "b"]), ["c", "d"]);
+        assert!(missing(&["a", "b", "a"]).is_empty());
+        assert!(missing(&[]).is_empty());
+        assert_eq!(
+            missing(&["", "A", " a"]),
+            ["", "A", " a"],
+            "only the same URI"
+        );
+        assert_eq!(missing_from(&[], &songs(&["x", "x"])), ["x"]);
     }
 
     #[test]
