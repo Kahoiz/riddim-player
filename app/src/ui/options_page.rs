@@ -414,8 +414,18 @@ impl App {
         }
     }
 
-    fn about(&self, ui: &mut Ui) {
+    fn about(&mut self, ui: &mut Ui) {
         fact(ui, "Riddim", env!("CARGO_PKG_VERSION"));
+        let is_asked = row(ui, FACT_HEIGHT, "What's new", |ui| {
+            let show = ui.button("Show");
+            pressed(ui, &show)
+        });
+        if is_asked {
+            self.request(Request::WhatsNew {
+                after: None,
+                is_asked_for: true,
+            });
+        }
         fact(ui, "Data folder", &self.store.root().display().to_string());
         // The rest comes later, and must not move what is there.
         if let Some(version) = &self.soloist_version {

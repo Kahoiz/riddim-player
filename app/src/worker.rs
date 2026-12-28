@@ -45,7 +45,7 @@ use crate::{
     spotify::{Place, Spotify, is_album, is_artist, is_show},
     store::{Store, write_whole},
     tone::Tone,
-    updates::{CHECKED_EVERY, Installed, Updates},
+    updates::{CHECKED_EVERY, Installed, Notes, Updates},
 };
 
 pub const PLAYLISTS: &str = "playlists";
@@ -92,6 +92,12 @@ pub enum Request {
     SoundDevices,
     Crossfade,
     SetCrossfade(Crossfade),
+    /// The notes of the releases after `after`, or only of the one that runs.
+    /// A failure is only told when the user asked.
+    WhatsNew {
+        after: Option<String>,
+        is_asked_for: bool,
+    },
     /// The one Soloist streams in.
     Quality,
     SetQuality(Quality),
@@ -181,6 +187,8 @@ pub enum Event {
     SoundDevices(Vec<Device>),
     Crossfade(Crossfade),
     Quality(Quality),
+    /// Newest first. None when the releases tell nothing.
+    WhatsNew(Vec<Notes>),
     Playback(Playback),
     UpNext(UpNext),
     /// The song asked for, before it plays, and the list it is from.
@@ -451,6 +459,15 @@ impl Library {
                 self.quality().await;
                 return;
             }
+            Request::WhatsNew {
+                after,
+                is_asked_for: false,
+            } => {
+                if let Err(error) = self.whats_new(after.as_deref()).await {
+                    log::warn!("{error:#}");
+                }
+                return;
+            }
             Request::OpenAtStartup(is_wanted) => {
                 if let Err(error) = autostart::set(*is_wanted) {
                     log::error!("startup: {error:#}");
@@ -483,6 +500,7 @@ impl Library {
             Request::PutBack { playlist, song } => self.put_back(playlist, song).await,
             Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
             Request::SetQuality(quality) => self.set_quality(*quality).await,
+            Request::WhatsNew { after, .. } => self.whats_new(after.as_deref()).await,
             Request::Like { song, liked } => self.like(song, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
         };
@@ -596,6 +614,21 @@ impl Library {
             self.crossfade().await;
         }
         result.context(Failed("Crossfade was not changed."))
+    }
+
+    async fn whats_new(&self, after: Option<&str>) -> Result<()> {
+        let notes = self.notes(after).await;
+        let notes = notes.context(Failed("What is new could not be read."))?;
+        self.events.send(Event::WhatsNew(notes));
+        Ok(())
+    }
+
+    async fn notes(&self, after: Option<&str>) -> Result<Vec<Notes>> {
+        // A Riddim that is not released has none.
+        let Some(updates) = Updates::new(self.store.root())? else {
+            return Ok(Vec::new());
+        };
+        updates.notes(after, env!("CARGO_PKG_VERSION")).await
     }
 
     async fn quality(&self) {

@@ -19,6 +19,8 @@ use crate::installation::{client, remove_folder, unpack};
 
 pub const CHECKED_EVERY: Duration = Duration::from_secs(60 * 60);
 const LATEST: &str = "https://api.github.com/repos/Kahoiz/riddim-player/releases/latest";
+/// As many as GitHub lists at once. Notes of older ones are not shown.
+const MOST_RELEASES: usize = 100;
 /// The file in a release for this kind of computer, and what is in it.
 const PACKAGE: Option<(&str, &str)> = if cfg!(debug_assertions) {
     None
@@ -40,6 +42,8 @@ const BETWEEN_CLEAN_UPS: Duration = Duration::from_secs(3);
 
 pub struct Updates {
     latest: String,
+    /// Where all releases are listed, newest first.
+    releases: String,
     archive: &'static str,
     program: &'static str,
     running: PathBuf,
@@ -56,9 +60,20 @@ pub struct Installed {
     pub program: PathBuf,
 }
 
+/// What a release tells those who use Riddim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notes {
+    pub version: String,
+    pub text: String,
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    /// Its notes.
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     assets: Vec<Asset>,
 }
 
@@ -84,8 +99,10 @@ impl Updates {
         } else {
             running.clone()
         };
+        let all = LATEST.trim_end_matches("/latest");
         Ok(Some(Self {
             latest: LATEST.to_owned(),
+            releases: format!("{all}?per_page={MOST_RELEASES}"),
             archive,
             program,
             running,
@@ -134,6 +151,39 @@ impl Updates {
             version: tag.trim_start_matches('v').to_owned(),
             program: self.running.clone(),
         }))
+    }
+
+    /// Of every release after `after` up to `up_to`, newest first. Without
+    /// `after`, or with one that is no version, only those of `up_to`.
+    pub async fn notes(&self, after: Option<&str>, up_to: &str) -> Result<Vec<Notes>> {
+        let newest = version(up_to).with_context(|| format!("{up_to:?} is not a version"))?;
+        let after = after.and_then(version);
+        let answer = self
+            .ask(&self.releases, "application/vnd.github+json")
+            .await?;
+        let body = answer.error_for_status()?.bytes().await?;
+        let releases: Vec<Release> =
+            serde_json::from_slice(&body).context("reading the releases")?;
+        let mut wanted: Vec<([u32; 3], String)> = releases
+            .into_iter()
+            .filter_map(|release| {
+                let version = version(&release.tag_name)?;
+                let text = release.body?.trim().to_owned();
+                let is_wanted = match after {
+                    Some(after) => after < version && version <= newest,
+                    None => version == newest,
+                };
+                (is_wanted && !text.is_empty()).then_some((version, text))
+            })
+            .collect();
+        wanted.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+        Ok(wanted
+            .into_iter()
+            .map(|([major, minor, patch], text)| Notes {
+                version: format!("{major}.{minor}.{patch}"),
+                text,
+            })
+            .collect())
     }
 
     async fn install(&self, asset: &Asset, folder: &Path) -> Result<()> {
@@ -235,6 +285,16 @@ mod tests {
             ],
         });
         let release = release.to_string().into_bytes();
+        let all = serde_json::json!([
+            {"tag_name": "nightly", "body": "**New**\n- Not a version"},
+            {"tag_name": "v0.10.0", "body": "\r\n**New**\r\n- Ten\r\n"},
+            {"tag_name": "v0.9.1", "body": "**Fixed**\n- Nine point one", "assets": []},
+            {"tag_name": "v0.9.0", "body": null},
+            {"tag_name": "v0.8.0", "body": "   "},
+            {"tag_name": "v0.7.0", "body": "**New**\n- Seven"},
+            {"tag_name": "v0.11.0", "body": "**New**\n- Eleven"},
+        ]);
+        let all = all.to_string().into_bytes();
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -243,6 +303,8 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..length]).to_lowercase();
                 let (status, body) = if request.starts_with("get /latest ") {
                     ("200 OK", release.clone())
+                } else if request.starts_with("get /releases ") {
+                    ("200 OK", all.clone())
                 } else if request.starts_with("get /file ") {
                     ("200 OK", tar.stdout.clone())
                 } else {
@@ -258,6 +320,7 @@ mod tests {
         });
         Updates {
             latest: format!("{address}/latest"),
+            releases: format!("{address}/releases"),
             archive: "Riddim.tar.gz",
             program: "riddim",
             running: directory.join("riddim"),
@@ -290,6 +353,46 @@ mod tests {
         assert!(!updates.folder.exists());
         assert_eq!(installed(&updates), "new");
         updates.clean_up().await.unwrap();
+        remove(&updates);
+    }
+
+    #[tokio::test]
+    async fn the_notes_are_those_of_every_release_since_the_one_that_ran_before() {
+        let updates = github("notes", "v0.10.0", "riddim").await;
+        let told = |notes: Vec<Notes>| -> Vec<(String, String)> {
+            let told = notes.into_iter().map(|notes| (notes.version, notes.text));
+            told.collect()
+        };
+        let ten = ("0.10.0".to_owned(), "**New**\r\n- Ten".to_owned());
+        let nine = ("0.9.1".to_owned(), "**Fixed**\n- Nine point one".to_owned());
+        let seven = ("0.7.0".to_owned(), "**New**\n- Seven".to_owned());
+
+        let since = updates.notes(Some("0.9.0"), "0.10.0").await.unwrap();
+        assert_eq!(told(since), [ten.clone(), nine.clone()], "newest first");
+        let since = updates.notes(Some("v0.6.9"), "0.10.0").await.unwrap();
+        assert_eq!(told(since), [ten.clone(), nine.clone(), seven]);
+        let only = updates.notes(None, "0.10.0").await.unwrap();
+        assert_eq!(told(only), std::slice::from_ref(&ten));
+        for odd in [
+            "",
+            "ten",
+            "1.2",
+            "1.2.3.4",
+            "-1.0.0",
+            "9".repeat(40).as_str(),
+        ] {
+            let only = updates.notes(Some(odd), "0.10.0").await.unwrap();
+            assert_eq!(told(only), std::slice::from_ref(&ten), "{odd:?}");
+        }
+
+        for (after, up_to) in [("0.10.0", "0.10.0"), ("0.11.0", "0.10.0")] {
+            let none = updates.notes(Some(after), up_to).await.unwrap();
+            assert_eq!(none, [], "{after} to {up_to}");
+        }
+        assert_eq!(updates.notes(None, "0.9.0").await.unwrap(), [], "none");
+        assert_eq!(updates.notes(None, "0.8.0").await.unwrap(), [], "blank");
+        assert_eq!(updates.notes(None, "0.5.0").await.unwrap(), [], "unknown");
+        assert!(updates.notes(None, "soon").await.is_err());
         remove(&updates);
     }
 

@@ -24,6 +24,7 @@ mod side_panel;
 mod song_ahead;
 mod title_bar;
 mod undo;
+mod whats_new;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -87,6 +88,7 @@ use crate::{
     spotify::{is_artist, is_episode, is_show},
     stars,
     store::Store,
+    updates::Notes,
     vinyl::{Label, LabelPicture, Place, Vinyl},
     wheel::Wheel,
     widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
@@ -193,6 +195,8 @@ pub struct App {
     crossfade: Option<Crossfade>,
     /// None until Spotify has told.
     quality: Option<Quality>,
+    /// The notes of the releases, while they are shown.
+    whats_new: Option<Vec<Notes>>,
     typed_key: TypedKey,
     /// To type another limit. The one before counts until then.
     song_cache_is_emptied: bool,
@@ -311,6 +315,7 @@ impl App {
             sound_devices: Vec::new(),
             crossfade: None,
             quality: None,
+            whats_new: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -334,6 +339,7 @@ impl App {
         app.request(Request::Artists);
         app.request(Request::Shows);
         app.request(Request::Crossfade);
+        app.ask_whats_new();
         if app.settings.opens_at_startup {
             // It may have been moved since.
             app.request(Request::OpenAtStartup(true));
@@ -420,6 +426,7 @@ impl App {
             sound_devices: Vec::new(),
             crossfade: None,
             quality: None,
+            whats_new: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -661,6 +668,7 @@ impl App {
                 Event::SoundDevices(devices) => self.sound_devices = devices,
                 Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
                 Event::Quality(quality) => self.quality = Some(quality),
+                Event::WhatsNew(notes) => self.hear_whats_new(notes),
                 Event::Album(album) => {
                     self.opened_albums.insert(album.uri.clone(), album);
                 }
@@ -1624,6 +1632,7 @@ impl eframe::App for App {
         self.add_to_home(&context);
         self.offer_undo(&context);
         self.restart_banner(&context);
+        self.whats_new(&context);
         self.paint_dragged(&context);
         title_bar::resize_edges(ui);
     }
@@ -2033,6 +2042,7 @@ mod tests {
                 app.add_to_home(&ui.ctx().clone());
                 app.offer_undo(&ui.ctx().clone());
                 app.restart_banner(&ui.ctx().clone());
+                app.whats_new(&ui.ctx().clone());
                 app.paint_dragged(&ui.ctx().clone());
                 title_bar::resize_edges(ui);
             });
@@ -3411,6 +3421,100 @@ mod tests {
         events.send(Event::Crossfade(five)).unwrap();
         window.settle();
         assert!(window.find("5 s").is_some(), "Spotify did not take it");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn what_is_new_is_shown_until_it_is_closed_and_again_when_asked_for() {
+        let (store, mut window) = with_playlists("whats-new");
+        let (mut asked, events) = listen(&mut window.app);
+        let wanted = |asked: &mut UnboundedReceiver<Request>| {
+            std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
+                Request::WhatsNew {
+                    after,
+                    is_asked_for,
+                } => Some((after, is_asked_for)),
+                _ => None,
+            })
+        };
+        window.app.ask_whats_new();
+        assert_eq!(wanted(&mut asked), None, "opened for the first time");
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(store.read::<String>("seen-version").unwrap(), version);
+
+        store.write("seen-version", &"0.0.1").unwrap();
+        window.app.ask_whats_new();
+        let after_the_old_one = Some((Some("0.0.1".to_owned()), false));
+        assert_eq!(wanted(&mut asked), after_the_old_one);
+        let notes = vec![
+            Notes {
+                version: "9.1.0".into(),
+                text: "**New**\n- Added a **thing**\n\n**Fixed**\n- Fixed an issue".into(),
+            },
+            Notes {
+                version: "9.0.0".into(),
+                text: "Older words".into(),
+            },
+        ];
+        events.send(Event::WhatsNew(notes.clone())).unwrap();
+        window.settle();
+        for text in [
+            "What's new",
+            "Riddim 9.1.0",
+            "Added a thing",
+            "Fixed an issue",
+            "Riddim 9.0.0",
+            "Older words",
+        ] {
+            assert!(window.find(text).is_some(), "{text}");
+        }
+        window.app.ask_whats_new();
+        assert_eq!(wanted(&mut asked), after_the_old_one, "not closed yet");
+
+        window.click(window.find("Close").unwrap());
+        window.settle();
+        assert_eq!(window.find("Riddim 9.1.0"), None);
+        window.app.ask_whats_new();
+        assert_eq!(wanted(&mut asked), None, "it was seen");
+
+        events.send(Event::WhatsNew(notes)).unwrap();
+        window.settle();
+        assert!(window.find("Riddim 9.1.0").is_some());
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.settle();
+        assert_eq!(window.find("Riddim 9.1.0"), None);
+
+        events.send(Event::WhatsNew(Vec::new())).unwrap();
+        window.settle();
+        assert_eq!(window.find("What's new"), None, "nothing to tell");
+
+        window.app.drawer.open(Contents::Options);
+        window.settle();
+        window.scroll(-5000.0);
+        window.click(window.find("Show").unwrap());
+        window.settle();
+        assert_eq!(wanted(&mut asked), Some((None, true)));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn what_is_new_is_asked_for_in_a_riddim_that_was_used_before_it_told() {
+        let (store, mut window) = with_playlists("whats-new-used");
+        let (mut asked, _events) = listen(&mut window.app);
+        let playlists = crate::worker::PLAYLISTS;
+        store.write(playlists, &Vec::<Playlist>::new()).unwrap();
+        window.app.ask_whats_new();
+        let is_asked = std::iter::from_fn(|| asked.try_recv().ok()).any(|request| {
+            matches!(
+                request,
+                Request::WhatsNew {
+                    after: None,
+                    is_asked_for: false
+                }
+            )
+        });
+        assert!(is_asked, "only the notes of this version");
+        assert!(!store.has("seen-version"), "until they were shown");
         fs::remove_dir_all(store.root()).unwrap();
     }
 

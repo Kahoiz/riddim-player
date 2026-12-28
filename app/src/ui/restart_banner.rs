@@ -123,7 +123,7 @@ impl App {
     }
 }
 
-fn readable_on(color: Color32) -> Color32 {
+pub(super) fn readable_on(color: Color32) -> Color32 {
     if color.intensity() > 0.5 {
         Color32::BLACK
     } else {

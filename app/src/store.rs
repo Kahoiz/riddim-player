@@ -60,6 +60,11 @@ impl Store {
         Ok(value)
     }
 
+    /// Whether anything is saved under `name`, readable or not.
+    pub fn has(&self, name: &str) -> bool {
+        self.list_path(name).exists()
+    }
+
     pub fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         write_whole(&self.list_path(name), &serde_json::to_vec(value)?)
     }
