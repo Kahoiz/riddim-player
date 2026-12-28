@@ -21,7 +21,7 @@ use crate::{
     media_keys::MediaKeys,
     model::{Links, List, Track},
     queue::{Action, Options, Queue, Queued, Repeat, SavedQueue},
-    soloist::{self, DEVICE_NAME, Expired, KeyMissing, Soloist, Wanted},
+    soloist::{self, Expired, KeyMissing, Soloist, Wanted},
     spotify::is_episode,
     store::Store,
     tone::Tone,
@@ -873,7 +873,8 @@ impl<'a> Player<'a> {
     async fn hear_sign_in(&mut self, event: &Value) -> Result<()> {
         let signed_in = event["logged_in"] == true;
         self.events.send(Event::PlayerProblem((!signed_in).then(|| {
-            format!("In Spotify, open the device list and choose \"{DEVICE_NAME}\" once.")
+            let name = soloist::device_name();
+            format!("In Spotify, open the device list and choose \"{name}\" once.")
         })));
         if signed_in && self.left.is_some_and(|left| left.playing) {
             self.go_on().await?;

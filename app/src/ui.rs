@@ -1899,10 +1899,20 @@ impl App {
             }
             Listed::Known(devices) => {
                 for device in devices {
-                    let name = device.shown_name();
-                    if ui.selectable_label(device.plays, name).clicked() {
-                        chosen = Some(device.id.clone());
-                    }
+                    ui.horizontal(|ui| {
+                        let (picture, _) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        let color = if device.plays {
+                            crate::widgets::accent(ui)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        icons::paint(ui.painter(), device_icon(device), picture, 14.0, color);
+                        let name = device.shown_name();
+                        if ui.selectable_label(device.plays, name).clicked() {
+                            chosen = Some(device.id.clone());
+                        }
+                    });
                 }
             }
         });
@@ -2142,6 +2152,20 @@ fn cover_texture(
         }
     });
     texture.cloned()
+}
+
+/// This computer is one, whatever plays on it.
+fn device_icon(device: &crate::devices::Device) -> Icon {
+    use crate::devices::Kind;
+    match device.kind {
+        _ if device.is_this => Icon::Computer,
+        Kind::Computer => Icon::Computer,
+        Kind::Phone => Icon::Phone,
+        Kind::Speaker => Icon::Speaker,
+        Kind::Television => Icon::Television,
+        Kind::Riddim => Icon::Mark,
+        Kind::Other => Icon::Device,
+    }
 }
 
 fn song_height(is_compact: bool) -> f32 {
@@ -4833,6 +4857,7 @@ mod tests {
         let device = |id: &str, name: &str, is_this| crate::devices::Device {
             id: id.to_owned(),
             name: name.to_owned(),
+            kind: crate::devices::Kind::Phone,
             plays: is_this,
             is_this,
         };

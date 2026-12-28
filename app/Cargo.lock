@@ -3983,6 +3983,7 @@ dependencies = [
  "fastrand",
  "form_urlencoded",
  "futures-util",
+ "gethostname",
  "http",
  "image",
  "libc",

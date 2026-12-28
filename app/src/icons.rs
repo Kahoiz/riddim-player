@@ -54,6 +54,14 @@ pub enum Icon {
     Resize(bool),
     /// A screen and a speaker: where the music plays.
     Devices,
+    Computer,
+    Phone,
+    Speaker,
+    Television,
+    /// Riddim's own mark, a pill with a reel and a play sign.
+    Mark,
+    /// A device of no kind that has a picture.
+    Device,
 }
 
 /// Draws `icon` in the middle of `area`, `size` points high.
@@ -184,6 +192,61 @@ pub fn paint(painter: &Painter, icon: Icon, area: Rect, size: f32, color: Color3
         Icon::Shelves => {
             canvas.block((-0.95, -0.85), (0.95, -0.12), 0.15);
             canvas.block((-0.95, 0.12), (0.95, 0.85), 0.15);
+        }
+        Icon::Computer => {
+            canvas.line(&[
+                (-0.95, -0.8),
+                (0.95, -0.8),
+                (0.95, 0.4),
+                (-0.95, 0.4),
+                (-0.95, -0.8),
+            ]);
+            canvas.line(&[(0.0, 0.4), (0.0, 0.85)]);
+            canvas.line(&[(-0.5, 0.85), (0.5, 0.85)]);
+        }
+        Icon::Phone => {
+            canvas.line(&[
+                (-0.55, -0.95),
+                (0.55, -0.95),
+                (0.55, 0.95),
+                (-0.55, 0.95),
+                (-0.55, -0.95),
+            ]);
+            canvas.dot((0.0, 0.62), 0.12);
+        }
+        Icon::Speaker => {
+            canvas.line(&[
+                (-0.6, -0.95),
+                (0.6, -0.95),
+                (0.6, 0.95),
+                (-0.6, 0.95),
+                (-0.6, -0.95),
+            ]);
+            canvas.arc((0.0, 0.3), 0.34, 0.0, TAU);
+            canvas.dot((0.0, -0.5), 0.12);
+        }
+        Icon::Television => {
+            canvas.line(&[
+                (-0.95, -0.7),
+                (0.95, -0.7),
+                (0.95, 0.5),
+                (-0.95, 0.5),
+                (-0.95, -0.7),
+            ]);
+            canvas.line(&[(-0.55, 0.9), (-0.4, 0.5)]);
+            canvas.line(&[(0.55, 0.9), (0.4, 0.5)]);
+        }
+        Icon::Mark => {
+            canvas.arc((-0.4, 0.0), 0.55, PI / 2.0, PI * 1.5);
+            canvas.arc((0.4, 0.0), 0.55, -PI / 2.0, PI / 2.0);
+            canvas.line(&[(-0.4, -0.55), (0.4, -0.55)]);
+            canvas.line(&[(-0.4, 0.55), (0.4, 0.55)]);
+            canvas.dot((-0.4, 0.0), 0.17);
+            canvas.polygon(&[(0.25, -0.25), (0.62, 0.0), (0.25, 0.25)], 0.04);
+        }
+        Icon::Device => {
+            canvas.arc((0.0, 0.0), 0.9, 0.0, TAU);
+            canvas.dot((0.0, 0.0), 0.2);
         }
         Icon::Devices => {
             canvas.line(&[

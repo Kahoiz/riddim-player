@@ -10,10 +10,14 @@ use librespot_core::{Session, dealer::Subscription};
 use librespot_protocol::connect::{
     Capabilities, Cluster, Device as Told, DeviceInfo, PutStateReason, PutStateRequest,
 };
+use librespot_protocol::devices::DeviceType;
 use protobuf::Message as _;
 use tokio::{sync::Mutex, time::timeout};
 
-use crate::devices::Device;
+use crate::{
+    devices::{Device, Kind},
+    soloist::is_riddim,
+};
 
 const CONNECTIONS: &str = "hm://pusher/v1/connections/";
 const CONNECTION_ID: &str = "Spotify-Connection-Id";
@@ -116,6 +120,7 @@ fn known(cluster: &Cluster, asker: &str, this: Option<&str>) -> Vec<Device> {
         .map(|(id, told)| Device {
             id: id.clone(),
             name: told.name.clone(),
+            kind: kind(told),
             // Without one that plays, Spotify names an empty id.
             plays: !id.is_empty() && *id == cluster.active_device_id,
             is_this: this == Some(id.as_str()),
@@ -125,9 +130,53 @@ fn known(cluster: &Cluster, asker: &str, this: Option<&str>) -> Vec<Device> {
     devices
 }
 
+/// Every Riddim plays through a Soloist of that name, which Spotify takes
+/// for a speaker.
+fn kind(told: &DeviceInfo) -> Kind {
+    if is_riddim(&told.name) {
+        return Kind::Riddim;
+    }
+    match told.device_type.enum_value_or_default() {
+        DeviceType::COMPUTER | DeviceType::CHROMEBOOK => Kind::Computer,
+        DeviceType::SMARTPHONE | DeviceType::TABLET => Kind::Phone,
+        DeviceType::SPEAKER
+        | DeviceType::AVR
+        | DeviceType::AUDIO_DONGLE
+        | DeviceType::CAST_AUDIO
+        | DeviceType::HOME_THING => Kind::Speaker,
+        DeviceType::TV | DeviceType::STB | DeviceType::CAST_VIDEO | DeviceType::GAME_CONSOLE => {
+            Kind::Television
+        }
+        _ => Kind::Other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_has_the_kind_spotify_tells_and_a_riddim_its_own() {
+        let of = |name: &str, kind: DeviceType| {
+            let told = DeviceInfo {
+                name: name.to_owned(),
+                device_type: kind.into(),
+                ..DeviceInfo::default()
+            };
+            super::kind(&told)
+        };
+        assert_eq!(of("Desk", DeviceType::COMPUTER), Kind::Computer);
+        assert_eq!(of("Pocket", DeviceType::SMARTPHONE), Kind::Phone);
+        assert_eq!(of("Slate", DeviceType::TABLET), Kind::Phone);
+        assert_eq!(of("Kitchen", DeviceType::SPEAKER), Kind::Speaker);
+        assert_eq!(of("Kitchen", DeviceType::CAST_AUDIO), Kind::Speaker);
+        assert_eq!(of("Wall", DeviceType::TV), Kind::Television);
+        assert_eq!(of("Wrist", DeviceType::SMARTWATCH), Kind::Other);
+        assert_eq!(of("", DeviceType::UNKNOWN), Kind::Other);
+        assert_eq!(of("Riddim", DeviceType::SPEAKER), Kind::Riddim);
+        assert_eq!(of("Riddim (Desk)", DeviceType::SPEAKER), Kind::Riddim);
+        assert_eq!(of("Riddim's neighbour", DeviceType::SPEAKER), Kind::Speaker);
+    }
 
     fn told(name: &str, hidden: bool) -> DeviceInfo {
         DeviceInfo {

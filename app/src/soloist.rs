@@ -27,7 +27,35 @@ use crate::{
     tone::Tone,
 };
 
-pub const DEVICE_NAME: &str = "Riddim";
+/// What every Riddim is called among the devices of the account, before
+/// the name of its computer.
+const DEVICE_NAME: &str = "Riddim";
+const LONGEST_COMPUTER_NAME: usize = 40;
+
+/// "Riddim (Desk)", so that the Riddims of an account can be told apart.
+pub fn device_name() -> String {
+    named_after(&gethostname::gethostname().to_string_lossy())
+}
+
+fn named_after(computer: &str) -> String {
+    let letters = computer
+        .trim()
+        .chars()
+        .filter(|letter| !letter.is_control());
+    let computer: String = letters.take(LONGEST_COMPUTER_NAME).collect();
+    if computer.is_empty() {
+        DEVICE_NAME.to_owned()
+    } else {
+        format!("{DEVICE_NAME} ({computer})")
+    }
+}
+
+/// Whether a device of that name is a Riddim. Those before 1.5.0 had no
+/// computer in their name.
+pub fn is_riddim(device: &str) -> bool {
+    let after = device.strip_prefix(DEVICE_NAME);
+    after.is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
+}
 pub const EXECUTABLE: &str = if cfg!(windows) {
     "soloist.exe"
 } else {
@@ -111,7 +139,7 @@ impl Soloist {
             .with_context(|| format!("Soloist is not set up in {}", directory.display()))?;
         let mut command = program(directory);
         command
-            .args(["--device-name", DEVICE_NAME, "--ws", "127.0.0.1:0"])
+            .args(["--device-name", &device_name(), "--ws", "127.0.0.1:0"])
             .arg("--data-dir")
             .arg(&data)
             .arg("--cache-dir")
@@ -354,6 +382,41 @@ mod key_tests {
 mod tests {
     use super::*;
     use crate::installation::tests::write_program;
+
+    #[test]
+    fn a_riddim_is_named_after_its_computer_and_known_by_that_name() {
+        assert_eq!(named_after("Desk"), "Riddim (Desk)");
+        assert_eq!(named_after("  desk.local\n"), "Riddim (desk.local)");
+        assert_eq!(named_after("東京 (2)"), "Riddim (東京 (2))");
+        assert_eq!(named_after("a\u{0}b\tc"), "Riddim (abc)");
+        assert_eq!(named_after(""), "Riddim");
+        assert_eq!(named_after(" \n"), "Riddim");
+        let long = named_after(&"x".repeat(500));
+        assert_eq!(
+            long.chars().count(),
+            "Riddim ()".len() + LONGEST_COMPUTER_NAME
+        );
+
+        for name in [
+            "Riddim",
+            "Riddim (Desk)",
+            "Riddim (東京 (2))",
+            long.as_str(),
+        ] {
+            assert!(is_riddim(name), "{name}");
+        }
+        for name in [
+            "",
+            "riddim",
+            "Riddim's neighbour",
+            "Riddim (",
+            "My Riddim (Desk)",
+            "Desk",
+        ] {
+            assert!(!is_riddim(name), "{name}");
+        }
+        assert!(is_riddim(&device_name()));
+    }
 
     #[tokio::test]
     async fn the_version_is_read_from_the_program() {
