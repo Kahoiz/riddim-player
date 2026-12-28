@@ -45,6 +45,12 @@ impl Restart {
     }
 }
 
+impl Restart {
+    pub(super) fn is_wanted(&self) -> bool {
+        self.is_wanted
+    }
+}
+
 impl App {
     /// Slides in over the top of the page, and moves nothing.
     pub(super) fn restart_banner(&mut self, context: &Context) {

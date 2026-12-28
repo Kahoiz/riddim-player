@@ -24,6 +24,7 @@ mod landing;
 mod liking;
 mod links;
 mod lyrics;
+mod mark;
 mod media_keys;
 #[cfg(windows)]
 mod memory;
@@ -61,6 +62,8 @@ mod taskbar;
 mod themes;
 mod tone;
 mod tone_graph;
+#[cfg(windows)]
+mod tray;
 mod ui;
 mod unfolding;
 mod updates;
@@ -74,7 +77,7 @@ mod worker;
 use std::{env, fs::File, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
-use eframe::{egui::ViewportBuilder, icon_data::from_png_bytes};
+use eframe::egui::ViewportBuilder;
 
 use crate::{
     store::Store,
@@ -102,7 +105,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: replace_title_bar(ViewportBuilder::default())
             .with_title("Riddim")
-            .with_icon(from_png_bytes(include_bytes!("../assets/riddim.png"))?)
+            .with_icon(mark::icon_of_program())
             .with_inner_size(window.size())
             .with_maximized(window.is_maximized)
             .with_min_inner_size(SMALLEST_WINDOW),

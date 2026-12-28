@@ -7,10 +7,12 @@ mod columns;
 mod drawer;
 mod finding;
 mod first_click;
+mod flyout;
 mod header;
 mod heart;
 mod history;
 mod home_page;
+mod in_tray;
 mod leaving;
 mod list_page;
 mod lyrics_page;
@@ -52,8 +54,10 @@ use columns::{Columns, NAMES_HEIGHT};
 use drawer::Drawer;
 use finding::Finding;
 use first_click::{Awaited, FirstClick};
+use flyout::Flyout;
 use history::History;
 use home_page::HomePage;
+use in_tray::InTray;
 use leaving::Leaving;
 use lyrics_page::LyricsPage;
 use options_page::TypedKey;
@@ -74,6 +78,7 @@ use crate::{
     landing,
     liking::{self, Goal},
     links::{self, Pointed},
+    mark,
     model::{Account, Album, Found, LIKED_SONGS, List, Playlist, Show, Track},
     motion::{self, Entrance, Way},
     play_button,
@@ -215,6 +220,11 @@ pub struct App {
     quality: Option<Quality>,
     /// The notes of the releases, while they are shown.
     whats_new: Option<Vec<Notes>>,
+    in_tray: InTray,
+    /// The panel of the tray icon, while it is open.
+    flyout: Option<Flyout>,
+    /// The colour the icon of the window has now.
+    icon_color: Option<egui::Color32>,
     typed_key: TypedKey,
     /// To type another limit. The one before counts until then.
     song_cache_is_emptied: bool,
@@ -341,6 +351,9 @@ impl App {
             crossfade: None,
             quality: None,
             whats_new: None,
+            icon_color: None,
+            in_tray: InTray::nowhere(),
+            flyout: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -365,6 +378,7 @@ impl App {
         app.request(Request::Shows);
         app.request(Request::Crossfade);
         app.ask_whats_new();
+        app.go_to_tray(&creation.egui_ctx);
         app.arrange_rated();
         app.ask_for_new_releases();
         if app.settings.opens_at_startup {
@@ -461,6 +475,9 @@ impl App {
             crossfade: None,
             quality: None,
             whats_new: None,
+            icon_color: None,
+            in_tray: InTray::nowhere(),
+            flyout: None,
             typed_key: TypedKey::default(),
             song_cache_is_emptied: false,
             settings,
@@ -620,6 +637,27 @@ impl App {
             log::error!("volume: {error:#}");
             self.library_problem = Some(format!("The volume was not saved: {error:#}"));
         }
+    }
+
+    /// The icon of the window, which its button in the taskbar shows too, takes
+    /// the accent while Riddim runs. Once, and not all along a drag in the picker.
+    fn wear_accent(&mut self, context: &egui::Context) {
+        let accent = context.global_style().visuals.hyperlink_color;
+        let is_held = context.input(|input| input.pointer.any_down());
+        if self.icon_color == Some(accent) || is_held {
+            return;
+        }
+        self.icon_color = Some(accent);
+        let [red, green, blue, _] = accent.to_array();
+        let icon = Arc::new(mark::icon([red, green, blue]));
+        self.tray_wears([red, green, blue]);
+        #[cfg(windows)]
+        if let Some(taskbar) = &self.taskbar
+            && let Err(error) = taskbar.wear([red, green, blue])
+        {
+            log::warn!("{error:#}");
+        }
+        context.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon)));
     }
 
     fn keep_window_size(&mut self, context: &egui::Context) {
@@ -1814,6 +1852,7 @@ impl eframe::App for App {
     /// Also while the window is minimized.
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         self.receive(context);
+        self.follow_tray_icon(context);
         #[cfg(windows)]
         self.taskbar_buttons(context);
     }
@@ -1830,6 +1869,9 @@ impl eframe::App for App {
         self.keys(&context);
         self.follow_size(&context);
         self.keep_window_size(&context);
+        self.wear_accent(&context);
+        self.stay_in_tray(&context);
+        self.flyout(&context);
 
         title_bar::show(ui);
         egui::Panel::bottom("player")
@@ -2237,6 +2279,7 @@ mod tests {
             let app = &mut self.app;
             let mut output = self.context.run_ui(input, |ui| {
                 app.receive(&ui.ctx().clone());
+                app.follow_tray_icon(&ui.ctx().clone());
                 app.history_keys(&ui.ctx().clone());
                 if hears_keys {
                     app.keys(&ui.ctx().clone());
@@ -2256,6 +2299,7 @@ mod tests {
                 app.offer_undo(&ui.ctx().clone());
                 app.restart_banner(&ui.ctx().clone());
                 app.whats_new(&ui.ctx().clone());
+                app.flyout(&ui.ctx().clone());
                 app.paint_dragged(&ui.ctx().clone());
                 title_bar::resize_edges(ui);
             });
@@ -5115,6 +5159,68 @@ mod tests {
         assert_ne!(new.seed, wear.seed, "each record has its own");
         window.settle();
         fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_the_tray_icon_opens_a_panel_that_plays_and_opens_riddim() {
+        let root = std::env::temp_dir().join(format!("riddim-flyout-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (_asked, mut commands, _events) = listen_to_all(&mut window.app);
+        let icon = flyout::IconPlace {
+            left: 900.0,
+            top: 700.0,
+            right: 924.0,
+            bottom: 724.0,
+        };
+        assert_eq!(window.find("Open Riddim"), None);
+        window.app.click_tray_icon(icon);
+        window.settle();
+        assert!(window.find("Open Riddim").is_some());
+        assert!(window.find("Nothing plays").is_some());
+
+        let song = Track {
+            title: "Tray song".into(),
+            artists: "Tray band".into(),
+            ..named("tray")
+        };
+        window.app.show_at_once(song, None);
+        window.settle();
+        assert!(window.find("Tray band").is_some());
+        while commands.try_recv().is_ok() {}
+        // Each is drawn as a shape and as its edge.
+        let mut buttons = window.drawn_like(|size| size.y == 40.0 && size.x < 150.0);
+        buttons.dedup();
+        let [previous, toggle, next] = buttons[..] else {
+            panic!("three buttons to play with");
+        };
+        assert!(toggle.width() > previous.width(), "the one to reach for");
+        for button in [previous, next, toggle] {
+            window.click(button.center());
+        }
+        let told: Vec<&str> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                Command::Previous => Some("previous"),
+                Command::Next => Some("next"),
+                Command::Toggle | Command::Pause | Command::Resume => Some("toggle"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["previous", "next", "toggle"]);
+
+        window.app.click_tray_icon(icon);
+        window.settle();
+        assert_eq!(window.find("Open Riddim"), None, "another click closes it");
+        window.app.click_tray_icon(icon);
+        window.settle();
+        window.click(window.find("Open Riddim").unwrap());
+        window.settle();
+        assert_eq!(
+            window.find("Open Riddim"),
+            None,
+            "it made way for the window"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

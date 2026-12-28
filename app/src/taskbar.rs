@@ -19,8 +19,8 @@ use windows::{
                 THB_ICON, THB_TOOLTIP, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON, TaskbarList,
             },
             WindowsAndMessaging::{
-                CreateIcon, GetSystemMetrics, HICON, RegisterWindowMessageW, SM_CXICON, WM_COMMAND,
-                WM_NCDESTROY,
+                CreateIcon, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, RegisterWindowMessageW,
+                SM_CXICON, SendMessageW, WM_COMMAND, WM_NCDESTROY, WM_SETICON,
             },
         },
     },
@@ -29,10 +29,13 @@ use windows::{
 
 use crate::{
     icons::Icon,
+    mark,
     pictures::{Colors, on_disc},
 };
 
 const SUBCLASS: usize = 1;
+/// In pixels each way. Windows scales it to what the taskbar shows.
+const MARK_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Button {
@@ -56,6 +59,8 @@ impl Button {
 pub struct Taskbar {
     window: HWND,
     buttons: Rc<Buttons>,
+    /// The icon of the window, which has to outlive its use.
+    mark: RefCell<Option<Owned<HICON>>>,
 }
 
 impl Taskbar {
@@ -85,11 +90,48 @@ impl Taskbar {
             drop(unsafe { Rc::from_raw(data) });
         }
         ensure!(is_listening.as_bool(), "the taskbar buttons cannot listen");
-        Ok(Self { window, buttons })
+        Ok(Self {
+            window,
+            buttons,
+            mark: RefCell::new(None),
+        })
     }
 
     pub fn take_clicked(&self) -> Vec<Button> {
         self.buttons.clicked.take()
+    }
+
+    /// The button of the window in the taskbar shows the large icon of the
+    /// window, which only Windows itself lets a running program change.
+    pub fn wear(&self, color: [u8; 3]) -> Result<()> {
+        let pixels: Vec<u8> = mark::image(MARK_SIZE, color)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue, opacity]| [blue, green, red, opacity])
+            .collect();
+        let mask = vec![0; pixels.len()];
+        let size = i32::try_from(MARK_SIZE)?;
+        // SAFETY: both have at least as many bytes as an icon of this size takes,
+        // and nothing else owns the icon.
+        let icon = unsafe {
+            let icon = CreateIcon(None, size, size, 1, 32, mask.as_ptr(), pixels.as_ptr());
+            Owned::new(icon.context("making the icon of the window")?)
+        };
+        for which in [ICON_BIG, ICON_SMALL] {
+            // SAFETY: the icon is kept below for as long as the window shows it.
+            unsafe {
+                SendMessageW(
+                    self.window,
+                    WM_SETICON,
+                    Some(WPARAM(which as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+        // The one before is freed only now, when nothing shows it any more.
+        self.mark.replace(Some(icon));
+        Ok(())
     }
 
     pub fn show(&self, is_playing: bool, colors: Colors) {

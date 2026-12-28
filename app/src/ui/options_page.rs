@@ -612,6 +612,9 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
     }
     on_or_off(ui, "Discord status", &mut chosen.shows_in_discord);
     on_or_off(ui, "Open at startup", &mut chosen.opens_at_startup);
+    if super::in_tray::IS_OFFERED {
+        on_or_off(ui, "Close to tray", &mut chosen.closes_to_tray);
+    }
 }
 
 /// Heard at once, unlike the other choices about the sound.
