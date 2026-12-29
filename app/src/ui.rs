@@ -66,6 +66,7 @@ use options_page::TypedKey;
 use phantom::Phantom;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use restart_banner::Restart;
+use serde::Deserialize;
 use undo::Removed;
 
 use crate::{
@@ -105,7 +106,7 @@ use crate::{
     wheel::Wheel,
     widgets::{MENU_HEIGHT, paint_cover, paint_focus, paint_row, pressed, pressed_with_keys},
     window_size::SizeKeeper,
-    worker::{Event, Request, Worker, with_like},
+    worker::{About, Event, Request, Worker, with_like},
 };
 #[cfg(windows)]
 use crate::{
@@ -146,6 +147,8 @@ const CLOCK_REFRESH: Duration = Duration::from_millis(250);
 const CLICK_WINS_FOR: Duration = Duration::from_secs(4);
 /// How long typing has to pause before a search starts.
 const TYPING_PAUSE: Duration = Duration::from_millis(200);
+/// How long a problem stays at least, once other requests work again.
+const PROBLEM_IS_READ_IN: Duration = Duration::from_secs(6);
 const SLOW_FRAME: Duration = Duration::from_millis(16);
 
 pub struct App {
@@ -164,6 +167,8 @@ pub struct App {
     counted: Option<(String, Duration)>,
     /// The rated songs the worker was asked about since Riddim opened.
     rated_asked: HashSet<String>,
+    /// When the worker last could not tell about them.
+    rated_failed: Option<Instant>,
     /// What the followed artists released last, newest first.
     new_releases: Arc<Vec<Item>>,
     new_releases_asked: Option<Instant>,
@@ -224,6 +229,8 @@ pub struct App {
     quality: Option<Quality>,
     /// How fast podcasts play, once Spotify has told.
     speed: Option<f32>,
+    /// Where the hearts of the picked songs on screen are, as of this frame.
+    hearts_of_picked: HashMap<String, egui::Pos2>,
     /// The episode the speed was last asked for, to ask again with the next
     /// one if Spotify did not tell.
     asked_speed_for: Option<String>,
@@ -254,7 +261,7 @@ pub struct App {
     wheel: Wheel,
     covers: Covers,
     player_problem: Option<String>,
-    library_problem: Option<String>,
+    library_problem: Option<Problem>,
 }
 
 /// What the large part of the window shows.
@@ -280,6 +287,27 @@ struct Search {
     running: bool,
     /// What to go back to when the search box is emptied.
     before: Option<Page>,
+}
+
+/// Something of the library that went wrong, as the page tells it.
+struct Problem {
+    told: String,
+    /// `None` when it was no request that failed.
+    about: Option<About>,
+    since: Instant,
+    /// Another request has worked since.
+    is_outlived: bool,
+}
+
+impl Problem {
+    fn new(told: String, about: Option<About>) -> Self {
+        Self {
+            told,
+            about,
+            since: Instant::now(),
+            is_outlived: false,
+        }
+    }
 }
 
 impl App {
@@ -320,6 +348,7 @@ impl App {
             plays: store.read(PLAYS).unwrap_or_default(),
             counted: None,
             rated_asked: HashSet::new(),
+            rated_failed: None,
             new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
             new_releases_asked: None,
             home_page: HomePage::default(),
@@ -364,6 +393,7 @@ impl App {
             devices: crate::devices::Listed::Awaited,
             devices_are_open: false,
             speed: None,
+            hearts_of_picked: HashMap::new(),
             asked_speed_for: None,
             crossfade: None,
             quality: None,
@@ -417,7 +447,7 @@ impl App {
             return;
         }
         self.liked = uris_of(&self.saved_tracks(&liked_songs.uri));
-        self.refresh(&liked_songs.uri);
+        self.refresh(&liked_songs.uri, None);
         self.turn_to(Page::Home, Way::AtOnce);
     }
 
@@ -452,6 +482,7 @@ impl App {
             plays: store.read(PLAYS).unwrap_or_default(),
             counted: None,
             rated_asked: HashSet::new(),
+            rated_failed: None,
             new_releases: Arc::new(store.read(NEW_RELEASES).unwrap_or_default()),
             new_releases_asked: None,
             home_page: HomePage::default(),
@@ -496,6 +527,7 @@ impl App {
             devices: crate::devices::Listed::Awaited,
             devices_are_open: false,
             speed: None,
+            hearts_of_picked: HashMap::new(),
             asked_speed_for: None,
             crossfade: None,
             quality: None,
@@ -545,13 +577,17 @@ impl App {
         }
     }
 
-    fn refresh(&self, list: &str) {
+    /// `shown` spares the worker sending the saved copy that is on the page.
+    fn refresh(&self, list: &str, shown: Option<Vec<String>>) {
         self.request(match list.strip_prefix(SEARCH) {
             Some(query) => Request::Search {
                 list: list.to_owned(),
                 query: query.to_owned(),
             },
-            None => Request::List(list.to_owned()),
+            None => Request::List {
+                uri: list.to_owned(),
+                shown,
+            },
         });
     }
 
@@ -569,6 +605,15 @@ impl App {
         let mut tracks: Vec<Track> = self.store.read(list).unwrap_or_default();
         self.arrange(list, &mut tracks);
         tracks
+    }
+
+    /// With the songs in the order they are saved in, which is how the worker
+    /// knows the copy it need not send.
+    fn saved_tracks_and_order(&self, list: &str) -> (Vec<Track>, Vec<String>) {
+        let mut tracks: Vec<Track> = self.store.read(list).unwrap_or_default();
+        let order = tracks.iter().map(|track| track.uri.clone()).collect();
+        self.arrange(list, &mut tracks);
+        (tracks, order)
     }
 
     fn arrange(&self, list: &str, tracks: &mut [Track]) {
@@ -591,7 +636,7 @@ impl App {
         if self.page.shows(&uri) {
             return;
         }
-        self.refresh(&uri);
+        self.refresh(&uri, None);
         let list = List {
             uri,
             name: format!("“{query}”"),
@@ -661,7 +706,7 @@ impl App {
         self.saved_volume = self.volume;
         if let Err(error) = self.store.write(VOLUME, &self.volume) {
             log::error!("volume: {error:#}");
-            self.library_problem = Some(format!("The volume was not saved: {error:#}"));
+            self.tell_problem(format!("The volume was not saved: {error:#}"));
         }
     }
 
@@ -777,6 +822,7 @@ impl App {
                 Event::Speed(speed) => self.speed = Some(speed),
                 Event::WhatsNew(notes) => self.hear_whats_new(notes),
                 Event::RatedSongs(songs) => self.learn_rated(songs),
+                Event::RatedSongsFailed(songs) => self.ask_for_rated_again(&songs),
                 Event::NewReleases(albums) => self.hear_new_releases(&albums),
                 Event::Album(album) => {
                     self.opened_albums.insert(album.uri.clone(), album);
@@ -837,23 +883,68 @@ impl App {
                 }
                 Event::Cover { id, image } => self.covers.loaded(context, id, image),
                 Event::CoverFailed(id) => self.covers.failed(&id, Instant::now()),
+                Event::CoverSkipped(id) => self.covers.skipped(&id),
                 Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
                 Event::Playback(playback) => self.hear(playback),
                 Event::UpNext(up_next) => self.up_next = up_next,
                 Event::Chosen { track, list } => self.show_at_once(track, list),
                 Event::PlayerProblem(problem) => self.player_problem = problem,
                 Event::EqualizerIsDeaf(is_deaf) => self.equalizer_is_deaf = is_deaf,
-                Event::LibraryProblem(problem) => {
-                    self.search.running &= problem.is_none();
-                    if problem.is_some() {
-                        self.awaited = None;
-                    }
-                    if problem.is_some() && matches!(self.arrival, Arrival::Awaited) {
-                        self.arrival = Arrival::WithPage;
-                    }
-                    self.library_problem = problem;
+                Event::LibraryProblem {
+                    about,
+                    problem: Some(told),
+                } => {
+                    self.stop_waiting_for(about);
+                    self.library_problem = Some(Problem::new(told, Some(about)));
                 }
+                Event::LibraryProblem {
+                    about,
+                    problem: None,
+                } => self.library_worked(about),
             }
+        }
+        self.forget_outlived_problem(context);
+    }
+
+    /// Only what the request that failed was to bring.
+    fn stop_waiting_for(&mut self, failed: About) {
+        match failed {
+            About::Search => self.search.running = false,
+            About::Songs => self.awaited = None,
+            About::Other(_) => return,
+        }
+        if matches!(self.arrival, Arrival::Awaited) {
+            self.arrival = Arrival::WithPage;
+        }
+    }
+
+    fn tell_problem(&mut self, told: String) {
+        self.library_problem = Some(Problem::new(told, None));
+    }
+
+    /// A request of the same kind ends the problem at once. One of another kind
+    /// tells nothing about it, but it must not stay for ever either.
+    fn library_worked(&mut self, worked: About) {
+        let Some(problem) = &mut self.library_problem else {
+            return;
+        };
+        if problem.about == Some(worked) {
+            self.library_problem = None;
+            return;
+        }
+        problem.is_outlived = true;
+    }
+
+    /// Not at once, or a request that fails next to one that works would never
+    /// be seen to fail.
+    fn forget_outlived_problem(&mut self, context: &egui::Context) {
+        let outlived = self.library_problem.as_ref();
+        let Some(problem) = outlived.filter(|problem| problem.is_outlived) else {
+            return;
+        };
+        match PROBLEM_IS_READ_IN.checked_sub(problem.since.elapsed()) {
+            Some(left) => context.request_repaint_after(left),
+            None => self.library_problem = None,
         }
     }
 
@@ -1085,9 +1176,19 @@ impl App {
 
     fn cover_in_size(&mut self, id: &str, is_large: bool) -> Option<TextureHandle> {
         let large = covers::large_version(id).filter(|_| is_large);
-        let shown = cover_texture(&mut self.covers, &self.worker, large.as_deref());
+        // For the song that plays or the next one, so the worker never leaves
+        // them out.
+        let mut cover = |id: &str| {
+            let texture = self.covers.get(id, |id, _| {
+                if let Some(worker) = &self.worker {
+                    let _ = worker.requests.send(Request::Cover(id.to_owned(), None));
+                }
+            });
+            texture.cloned()
+        };
+        let shown = large.as_deref().and_then(&mut cover);
         // The small one fills in until the large one is here.
-        shown.or_else(|| cover_texture(&mut self.covers, &self.worker, Some(id)))
+        shown.or_else(|| cover(id))
     }
 
     fn lists(&mut self, ui: &mut Ui, openness: f32) {
@@ -1096,17 +1197,19 @@ impl App {
         let (covers, worker) = (&mut self.covers, &self.worker);
         let mut cover = |id: &str| cover(covers, worker, Some(id));
         let mut requests = Vec::new();
+        let playing = self.playback.as_ref().and_then(|it| it.list.as_deref());
         let opened = sidebar::show(
             ui,
             &mut self.collection,
             &current,
+            playing,
             openness,
             &mut cover,
             &mut |request| requests.push(request),
         );
         for request in requests {
             match request {
-                Request::Like { song, .. } => self.like_dropped(ui.ctx(), song),
+                Request::Like { songs, .. } => self.like_dropped(ui.ctx(), songs),
                 Request::AddSongs { playlist, songs } => {
                     self.add_songs(ui.ctx(), playlist, songs);
                 }
@@ -1124,7 +1227,7 @@ impl App {
     fn report_unsaved(&mut self, result: anyhow::Result<Option<Opened>>) -> Option<Opened> {
         result.unwrap_or_else(|error| {
             log::error!("folders: {error:#}");
-            self.library_problem = Some(format!("Your folders were not saved: {error:#}"));
+            self.tell_problem(format!("Your folders were not saved: {error:#}"));
             None
         })
     }
@@ -1211,15 +1314,26 @@ impl App {
         self.learn_rated(known.cloned().into_iter().collect());
     }
 
+    /// Saved once, however many they are.
+    fn rate_several(&mut self, songs: Vec<Track>, rating: Option<Rating>) {
+        for song in &songs {
+            self.ratings.rate(&song.uri, rating);
+        }
+        self.save_ratings();
+        self.learn_rated(songs);
+    }
+
     fn save_ratings(&mut self) {
         if let Err(error) = self.store.write(RATINGS, &self.ratings) {
             log::error!("ratings: {error:#}");
-            self.library_problem = Some(format!("Your ratings were not saved: {error:#}"));
+            self.tell_problem(format!("Your ratings were not saved: {error:#}"));
         }
     }
 
     fn problems(&self, ui: &mut Ui) {
-        for problem in [&self.player_problem, &self.library_problem]
+        let library_problem = self.library_problem.as_ref();
+        let library_problem = library_problem.map(|problem| &problem.told);
+        for problem in [self.player_problem.as_ref(), library_problem]
             .into_iter()
             .flatten()
         {
@@ -1369,6 +1483,7 @@ impl App {
             // Only one kind is picked at a time.
             self.picked.clear();
         }
+        self.hearts_of_picked.clear();
         let mut gaps = Vec::new();
         let mut picking = None;
         for row in rows {
@@ -1382,6 +1497,7 @@ impl App {
                 is_liked: self.liked.contains(&track.uri),
                 is_compact,
                 can_be_played: true,
+                is_among_picked: self.picked.len() > 1 && self.picked.contains(&track.uri),
             };
             let cover = if is_compact {
                 None
@@ -1393,8 +1509,12 @@ impl App {
                 mut click,
                 selects,
                 is_on_button,
+                heart,
             } = song_row(ui, track, cover, look, &list.uri);
             let is_among_several = self.picked.len() > 1 && self.picked.contains(&track.uri);
+            if is_among_several {
+                self.hearts_of_picked.insert(track.uri.clone(), heart);
+            }
             let modifiers = ui.input(|input| input.modifiers);
             if selects {
                 picking = if modifiers.command {
@@ -1408,7 +1528,9 @@ impl App {
                     Some((index, Pick::Only))
                 };
             }
-            if response.clicked() && is_among_several && !modifiers.command && !modifiers.shift {
+            // What is done to all of them with a click leaves them picked.
+            let is_plain = !modifiers.command && !modifiers.shift && click.is_none();
+            if response.clicked() && is_among_several && is_plain {
                 // It was no drag after all.
                 picking = Some((index, Pick::Only));
             }
@@ -1492,16 +1614,13 @@ impl App {
                     self.command(Command::PlayNext(song));
                 }
             }
-            SongClick::Rate(rating) => {
-                for song in songs {
-                    self.rate(&song.uri, rating);
-                }
-            }
+            SongClick::Rate(rating) => self.rate_several(songs, rating),
             SongClick::Like(liked) => {
-                for song in songs {
-                    self.obey_about(context, song, SongClick::Like(liked));
+                // Songs that leave the page with it are no longer there to pick.
+                if !liked && self.page.shows(LIKED_SONGS) {
+                    self.picked.clear();
                 }
-                self.picked.clear();
+                self.like(context, songs, liked);
             }
             SongClick::AddToQueue => {
                 for song in songs {
@@ -1529,38 +1648,73 @@ impl App {
         }
     }
 
+    /// One request for all of them, so that the worker saves them together.
+    fn like(&mut self, context: &egui::Context, songs: Vec<Track>, liked: bool) {
+        if liked {
+            self.send_hearts(context, &songs);
+        }
+        for song in &songs {
+            if !liked && self.page.shows(LIKED_SONGS) {
+                self.slide_away(context, LIKED_SONGS, song);
+            }
+            self.show_like(song, liked);
+        }
+        self.ask_to_like(songs, liked);
+    }
+
+    /// From the pointer for one song. For several, from each of them that
+    /// is on screen.
+    fn send_hearts(&self, context: &egui::Context, songs: &[Track]) {
+        if let [_] = songs {
+            return liking::send_heart(context, Goal::LikedSongs);
+        }
+        let place = |song: &Track| self.hearts_of_picked.get(&song.uri).copied();
+        let from: Vec<egui::Pos2> = songs.iter().filter_map(place).collect();
+        liking::send_hearts(context, Goal::LikedSongs, &from);
+    }
+
+    fn ask_to_like(&self, songs: Vec<Track>, liked: bool) {
+        if !songs.is_empty() {
+            self.request(Request::Like { songs, liked });
+        }
+    }
+
     /// Shown at once. The worker tells when Spotify does not agree.
-    fn like(&mut self, song: Track, liked: bool) {
+    fn show_like(&mut self, song: &Track, liked: bool) {
         if liked {
             self.liked.insert(song.uri.clone());
         } else {
             self.liked.remove(&song.uri);
         }
         if self.page.shows(LIKED_SONGS) {
-            let mut songs = with_like(std::mem::take(&mut self.tracks), &song, liked);
+            let mut songs = with_like(std::mem::take(&mut self.tracks), song, liked);
             self.arrange(LIKED_SONGS, &mut songs);
             self.tracks = songs;
             self.selected = None;
         }
-        self.request(Request::Like { song, liked });
     }
 
     /// Shakes for a song that is there already, as playlists do.
-    fn like_dropped(&mut self, context: &egui::Context, song: Track) {
-        if self.liked.contains(&song.uri) {
-            // It does not go there.
-            landing::take(context);
-            self.collection.refuse(LIKED_SONGS.to_owned());
-            return;
+    fn like_dropped(&mut self, context: &egui::Context, songs: Vec<Track>) {
+        let mut new = Vec::new();
+        for song in songs {
+            if self.liked.contains(&song.uri) {
+                // It does not go there.
+                landing::take(context);
+                self.collection.refuse(LIKED_SONGS.to_owned());
+                continue;
+            }
+            liking::land_heart(context);
+            self.show_like(&song, true);
+            new.push(song);
         }
-        liking::land_heart(context);
-        self.like(song, true);
+        self.ask_to_like(new, true);
     }
 
     /// The saved copy tells at once whether the playlist has the song. Spotify
     /// is asked all the same, as that copy may be old.
     fn add_songs(&mut self, context: &egui::Context, playlist: String, songs: Vec<String>) {
-        let saved: Vec<Track> = self.store.read(&playlist).unwrap_or_default();
+        let saved: Vec<SavedSong> = self.store.read(&playlist).unwrap_or_default();
         let has = |song: &String| saved.iter().any(|known| known.uri == *song);
         if songs.iter().all(has) {
             // It does not go there.
@@ -1586,16 +1740,7 @@ impl App {
         match click {
             SongClick::Open(list) => self.open_from_here(Page::Songs(list)),
             SongClick::Rate(rating) => self.rate(&song, rating),
-            SongClick::Like(true) => {
-                liking::send_heart(context, Goal::LikedSongs);
-                self.like(track, true);
-            }
-            SongClick::Like(false) => {
-                if self.page.shows(LIKED_SONGS) {
-                    self.slide_away(context, LIKED_SONGS, &track);
-                }
-                self.like(track, false);
-            }
+            SongClick::Like(liked) => self.like(context, vec![track], liked),
             SongClick::AddTo(playlist) => self.add_songs(context, playlist, vec![song]),
             SongClick::AddToNew => {
                 if let Err(error) = self.collection.start_playlist(vec![song]) {
@@ -1718,7 +1863,7 @@ impl App {
     fn save_options(&mut self) {
         if let Err(error) = self.store.write(OPTIONS, &self.options) {
             log::error!("options: {error:#}");
-            self.library_problem = Some(format!("Shuffle and repeat were not saved: {error:#}"));
+            self.tell_problem(format!("Shuffle and repeat were not saved: {error:#}"));
         }
     }
 
@@ -1880,13 +2025,13 @@ impl App {
             }
         });
         if let Some(choice) = chosen.filter(|choice| *choice != speed) {
-            self.choose_speed(choice);
+            self.choose_speed(choice, speed);
         }
     }
 
-    fn choose_speed(&mut self, speed: f32) {
+    fn choose_speed(&mut self, speed: f32, before: f32) {
         self.speed = Some(speed);
-        self.request(Request::SetSpeed(speed));
+        self.request(Request::SetSpeed { speed, before });
     }
 
     /// Lit while another device plays.
@@ -2092,6 +2237,8 @@ struct RowLook {
     is_compact: bool,
     /// Its cover has a play button.
     can_be_played: bool,
+    /// Several songs are picked, and this is one of them.
+    is_among_picked: bool,
 }
 
 struct SongRow {
@@ -2101,6 +2248,8 @@ struct SongRow {
     selects: bool,
     /// The pointer is on the play button, where one click is enough.
     is_on_button: bool,
+    /// Where its heart is, for the one that flies off when it is liked.
+    heart: egui::Pos2,
 }
 
 /// `None` anywhere but on Windows.
@@ -2152,9 +2301,10 @@ fn cover_texture(
     worker: &Option<Worker>,
     id: Option<&str>,
 ) -> Option<TextureHandle> {
-    let texture = covers.get(id?, |id| {
+    let texture = covers.get(id?, |id, seen| {
         if let Some(worker) = worker {
-            let _ = worker.requests.send(Request::Cover(id.to_owned()));
+            let request = Request::Cover(id.to_owned(), Some(seen));
+            let _ = worker.requests.send(request);
         }
     });
     texture.cloned()
@@ -2251,6 +2401,7 @@ fn song_row(
         response,
         click,
         is_on_button,
+        heart: columns.heart.center(),
     }
 }
 
@@ -2263,7 +2414,14 @@ fn stars_and_heart(
     is_pointed_at: bool,
 ) -> Option<SongClick> {
     let stars_id = song.with("stars");
-    let stars = stars::show(ui, stars_id, columns.stars, look.rating, is_pointed_at);
+    let stars = stars::show(
+        ui,
+        stars_id,
+        columns.stars,
+        look.rating,
+        is_pointed_at,
+        look.is_among_picked,
+    );
     let heart_id = song.with("heart");
     let name = heart::name(look.is_liked);
     if heart::show(
@@ -2273,6 +2431,7 @@ fn stars_and_heart(
         look.is_liked,
         name,
         is_pointed_at,
+        look.is_among_picked,
     ) {
         return Some(SongClick::Like(!look.is_liked));
     }
@@ -2294,6 +2453,13 @@ fn saved_home(store: &Store) -> anyhow::Result<Home> {
 
 fn saved_volume(store: &Store) -> Option<u8> {
     store.read(VOLUME).filter(|volume| *volume <= 100)
+}
+
+/// A song of a saved list, read no further than it takes to tell which one it
+/// is: a long playlist is read for every song that is dropped on it.
+#[derive(Deserialize)]
+struct SavedSong {
+    uri: String,
 }
 
 fn uris_of(songs: &[Track]) -> HashSet<String> {
@@ -2376,7 +2542,21 @@ mod tests {
         app: App,
         context: Context,
         texts: Vec<(String, Pos2)>,
+        /// What each text is written in, if it has a colour of its own.
+        colors: Vec<(String, egui::Color32)>,
         hears_keys: bool,
+    }
+
+    fn colors_in(shape: &Shape, colors: &mut Vec<(String, egui::Color32)>) {
+        match shape {
+            Shape::Text(text) => {
+                if let Some(section) = text.galley.job.sections.first() {
+                    colors.push((text.galley.text().to_owned(), section.format.color));
+                }
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| colors_in(shape, colors)),
+            _ => {}
+        }
     }
 
     fn texts_in(shape: &Shape, texts: &mut Vec<(String, Pos2)>) {
@@ -2398,6 +2578,7 @@ mod tests {
                 app,
                 context: Context::default(),
                 texts: Vec::new(),
+                colors: Vec::new(),
                 hears_keys: false,
             };
             window.app.settings.apply(&window.context);
@@ -2441,8 +2622,10 @@ mod tests {
             });
             output.textures_delta.clear();
             self.texts.clear();
+            self.colors.clear();
             for shape in &output.shapes {
                 texts_in(&shape.shape, &mut self.texts);
+                colors_in(&shape.shape, &mut self.colors);
             }
         }
 
@@ -3450,7 +3633,7 @@ mod tests {
         let mut covers = move || -> Vec<String> {
             std::iter::from_fn(|| asked.try_recv().ok())
                 .filter_map(|request| match request {
-                    Request::Cover(id) => Some(id),
+                    Request::Cover(id, _) => Some(id),
                     _ => None,
                 })
                 .collect()
@@ -3521,7 +3704,7 @@ mod tests {
             assert_eq!(window.drawn(picture).len(), 1, "{uri}");
             std::iter::from_fn(|| asked.try_recv().ok())
                 .filter_map(|request| match request {
-                    Request::Cover(id) => Some(id),
+                    Request::Cover(id, _) => Some(id),
                     _ => None,
                 })
                 .collect()
@@ -3792,7 +3975,7 @@ mod tests {
         let (mut asked, events) = listen(&mut window.app);
         let sent = |asked: &mut UnboundedReceiver<Request>| {
             std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
-                Request::SetCrossfade(crossfade) => Some(crossfade),
+                Request::SetCrossfade { crossfade, before } => Some((crossfade, before)),
                 _ => None,
             })
         };
@@ -3818,7 +4001,7 @@ mod tests {
         assert!(sent(&mut asked).is_none(), "nothing is chosen yet");
         window.click(window.find("6 s").unwrap());
         window.settle();
-        assert_eq!(sent(&mut asked), Some(six));
+        assert_eq!(sent(&mut asked), Some((six, five)), "with the one before");
         assert_eq!(window.app.crossfade, Some(six));
         window.settle();
         assert!(sent(&mut asked).is_none(), "once");
@@ -3929,7 +4112,7 @@ mod tests {
         let (mut asked, events) = listen(&mut window.app);
         let sent = |asked: &mut UnboundedReceiver<Request>| {
             std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
-                Request::SetQuality(quality) => Some(quality),
+                Request::SetQuality { quality, before } => Some((quality, before)),
                 _ => None,
             })
         };
@@ -3955,7 +4138,8 @@ mod tests {
         assert!(sent(&mut asked).is_none(), "nothing is chosen yet");
         window.click(window.find("Very high").unwrap());
         window.settle();
-        assert_eq!(sent(&mut asked), Some(Quality::VeryHigh));
+        let chosen = Some((Quality::VeryHigh, Quality::Lossless24Bit));
+        assert_eq!(sent(&mut asked), chosen, "with the one before");
         assert_eq!(window.app.quality, Some(Quality::VeryHigh));
         window.settle();
         assert!(sent(&mut asked).is_none(), "once");
@@ -4686,6 +4870,71 @@ mod tests {
     }
 
     #[test]
+    fn rated_songs_are_asked_for_again_a_while_after_that_failed() {
+        let (store, mut window) = with_playlists("rated-again");
+        let (mut asked, events) = listen(&mut window.app);
+        let mut wanted = |window: &mut Window| {
+            window.app.arrange_rated();
+            std::iter::from_fn(|| asked.try_recv().ok()).find_map(|request| match request {
+                Request::RatedSongs(mut songs) => {
+                    songs.sort();
+                    Some(songs)
+                }
+                _ => None,
+            })
+        };
+        let fail = |window: &mut Window, songs: &[&str]| {
+            let songs = songs.iter().map(|song| (*song).to_owned()).collect();
+            events.send(Event::RatedSongsFailed(songs)).unwrap();
+            window.draw(Vec::new());
+        };
+        let wait = |window: &mut Window| {
+            let failed = window.app.rated_failed.unwrap();
+            window.app.rated_failed = failed.checked_sub(home_page::RATED_ASKED_AGAIN_AFTER);
+        };
+        let stars = |half_stars| Some(Rating::from_half_stars(half_stars));
+        window.app.rate("rated-a", stars(9));
+        window.app.rate("rated-b", stars(5));
+        let mut home = Home::default();
+        home.create(Kind::Rated);
+        window.app.home = Arc::new(home);
+        let both = Some(vec!["rated-a".to_owned(), "rated-b".to_owned()]);
+        assert_eq!(wanted(&mut window), both);
+
+        fail(&mut window, &["rated-a"]);
+        for _ in 0..3 {
+            assert_eq!(wanted(&mut window), None, "not with every change");
+        }
+        wait(&mut window);
+        let failed = Some(vec!["rated-a".to_owned()]);
+        assert_eq!(
+            wanted(&mut window),
+            failed,
+            "the other was not said to fail"
+        );
+        assert_eq!(wanted(&mut window), None, "once");
+
+        fail(&mut window, &[]);
+        wait(&mut window);
+        assert_eq!(wanted(&mut window), None, "nothing failed");
+        fail(&mut window, &["never asked", "rated-b", "rated-b", ""]);
+        assert_eq!(wanted(&mut window), None);
+        wait(&mut window);
+        let rated = Some(vec!["rated-b".to_owned()]);
+        assert_eq!(wanted(&mut window), rated, "only what is rated");
+
+        fail(&mut window, &["rated-a", "rated-b"]);
+        wait(&mut window);
+        let known = vec![named("rated-a")];
+        events.send(Event::RatedSongs(known)).unwrap();
+        window.draw(Vec::new());
+        let other = Some(vec!["rated-b".to_owned()]);
+        assert_eq!(wanted(&mut window), other, "a song that is learned");
+        assert_eq!(wanted(&mut window), None);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn a_module_of_new_releases_is_filled_once_and_kept_for_the_next_start() {
         let (store, mut window) = with_playlists("new-releases");
         let (mut asked, events) = listen(&mut window.app);
@@ -4946,10 +5195,10 @@ mod tests {
         window.settle();
         window.click(window.find("1.5×").unwrap());
         window.settle();
-        let Ok(Request::SetSpeed(chosen)) = asked.try_recv() else {
+        let Ok(Request::SetSpeed { speed, before }) = asked.try_recv() else {
             panic!("no speed was chosen");
         };
-        assert_eq!(chosen, 1.5);
+        assert_eq!((speed, before), (1.5, 1.0), "with the one before");
         assert!(window.find("1.5×").is_some(), "shown at once");
         assert!(!speed_is_asked(&mut asked), "asked only once");
 
@@ -4966,11 +5215,44 @@ mod tests {
         window.settle();
         window.click(window.find("2×").unwrap());
         window.settle();
-        let Ok(Request::SetSpeed(chosen)) = asked.try_recv() else {
+        let Ok(Request::SetSpeed { speed, before }) = asked.try_recv() else {
             panic!("no speed was chosen in the options");
         };
-        assert_eq!(chosen, 2.0);
+        assert_eq!((speed, before), (2.0, 1.5));
         assert_eq!(window.app.speed, Some(2.0));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_list_that_is_played_from_has_the_accent_in_the_sidebar() {
+        let (store, mut window) = with_playlists("playing-in-sidebar");
+        let accent = window.context.global_style().visuals.hyperlink_color;
+        let has_accent = |window: &Window, name: &str| {
+            let mut named = window.colors.iter().filter(|(text, _)| text == name);
+            let (_, color) = named
+                .next()
+                .unwrap_or_else(|| panic!("{name} is not shown"));
+            *color == accent
+        };
+        assert!(!has_accent(&window, "One") && !has_accent(&window, "Two"));
+        assert!(!has_accent(&window, "Liked Songs"));
+
+        window.app.show_at_once(named("a"), Some("one".into()));
+        window.settle();
+        assert!(has_accent(&window, "One"));
+        assert!(!has_accent(&window, "Two") && !has_accent(&window, "Liked Songs"));
+
+        window
+            .app
+            .show_at_once(named("l"), Some(LIKED_SONGS.into()));
+        window.settle();
+        assert!(has_accent(&window, "Liked Songs"));
+        assert!(!has_accent(&window, "One"), "only the one that plays");
+
+        // A song from the queue, or from another device, is from no list.
+        window.app.show_at_once(named("a"), None);
+        window.settle();
+        assert!(!has_accent(&window, "One") && !has_accent(&window, "Liked Songs"));
         fs::remove_dir_all(store.root()).unwrap();
     }
 
@@ -5631,7 +5913,7 @@ mod tests {
             }));
             window.settle();
             let is_fetched = std::iter::from_fn(|| asked.try_recv().ok())
-                .any(|request| matches!(request, Request::Cover(_)));
+                .any(|request| matches!(request, Request::Cover(_, Some(_))));
             assert_eq!(is_fetched, !is_compact);
         }
         fs::remove_dir_all(root).unwrap();
@@ -6089,6 +6371,57 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_refuses_at_once_only_what_its_saved_songs_all_have() {
+        let root = std::env::temp_dir().join(format!("riddim-has-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, _events) = listen(&mut window.app);
+        let file = |playlist: &str| root.join("lists").join(format!("{playlist}.json"));
+        let mut refuses = |playlist: &str, songs: &[&str]| -> bool {
+            let songs: Vec<String> = songs.iter().map(|song| (*song).to_owned()).collect();
+            let context = window.context.clone();
+            window
+                .app
+                .add_songs(&context, playlist.to_owned(), songs.clone());
+            let expected = vec![(playlist.to_owned(), songs.join(" "))];
+            assert_eq!(added(&mut asked), expected, "Spotify is always asked");
+            window.app.refused_early.contains(playlist)
+        };
+
+        let whole = Track {
+            links: Some(Links::default()),
+            cover: Some("cover".into()),
+            ..named("b")
+        };
+        let saved = [named("a"), whole, named("a"), named("東 \"京\"")];
+        store.write("mine", &saved).unwrap();
+        assert!(refuses("mine", &["a"]), "it is there, even twice");
+        assert!(refuses("mine", &["b", "a", "b"]));
+        assert!(refuses("mine", &["東 \"京\""]));
+        assert!(!refuses("mine", &["a", "new"]), "one of them is new");
+        assert!(!refuses("mine", &["A"]), "only the same URI");
+        assert!(!refuses("mine", &[""]));
+        assert!(!refuses("mine", &["title"]), "nothing but the URI counts");
+
+        store.write("empty", &Vec::<Track>::new()).unwrap();
+        assert!(!refuses("empty", &["a"]));
+        assert!(!refuses("unsaved", &["a"]));
+        for damaged in [
+            &b"[{\"uri\":\"a\",\"title\":\"cut off"[..],
+            b"",
+            b"{\"uri\":\"a\"}",
+            b"[{\"title\":\"a\"}]",
+            b"[{\"uri\":7}]",
+            b"[\"a\"]",
+            b"\xff\xfe",
+        ] {
+            fs::write(file("damaged"), damaged).unwrap();
+            assert!(!refuses("damaged", &["a"]), "{damaged:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn folders_and_what_is_in_them_are_dragged_into_order() {
         let root = std::env::temp_dir().join(format!("riddim-order-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
@@ -6197,7 +6530,10 @@ mod tests {
     fn likes(asked: &mut UnboundedReceiver<Request>) -> Vec<(String, bool)> {
         std::iter::from_fn(|| asked.try_recv().ok())
             .filter_map(|request| match request {
-                Request::Like { song, liked } => Some((song.uri, liked)),
+                Request::Like { songs, liked } => {
+                    let songs: Vec<String> = songs.into_iter().map(|song| song.uri).collect();
+                    Some((songs.join(" "), liked))
+                }
                 _ => None,
             })
             .collect()
@@ -6596,6 +6932,84 @@ mod tests {
     }
 
     #[test]
+    fn several_songs_are_rated_with_one_save_and_liked_with_one_request() {
+        let root = std::env::temp_dir().join(format!("riddim-together-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        // A playlist may have a song twice.
+        store
+            .write("list", &["a", "b", "c", "a", "d"].map(named))
+            .unwrap();
+        store
+            .write(LIKED_SONGS, &["a", "b", "c", "d"].map(named))
+            .unwrap();
+        let mut window = Window::open(&store);
+        let (mut asked, _events) = listen(&mut window.app);
+        let list = List {
+            uri: "list".into(),
+            name: "List".into(),
+        };
+        window.app.open(Page::Songs(list.clone()));
+        window.settle();
+        let context = window.context.clone();
+        let pick = |window: &mut Window, songs: &[usize]| {
+            window.app.pick_song(songs[0], Pick::Only, None);
+            for song in &songs[1..] {
+                window.app.pick_song(*song, Pick::Toggle, None);
+            }
+        };
+
+        pick(&mut window, &[0, 2, 4]);
+        let saves = store.writes_of(RATINGS);
+        let four = Some(Rating::from_half_stars(8));
+        window.app.obey(&context, &list, 2, SongClick::Rate(four));
+        assert_eq!(store.writes_of(RATINGS), saves + 1, "not once for each");
+        assert_eq!(window.app.picked.len(), 3, "and they stay picked");
+        let rated = ["a", "b", "c", "d"].map(|song| window.stars(song));
+        assert_eq!(rated, [Some(4.0), None, Some(4.0), Some(4.0)]);
+        let saved: Ratings = store.read(RATINGS).unwrap();
+        assert_eq!(saved, window.app.ratings, "all of them are in the file");
+        window.app.obey(&context, &list, 2, SongClick::Rate(None));
+        assert_eq!(store.writes_of(RATINGS), saves + 2);
+        assert_eq!(store.read::<Ratings>(RATINGS), Some(Ratings::default()));
+
+        window.app.liked.clear();
+        window.app.obey(&context, &list, 0, SongClick::Like(true));
+        assert_eq!(likes(&mut asked), [("a c a d".to_owned(), true)]);
+        let liked = ["a", "b", "c", "d"].map(|song| window.app.liked.contains(song));
+        assert_eq!(liked, [true, false, true, true], "shown at once");
+        assert_eq!(
+            window.app.picked.len(),
+            3,
+            "they stay picked for what is next"
+        );
+        window.app.obey(&context, &list, 1, SongClick::Like(true));
+        assert_eq!(likes(&mut asked), [("b".to_owned(), true)], "one alone");
+        window.app.like(&context, Vec::new(), true);
+        window.app.like_dropped(&context, Vec::new());
+        window.app.like_dropped(&context, vec![named("a")]);
+        assert!(likes(&mut asked).is_empty(), "there is nothing to ask");
+        window.app.liked.remove("a");
+        window
+            .app
+            .like_dropped(&context, ["a", "b", "a", "x"].map(named).to_vec());
+        let new = [("a x".to_owned(), true)];
+        assert_eq!(likes(&mut asked), new, "only those that are new, once");
+
+        window.app.open(Page::Songs(List::liked_songs()));
+        window.settle();
+        pick(&mut window, &[0, 2]);
+        let liked_songs = List::liked_songs();
+        window
+            .app
+            .obey(&context, &liked_songs, 2, SongClick::Like(false));
+        assert_eq!(likes(&mut asked), [("a c".to_owned(), false)]);
+        assert_eq!(window.songs(), "bd", "they go at once");
+        assert_eq!(window.app.leaving.len(), 2, "and each slides away");
+        assert_eq!(window.app.picked.len(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn liked_songs_hops_only_once_the_heart_is_there() {
         let root = std::env::temp_dir().join(format!("riddim-heart-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
@@ -6839,7 +7253,7 @@ mod tests {
         assert!(window.find("One").is_some(), "the lists are above it");
         let covers: Vec<String> = std::iter::from_fn(|| asked.try_recv().ok())
             .filter_map(|request| match request {
-                Request::Cover(id) => Some(id),
+                Request::Cover(id, None) => Some(id),
                 _ => None,
             })
             .collect();
@@ -7140,7 +7554,7 @@ mod tests {
         window.settle();
         assert!(!window.app.vinyl.is_changing());
         let is_asked = std::iter::from_fn(|| asked.try_recv().ok())
-            .any(|request| matches!(request, Request::Cover(id) if id == "next cover"));
+            .any(|request| matches!(request, Request::Cover(id, None) if id == "next cover"));
         assert!(is_asked);
         fs::remove_dir_all(store.root()).unwrap();
     }
@@ -7391,12 +7805,147 @@ mod tests {
 
         window.click(two);
         window.click(two);
-        let problem = Event::LibraryProblem(Some("offline".into()));
-        events.send(problem).unwrap();
+        let failed = |request: Request| Event::LibraryProblem {
+            about: About::of(&request),
+            problem: Some("offline".into()),
+        };
+        events.send(failed(Request::Playlists)).unwrap();
+        window.settle();
+        assert!(window.app.awaited.is_some(), "that was not about its songs");
+        events
+            .send(failed(Request::List {
+                uri: "two".into(),
+                shown: None,
+            }))
+            .unwrap();
         window.settle();
         send_songs(&events, "two", &["x"]);
         window.settle();
         assert!(played(&mut commands).is_empty(), "it is too late");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_request_that_worked_ends_only_the_problem_of_its_own_kind() {
+        let (store, mut window) = with_playlists("problems");
+        let (_asked, events) = listen(&mut window.app);
+        let answer = |window: &mut Window, request: Request, problem: Option<&str>| {
+            let answer = Event::LibraryProblem {
+                about: About::of(&request),
+                problem: problem.map(str::to_owned),
+            };
+            events.send(answer).unwrap();
+            window.draw(Vec::new());
+            window.draw(Vec::new());
+        };
+        let like = |liked| Request::Like {
+            songs: Vec::new(),
+            liked,
+        };
+        // As if it had been there long enough to be read.
+        let read = |window: &mut Window| {
+            let problem = window.app.library_problem.as_mut().unwrap();
+            problem.since = problem.since.checked_sub(PROBLEM_IS_READ_IN).unwrap();
+            window.draw(Vec::new());
+            window.draw(Vec::new());
+        };
+
+        answer(&mut window, like(true), Some("not liked"));
+        assert!(window.find("not liked").is_some());
+        answer(&mut window, Request::Playlists, None);
+        assert!(
+            window.find("not liked").is_some(),
+            "that was another request"
+        );
+        read(&mut window);
+        assert_eq!(
+            window.find("not liked"),
+            None,
+            "but it does not stay for ever"
+        );
+
+        answer(&mut window, like(true), Some("not liked"));
+        answer(&mut window, like(false), None);
+        assert_eq!(window.find("not liked"), None, "liking works again");
+
+        answer(&mut window, like(true), Some("not liked"));
+        read(&mut window);
+        assert!(
+            window.find("not liked").is_some(),
+            "nothing has worked since"
+        );
+        answer(&mut window, Request::Playlists, None);
+        assert_eq!(window.find("not liked"), None, "it was there long enough");
+
+        answer(&mut window, like(true), Some("not liked"));
+        answer(&mut window, Request::Playlists, Some("no playlists"));
+        assert_eq!(window.find("not liked"), None, "the newest is told");
+        answer(&mut window, like(true), None);
+        assert!(window.find("no playlists").is_some());
+        answer(&mut window, Request::Playlists, None);
+        assert_eq!(window.find("no playlists"), None);
+        answer(&mut window, Request::Playlists, None);
+        assert!(
+            window.app.library_problem.is_none(),
+            "there was none to end"
+        );
+
+        window.app.tell_problem("not saved".into());
+        answer(&mut window, Request::Playlists, None);
+        assert!(
+            window.find("not saved").is_some(),
+            "the window's own stays too"
+        );
+        read(&mut window);
+        assert_eq!(window.find("not saved"), None);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_problem_ends_only_the_wait_for_what_its_request_was_to_bring() {
+        let (store, mut window) = with_playlists("problem-waits");
+        let (_asked, events) = listen(&mut window.app);
+        let fail = |window: &mut Window, request: Request| {
+            let failed = Event::LibraryProblem {
+                about: About::of(&request),
+                problem: Some("offline".into()),
+            };
+            events.send(failed).unwrap();
+            window.draw(Vec::new());
+            window.draw(Vec::new());
+        };
+        window.app.search.text = "blue".into();
+        window.app.search();
+        window.draw(Vec::new());
+        assert!(window.find("Searching…").is_some());
+        fail(&mut window, Request::Playlists);
+        fail(
+            &mut window,
+            Request::List {
+                uri: "one".into(),
+                shown: None,
+            },
+        );
+        assert!(window.find("Searching…").is_some(), "the search goes on");
+        let search = Request::Search {
+            list: String::new(),
+            query: String::new(),
+        };
+        fail(&mut window, search);
+        assert_eq!(window.find("Searching…"), None);
+
+        window.app.search.text.clear();
+        window.app.search();
+        window.app.open(Page::Songs(List {
+            uri: "spotify:artist:new".into(),
+            name: "New".into(),
+        }));
+        window.settle();
+        fail(&mut window, Request::Playlists);
+        let is_awaited = matches!(window.app.arrival, Arrival::Awaited);
+        assert!(is_awaited, "its songs may still come");
+        fail(&mut window, Request::SongsBy(String::new()));
+        assert!(!matches!(window.app.arrival, Arrival::Awaited));
         fs::remove_dir_all(store.root()).unwrap();
     }
 
@@ -7416,6 +7965,61 @@ mod tests {
         }
         window.draw(Vec::new());
         assert_eq!(played(&mut commands), [("newa".to_owned(), 0)]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    /// The lists asked for, each with the songs the window says it shows.
+    fn lists_asked(asked: &mut UnboundedReceiver<Request>) -> Vec<(String, Option<String>)> {
+        std::iter::from_fn(|| asked.try_recv().ok())
+            .filter_map(|request| match request {
+                Request::List { uri, shown } => Some((uri, shown.map(|shown| shown.concat()))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_page_that_was_just_read_tells_the_worker_it_shows_the_saved_songs() {
+        let (store, mut window) = with_playlists("shown-already");
+        let (mut asked, _commands, events) = listen_to_all(&mut window.app);
+        let one = |shown: Option<&str>| vec![("one".to_owned(), shown.map(str::to_owned))];
+        let page = |uri: &str| {
+            Page::Songs(List {
+                uri: uri.into(),
+                name: uri.into(),
+            })
+        };
+
+        window
+            .app
+            .ratings
+            .rate("f", Some(Rating::from_half_stars(10)));
+        window.app.ratings.set_sorted("one", true);
+        window.app.open(page("one"));
+        assert_eq!(window.songs(), "fabcde", "sorted on the page");
+        assert_eq!(lists_asked(&mut asked), one(Some("abcdef")), "as saved");
+
+        send_songs(&events, "one", &["new", "a"]);
+        window.settle();
+        assert_eq!(window.songs(), "newa", "what Spotify has now still comes");
+
+        window.app.open(page("two"));
+        let unsaved = [("two".to_owned(), Some(String::new()))];
+        assert_eq!(lists_asked(&mut asked), unsaved, "it shows none");
+        window.app.go_back();
+        assert_eq!(window.songs(), "newa", "as it was left");
+        assert_eq!(
+            lists_asked(&mut asked),
+            one(None),
+            "the saved ones may differ"
+        );
+
+        let played = Opened::Played(List {
+            uri: "one".into(),
+            name: "One".into(),
+        });
+        window.app.obey_click(&window.context, played, false);
+        assert_eq!(lists_asked(&mut asked), one(None), "the page was not read");
         fs::remove_dir_all(store.root()).unwrap();
     }
 

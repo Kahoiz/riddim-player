@@ -96,7 +96,7 @@ impl App {
             (_, false) => "Save",
             (_, true) => "Remove",
         };
-        if heart::show(ui, Id::unique("save"), area, is_saved, name, true) {
+        if heart::show(ui, Id::unique("save"), area, is_saved, name, true, false) {
             if !is_saved {
                 let goal = match &item {
                     LibraryItem::Album(_) => Goal::Albums,

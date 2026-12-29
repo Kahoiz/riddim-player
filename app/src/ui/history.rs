@@ -87,11 +87,12 @@ impl App {
         self.artist_pages.fold();
         if let Page::Songs(list) = &page {
             // The saved copy is on screen in this very frame.
-            self.tracks = self.saved_tracks(&list.uri);
+            let (tracks, order) = self.saved_tracks_and_order(&list.uri);
+            self.tracks = tracks;
             self.learn_liked(&list.uri);
             self.arrival = self.arrival_in(&list.uri);
             self.selected = None;
-            self.refresh(&list.uri);
+            self.refresh(&list.uri, Some(order));
         }
         self.page = page;
     }
@@ -172,7 +173,8 @@ impl App {
             let query = list.uri.strip_prefix(SEARCH).unwrap_or_default();
             self.search.text.push_str(query);
             self.arrival = self.arrival_in(&list.uri);
-            self.refresh(&list.uri);
+            // The page is as it was left, which the saved copy may not be.
+            self.refresh(&list.uri, None);
         } else {
             self.arrival = Arrival::WithPage;
         }

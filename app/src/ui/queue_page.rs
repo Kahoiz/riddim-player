@@ -209,6 +209,7 @@ impl App {
             is_liked: self.liked.contains(&track.uri),
             is_compact: self.settings.compact,
             can_be_played: !matches!(row, Row::Playing),
+            is_among_picked: false,
         };
         let cover = if look.is_compact {
             None

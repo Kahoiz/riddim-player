@@ -195,7 +195,7 @@ impl App {
         if item.below().is_empty() {
             title_line(ui, text, item.name(), false);
         } else {
-            two_lines(ui, text, item.name(), item.below());
+            two_lines(ui, text, item.name(), item.below(), false);
         }
         let (icon, color) = if is_in {
             (Icon::Remove, accent(ui))

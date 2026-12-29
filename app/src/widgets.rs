@@ -145,9 +145,9 @@ fn paint_no_cover(ui: &Ui, area: Rect) {
     ui.painter().rect_filled(area, CornerRadius::same(3), fill);
 }
 
-pub fn two_lines(ui: &mut Ui, area: Rect, title: &str, below: &str) {
+pub fn two_lines(ui: &mut Ui, area: Rect, title: &str, below: &str, highlighted: bool) {
     let (top, bottom) = area.split_top_bottom_at_fraction(0.5);
-    title_line(ui, top, title, false);
+    title_line(ui, top, title, highlighted);
     one_line(ui, bottom, RichText::new(below).size(12.0).weak());
 }
 

@@ -249,9 +249,10 @@ impl App {
         });
         if chosen != shown
             && let Some(crossfade) = chosen
+            && let Some(before) = shown
         {
             self.crossfade = chosen;
-            self.request(Request::SetCrossfade(crossfade));
+            self.request(Request::SetCrossfade { crossfade, before });
         }
     }
 
@@ -273,9 +274,10 @@ impl App {
         });
         if chosen != shown
             && let Some(quality) = chosen
+            && let Some(before) = shown
         {
             self.quality = chosen;
-            self.request(Request::SetQuality(quality));
+            self.request(Request::SetQuality { quality, before });
         }
     }
 
@@ -297,8 +299,9 @@ impl App {
         });
         if chosen != shown
             && let Some(speed) = chosen
+            && let Some(before) = shown
         {
-            self.choose_speed(speed);
+            self.choose_speed(speed, before);
         }
     }
 
@@ -456,8 +459,9 @@ impl App {
         self.settings_are_unsaved = false;
         if let Err(error) = self.store.write(settings::NAME, &self.settings) {
             log::error!("settings: {error:#}");
-            self.library_problem =
-                Some("The options were not saved. Check that the disk is not full.".into());
+            self.tell_problem(
+                "The options were not saved. Check that the disk is not full.".into(),
+            );
         }
     }
 

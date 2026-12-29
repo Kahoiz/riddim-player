@@ -2,7 +2,7 @@
 //! The sidebar and the folder page show it and report clicks back.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
@@ -159,6 +159,9 @@ pub enum Load {
 pub struct Collection {
     store: Store,
     playlists: Vec<Playlist>,
+    /// Where each of them is in `playlists`, by its URI. The sidebar looks up
+    /// all that is in a folder on every frame.
+    places: HashMap<String, usize>,
     albums: Vec<Album>,
     artists: Vec<Artist>,
     shows: Vec<Show>,
@@ -180,8 +183,9 @@ pub struct Collection {
 
 impl Collection {
     pub fn new(store: Store) -> Result<Self> {
-        Ok(Self {
+        let mut collection = Self {
             playlists: store.read(PLAYLISTS).unwrap_or_default(),
+            places: HashMap::new(),
             albums: store.read(ALBUMS).unwrap_or_default(),
             artists: store.read(ARTISTS).unwrap_or_default(),
             shows: store.read(SHOWS).unwrap_or_default(),
@@ -197,11 +201,23 @@ impl Collection {
             folder_changes: Vec::new(),
             folder_changes_under_way: 0,
             store,
-        })
+        };
+        collection.find_places();
+        Ok(collection)
     }
 
     pub fn set_playlists(&mut self, playlists: Vec<Playlist>) {
         self.playlists = playlists;
+        self.find_places();
+    }
+
+    /// After every change of `playlists`. Of two with the same URI, the first
+    /// is the one that is found.
+    fn find_places(&mut self) {
+        self.places.clear();
+        for (place, playlist) in self.playlists.iter().enumerate() {
+            self.places.entry(playlist.uri.clone()).or_insert(place);
+        }
     }
 
     pub fn follow_folders(&mut self, folders: Vec<SpotifyFolder>) -> Result<()> {
@@ -251,7 +267,7 @@ impl Collection {
         let all = std::mem::take(&mut self.playlists).into_iter().enumerate();
         let (deleted, kept): (Vec<_>, Vec<_>) =
             all.partition(|(_, playlist)| uris.contains(&playlist.uri));
-        self.playlists = kept.into_iter().map(|(_, playlist)| playlist).collect();
+        self.set_playlists(kept.into_iter().map(|(_, playlist)| playlist).collect());
         self.deleted = deleted;
         self.selection.clear();
     }
@@ -266,6 +282,7 @@ impl Collection {
             if self.playlist(&playlist.uri).is_none() {
                 let index = index.min(self.playlists.len());
                 self.playlists.insert(index, playlist);
+                self.find_places();
             }
         }
     }
@@ -336,6 +353,12 @@ impl Collection {
         folder.items.iter().filter_map(playlist).collect()
     }
 
+    /// How many `playlists_in` would give, without gathering them.
+    pub fn count_in(&self, folder: &Folder) -> usize {
+        let is_known = |uri: &&String| self.places.contains_key(*uri);
+        folder.items.iter().filter(is_known).count()
+    }
+
     pub fn playlists(&self) -> &[Playlist] {
         &self.playlists
     }
@@ -346,7 +369,7 @@ impl Collection {
 
     /// One of the user's.
     pub fn playlist(&self, uri: &str) -> Option<&Playlist> {
-        self.playlists.iter().find(|playlist| playlist.uri == uri)
+        self.playlists.get(*self.places.get(uri)?)
     }
 
     /// One the user has saved.
@@ -988,6 +1011,68 @@ mod tests {
         assert_eq!(in_folder(&after, "folder-1"), ["two"]);
         assert_eq!(after.albums().len(), 1, "it is with the albums");
         fs::remove_dir_all(before.store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_playlist_is_found_however_the_list_of_them_has_changed() {
+        let mut collection = collection("places");
+        let holding = owned(&["three", "gone", "one", "", "blå"]);
+        collection.obey(Click::CreateFolder { holding }).unwrap();
+        let count = |collection: &Collection| {
+            let folder = collection.folder("folder-1").unwrap();
+            assert_eq!(
+                collection.playlists_in(folder).len(),
+                collection.count_in(folder)
+            );
+            collection.count_in(folder)
+        };
+        let found = |collection: &Collection, uri: &str| {
+            let playlist = collection.playlist(uri)?;
+            assert_eq!(playlist.uri, uri);
+            Some(playlist.name.clone())
+        };
+        assert_eq!(in_folder(&collection, "folder-1"), ["three", "one"]);
+        assert_eq!(count(&collection), 2, "not what the user no longer has");
+        for unknown in ["gone", "", "blå", "ONE", "one "] {
+            assert_eq!(found(&collection, unknown), None, "{unknown}");
+        }
+
+        collection
+            .obey(Click::DeletePlaylists(owned(&["one"])))
+            .unwrap();
+        assert_eq!(found(&collection, "one"), None);
+        assert!(found(&collection, "two").is_some() && found(&collection, "three").is_some());
+        assert_eq!(in_folder(&collection, "folder-1"), ["three"]);
+        assert_eq!(count(&collection), 1);
+        let deleted = collection.take_deleted();
+        collection.put_back(deleted.clone());
+        collection.put_back(deleted);
+        let all: Vec<&Playlist> = collection.playlists().iter().collect();
+        assert_eq!(uris(&all), ["one", "two", "three"]);
+        for uri in ["one", "two", "three"] {
+            assert!(found(&collection, uri).is_some(), "{uri}");
+        }
+        assert_eq!(in_folder(&collection, "folder-1"), ["three", "one"]);
+
+        let named = |uri: &str, name: &str| Playlist {
+            uri: uri.into(),
+            name: name.into(),
+            ..Playlist::default()
+        };
+        let twice = vec![named("same", "First"), named("same", "Second")];
+        collection.set_playlists(twice.clone());
+        assert_eq!(found(&collection, "same").as_deref(), Some("First"));
+        assert_eq!(count(&collection), 0);
+
+        collection.store.write(PLAYLISTS, &twice).unwrap();
+        let restarted = Collection::new(collection.store.clone()).unwrap();
+        assert_eq!(found(&restarted, "same").as_deref(), Some("First"));
+
+        collection.set_playlists(Vec::new());
+        assert_eq!(found(&collection, "same"), None);
+        assert_eq!(count(&collection), 0);
+        assert!(collection.loose().is_empty());
+        fs::remove_dir_all(collection.store.root()).unwrap();
     }
 
     #[test]

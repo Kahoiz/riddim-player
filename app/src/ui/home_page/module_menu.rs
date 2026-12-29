@@ -59,7 +59,7 @@ fn rule(ui: &mut Ui, id: Id, module: &mut Module) {
     let mut rule = module.rule;
     let size = vec2(stars::WIDTH, STARS_HEIGHT);
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
-    let click = stars::show(ui, id.with("stars"), area, Some(rule.stars), true);
+    let click = stars::show(ui, id.with("stars"), area, Some(rule.stars), true, false);
     // The stars it has stay: a rule cannot be without any.
     if let Some(stars::Click::Rate(stars)) = click {
         rule.stars = stars;

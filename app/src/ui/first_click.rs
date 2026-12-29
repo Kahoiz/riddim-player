@@ -98,7 +98,11 @@ impl App {
         self.first_click = None;
         let songs = self.saved_tracks(&list);
         self.play_songs(&list, songs.clone(), 0);
-        self.request(Request::List(list.clone()));
+        // The page may show the list, and not as it is saved.
+        self.request(Request::List {
+            uri: list.clone(),
+            shown: None,
+        });
         self.awaited = Some(Awaited {
             list,
             playing: songs,

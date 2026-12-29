@@ -23,6 +23,15 @@ const GROWTH: f32 = 10.0;
 const HOP_HEIGHT: f32 = 6.0;
 const HOPS: f32 = 2.0;
 const GLOW: f32 = 0.35;
+/// Between two hearts of several that are sent together, so that they do not
+/// all leave in the same moment.
+const BETWEEN_HEARTS: f64 = 0.03;
+/// However many songs are liked together: more would be a cloud, and slow.
+pub const MOST_HEARTS: usize = 30;
+/// How much longer the slowest of several flies than the fastest.
+const SLOWEST: f32 = 1.7;
+/// How much smaller and larger than usual the hearts of several are.
+const SIZES: (f32, f32) = (0.7, 1.4);
 
 /// Where a heart flies to.
 #[derive(Clone, Copy, PartialEq)]
@@ -39,11 +48,18 @@ struct Heart {
     /// `None` when the song was dropped where it belongs.
     from: Option<Pos2>,
     since: f64,
+    /// How long it flies, and how large it is, compared to a single heart.
+    slowness: f32,
+    size: f32,
 }
 
 impl Heart {
     fn flight(&self) -> f32 {
-        if self.from.is_some() { FLIGHT } else { 0.0 }
+        if self.from.is_some() {
+            FLIGHT * self.slowness
+        } else {
+            0.0
+        }
     }
 
     fn age(&self, now: f64) -> f32 {
@@ -58,9 +74,10 @@ impl Heart {
 
     /// While it is on its way to `to`.
     fn place(&self, to: Pos2, now: f64) -> Option<(Pos2, f32)> {
-        let progress = self.age(now) / FLIGHT;
-        let from = self.from.filter(|_| progress < 1.0)?;
-        let size = HEART_SIZE + GROWTH * (progress * PI).sin();
+        let progress = self.age(now) / (FLIGHT * self.slowness);
+        // One of several has not left yet.
+        let from = self.from.filter(|_| (0.0..1.0).contains(&progress))?;
+        let size = self.size * (HEART_SIZE + GROWTH * (progress * PI).sin());
         Some((along(from, to, easing::cubic_in_out(progress)), size))
     }
 }
@@ -74,19 +91,52 @@ pub fn send_heart(context: &Context, to: Goal) {
     add_heart(context, from, to);
 }
 
+/// One from each of the songs that are liked together, where their own hearts
+/// are. Each has a speed and a size of its own, so that they do not fly as one.
+pub fn send_hearts(context: &Context, to: Goal, from: &[Pos2]) {
+    for (which, from) in from.iter().take(MOST_HEARTS).enumerate() {
+        let heart = Heart {
+            to,
+            from: Some(*from),
+            since: which as f64 * BETWEEN_HEARTS,
+            slowness: 1.0 + (SLOWEST - 1.0) * share(which, 0.618),
+            size: SIZES.0 + (SIZES.1 - SIZES.0) * share(which, 0.382),
+        };
+        add(context, heart);
+    }
+}
+
+/// From 0 to 1, another for each of them and spread evenly, without chance:
+/// the same songs fly the same way each time.
+fn share(which: usize, step: f32) -> f32 {
+    (which as f32 * step).fract()
+}
+
 /// For a song that was dropped on Liked Songs.
 pub fn land_heart(context: &Context) {
     add_heart(context, None, Goal::LikedSongs);
 }
 
 fn add_heart(context: &Context, from: Option<Pos2>, to: Goal) {
+    let heart = Heart {
+        to,
+        from,
+        since: 0.0,
+        slowness: 1.0,
+        size: 1.0,
+    };
+    add(context, heart);
+}
+
+/// It leaves `since` seconds from now.
+fn add(context: &Context, mut heart: Heart) {
     if !motion::is_animated(context) {
         return;
     }
-    let since = context.input(|input| input.time);
+    heart.since += context.input(|input| input.time);
     context.data_mut(|data| {
         let hearts: &mut Vec<Heart> = data.get_temp_mut_or_default(hearts_id());
-        hearts.push(Heart { to, from, since });
+        hearts.push(heart);
     });
     context.request_repaint();
 }
@@ -129,6 +179,10 @@ pub fn show(ui: &Ui, goal: Goal, row: Rect, place: Pos2) -> Joy {
         let coming = hearts.iter().filter(|heart| heart.to == goal);
         coming.copied().collect()
     });
+    // Those that have not left yet are only seen in a later frame.
+    if hearts.iter().any(|heart| heart.age(now) < 0.0) {
+        context.request_repaint();
+    }
     let Some(newest_joy) = joy_of(&hearts, now) else {
         paint_flying(ui, &hearts, place, now);
         return Joy::default();
@@ -181,12 +235,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_of_several_songs_sends_a_heart_of_its_own_kind_from_where_it_is() {
+        let hearts_of = |count: usize| {
+            let context = Context::default();
+            let from: Vec<Pos2> = (0..count)
+                .map(|row| pos2(700.0, 40.0 * row as f32))
+                .collect();
+            send_hearts(&context, Goal::LikedSongs, &from);
+            let hearts: Vec<Heart> = context.data_mut(|data| {
+                data.get_temp_mut_or_default::<Vec<Heart>>(hearts_id())
+                    .clone()
+            });
+            hearts
+        };
+        assert!(hearts_of(0).is_empty());
+        let three = hearts_of(3);
+        let from: Vec<Option<Pos2>> = three.iter().map(|heart| heart.from).collect();
+        let rows = [0.0, 40.0, 80.0].map(|y| Some(pos2(700.0, y)));
+        assert_eq!(from, rows, "each from its own song");
+        let leaves: Vec<f64> = three.iter().map(|heart| heart.since).collect();
+        assert_eq!(leaves, [0.0, BETWEEN_HEARTS, 2.0 * BETWEEN_HEARTS]);
+
+        let most = hearts_of(5000);
+        assert_eq!(most.len(), MOST_HEARTS, "no cloud of them");
+        for (which, heart) in most.iter().enumerate() {
+            assert!((1.0..=SLOWEST).contains(&heart.slowness), "{which}");
+            assert!((SIZES.0..=SIZES.1).contains(&heart.size), "{which}");
+            let is_like =
+                |other: &&Heart| other.slowness == heart.slowness || other.size == heart.size;
+            assert_eq!(
+                most.iter().filter(is_like).count(),
+                1,
+                "{which} is like another"
+            );
+        }
+
+        // One that has not left yet is nowhere, and brings no joy.
+        let waiting = Heart {
+            to: Goal::LikedSongs,
+            from: Some(pos2(900.0, 400.0)),
+            since: 2.0,
+            slowness: 1.5,
+            size: 1.0,
+        };
+        let to = pos2(120.0, 30.0);
+        assert!(waiting.place(to, 1.9).is_none());
+        assert!(waiting.joy(1.9).is_none());
+        assert!(waiting.place(to, 2.1).is_some());
+        // A slow one is still on its way when a usual one would be there.
+        let later = 2.0 + f64::from(FLIGHT) * 1.2;
+        assert!(waiting.place(to, later).is_some());
+        assert!(waiting.joy(later).is_none());
+    }
+
+    #[test]
     fn a_heart_flies_in_a_bow_and_then_brings_joy() {
         let (from, to) = (pos2(900.0, 400.0), pos2(120.0, 30.0));
         let heart = Heart {
             to: Goal::Albums,
             from: Some(from),
             since: 1.0,
+            slowness: 1.0,
+            size: 1.0,
         };
         let (start, _) = heart.place(to, 1.0).unwrap();
         assert!(start.distance(from) < 0.1);
