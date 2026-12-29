@@ -41,6 +41,8 @@ enum Row {
 /// What the rows of a frame are drawn with, and what was done to them.
 struct Rows<'a> {
     queued: &'a [Queued],
+    /// Another device or app chose the music, which Soloist can only add to.
+    follows: bool,
     /// The ids of those that are picked, in their order.
     picked: Vec<u64>,
     clicked: Option<(Track, Row, SongClick)>,
@@ -143,6 +145,7 @@ impl App {
         let up_next = std::mem::take(&mut self.up_next);
         let mut rows = Rows {
             queued: &up_next.queued,
+            follows: up_next.follows,
             picked,
             clicked: None,
             picking: None,
@@ -334,9 +337,9 @@ impl App {
         }
         response.context_menu(|ui| {
             let playlists = self.collection.editable_playlists();
-            let follows = self.up_next.follows;
-            click =
-                song_menu(ui, track, &playlists, QUEUE, look.is_liked, follows).or(click.take());
+            // What is up next is taken out of the window while its rows are drawn.
+            click = song_menu(ui, track, &playlists, QUEUE, look.is_liked, rows.follows)
+                .or(click.take());
         });
         if matches!(row, Row::Queued(_)) {
             let button = Rect::from_center_size(remove_area.center(), Vec2::splat(REMOVE_SIZE));
