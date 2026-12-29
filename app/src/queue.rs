@@ -302,6 +302,12 @@ impl Queue {
         self.reported.is_some() && self.current().is_none() && !self.awaiting
     }
 
+    /// What Soloist last said it plays, which may be another release of the
+    /// current song.
+    pub fn last_reported(&self) -> Option<&str> {
+        self.reported.as_deref()
+    }
+
     pub fn is_awaiting(&self) -> bool {
         self.awaiting
     }

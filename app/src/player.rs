@@ -33,6 +33,13 @@ const LAST_PLAYED: &str = "last-played";
 const LAST_PLAYED_LIST: &str = "last-played-list";
 /// In hexadecimal digits.
 const COVER_ID_LENGTH: usize = 40;
+/// Where a song that began anew is told to be.
+const BEGINNING_MS: u64 = 1500;
+/// A step back from outside goes to the song before in the first second of a
+/// song, and begins the song anew after that.
+const STEPS_BACK_WITHIN: Duration = Duration::from_secs(1);
+/// Soloist loads for about this long after Riddim moved within a song.
+const SEEK_SETTLES_IN: Duration = Duration::from_secs(3);
 /// How many songs Soloist is asked for while Riddim follows it.
 const SONGS_TO_COME: usize = 20;
 /// Before the longest crossfade begins, and before the record has to change for
@@ -87,6 +94,13 @@ pub enum Command {
         place: usize,
         uri: String,
     },
+}
+
+/// What another device or app asked Soloist for, which Riddim does itself.
+#[derive(Debug)]
+enum Step {
+    Next,
+    Back,
 }
 
 /// What plays after the current song.
@@ -447,6 +461,13 @@ struct Player<'a> {
     /// Soloist was asked for more of it than it tells by itself, and has
     /// not answered yet.
     awaits_what_comes: bool,
+    /// Soloist said that it loads a song, and has not told of the song since.
+    loads: bool,
+    /// Soloist was asked not to repeat what it plays, and has not said that
+    /// it does no longer.
+    asked_not_to_repeat: bool,
+    /// When Riddim last moved within the song, which makes Soloist load too.
+    sought_at: Option<Instant>,
     /// How Soloist shuffles and repeats, as the window was last told while
     /// Riddim follows.
     options_told: Option<Options>,
@@ -490,6 +511,9 @@ impl<'a> Player<'a> {
             coming_in_soloist: Vec::new(),
             asked_what_comes: false,
             awaits_what_comes: false,
+            loads: false,
+            asked_not_to_repeat: false,
+            sought_at: None,
             options_told: None,
             asks_for_queue: false,
             starts_at: None,
@@ -751,6 +775,7 @@ impl<'a> Player<'a> {
     }
 
     async fn seek(&mut self, position: Duration) -> Result<()> {
+        self.sought_at = Some(Instant::now());
         let position_ms = position.as_millis() as u64;
         self.soloist
             .send(json!({"command": "seek", "position_ms": position_ms}))
@@ -958,7 +983,11 @@ impl<'a> Player<'a> {
             "playback_state" => return self.hear_playback(event).await,
             "position_sync" => return self.hear_position(&event["position"]).await,
             "volume_changed" => self.hear_volume(event),
-            "options_changed" => self.hear_options(&event["options"]),
+            "playback_changed" => self.hear_status(event),
+            "options_changed" => {
+                self.hear_options(&event["options"]);
+                return self.keep_from_repeating(&event["options"]).await;
+            }
             "queue_changed" => return self.hear_queue(&event["upcoming"]).await,
             "error" => {
                 let message = event["message"].as_str().unwrap_or("unknown problem");
@@ -967,6 +996,78 @@ impl<'a> Player<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Soloist has only the one song Riddim gave it until that is about to
+    /// end. As long as it repeats nothing, it stops for a skip from outside,
+    /// by Spotify's own app or a phone, and loads the song anew for a step
+    /// back. Riddim then goes where its own buttons would: on to the next
+    /// song, and back to the one before if the song had only just begun.
+    /// Later in a song a step back begins it anew, which Soloist has done.
+    fn is_stepped_back_from_outside(&mut self, state: &Value) -> bool {
+        let loaded = std::mem::take(&mut self.loads);
+        let begins = state["position"]["position_ms"].as_u64();
+        let begins = begins.is_some_and(|position_ms| position_ms < BEGINNING_MS);
+        let song = state["item"]["uri"].as_str();
+        let is_the_same = song.is_some() && song == self.queue.last_reported();
+        let had_just_begun = self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.clock.now() < STEPS_BACK_WITHIN);
+        loaded && begins && is_the_same && had_just_begun && self.can_be_stepped()
+    }
+
+    /// Whether what Soloist does to the song by itself can be a step from
+    /// outside: not while Riddim asked for a song or moved within one, not
+    /// for a song that repeats, and not at its end, where the next song is in
+    /// Soloist's queue already.
+    fn can_be_stepped(&self) -> bool {
+        let is_ours = self.active && self.queue.current().is_some() && !self.queue.is_awaiting();
+        let was_sought = self
+            .sought_at
+            .is_some_and(|at| at.elapsed() < SEEK_SETTLES_IN);
+        let was_within = self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| !is_near_end(&shown.clock, shown.duration()));
+        is_ours && was_within && !was_sought && !self.queue.repeats_current()
+    }
+
+    /// A Soloist that repeats what it plays begins the song anew for a skip
+    /// too, and tells a step back early in a song like a skip. Another device
+    /// may have switched that on, so it is switched off while Riddim leads.
+    async fn keep_from_repeating(&mut self, options: &Value) -> Result<()> {
+        let repeats = options["repeat"] == "context";
+        let leads = self.active && self.queue.current().is_some();
+        if !repeats || !leads {
+            self.asked_not_to_repeat = false;
+            return Ok(());
+        }
+        if std::mem::replace(&mut self.asked_not_to_repeat, true) {
+            return Ok(());
+        }
+        self.soloist
+            .send(json!({"command": "set_repeat_context", "enabled": false}))
+            .await
+    }
+
+    /// Goes where Riddim's own button would. At either end of the list the
+    /// song goes on from its start.
+    async fn step(&mut self, step: Step) -> Result<bool> {
+        log::info!("from outside Riddim: {step:?}");
+        let action = match step {
+            Step::Next => self.queue.next(),
+            Step::Back => self.queue.previous(),
+        };
+        let is_done = action.is_some();
+        self.show_chosen(&action);
+        self.act(action).await?;
+        Ok(is_done)
+    }
+
+    /// Soloist says that it loads before it begins a song, anew or not.
+    fn hear_status(&mut self, event: &Value) {
+        self.loads = event["status"] == "buffering";
     }
 
     /// The window shows them in place of its own while Riddim follows. They
@@ -1039,6 +1140,9 @@ impl<'a> Player<'a> {
 
     async fn hear_playback(&mut self, state: &Value) -> Result<()> {
         self.active = state["is_active"] == true;
+        if self.is_stepped_back_from_outside(state) && self.step(Step::Back).await? {
+            return Ok(());
+        }
         if self.active {
             self.volume = Some(volume(state));
         }
@@ -1051,6 +1155,10 @@ impl<'a> Player<'a> {
             self.left = None;
         }
         let Some(mut track) = track(&state["item"]) else {
+            // Soloist stops for a skip from outside, as it has no other song.
+            if state["status"] == "idle" && self.can_be_stepped() && self.step(Step::Next).await? {
+                return Ok(());
+            }
             return self.go_on_after_end().await;
         };
         let was_asked_for = self.queue.is_awaiting() && self.queue.expected().is_none();
@@ -1072,6 +1180,7 @@ impl<'a> Player<'a> {
         }
         self.asked_what_comes = follows;
         self.hear_options(&state["options"]);
+        self.keep_from_repeating(&state["options"]).await?;
         if was_asked_for {
             self.asks_for_queue = true;
             self.soloist.send(json!({"command": "get_queue"})).await?;
@@ -2337,6 +2446,86 @@ mod restart_tests {
         timeout(LONGEST_WAIT, told).await.expect("it is not told")
     }
 
+    fn play_list(commands: &UnboundedSender<Command>, songs: &[&str]) {
+        let play = Command::Play {
+            list: "list".into(),
+            songs: songs.iter().copied().map(track).collect(),
+            index: 0,
+        };
+        assert!(commands.send(play).is_ok());
+    }
+
+    /// Soloist plays `song` from its start, and no longer has it in its queue.
+    async fn begins(soloist: &mut Connection, song: &'static str) {
+        soloist.queue.retain(|queued| *queued != song);
+        soloist.tell_queue().await;
+        soloist.plays_for(song, 0, 200_000).await;
+    }
+
+    /// `song` is about to end, and Riddim hands `next` over to follow it.
+    async fn hands_over(soloist: &mut Connection, song: &str, next: &'static str) {
+        soloist.plays_for(song, 190_000, 200_000).await;
+        let handed_over = soloist.command().await;
+        assert_eq!(
+            (&handed_over["command"], &handed_over["uri"]),
+            (&json!("add_to_queue"), &json!(next)),
+            "after {song}"
+        );
+        soloist.queue.push(next);
+        soloist.tell_queue().await;
+    }
+
+    #[tokio::test]
+    async fn a_song_that_was_to_play_next_plays_once_and_the_list_goes_on() {
+        let stand_in = StandIn::new("play-next-once").await;
+        let (commands, _wanted, _events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        play_list(&commands, &["a", "b", "c", "d"]);
+        soloist.expect_play("a").await;
+        begins(&mut soloist, "a").await;
+        assert!(commands.send(Command::PlayNext(track("q"))).is_ok());
+
+        hands_over(&mut soloist, "a", "q").await;
+        begins(&mut soloist, "q").await;
+        hands_over(&mut soloist, "q", "b").await;
+        begins(&mut soloist, "b").await;
+        hands_over(&mut soloist, "b", "c").await;
+        begins(&mut soloist, "c").await;
+        hands_over(&mut soloist, "c", "d").await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_song_chosen_to_play_next_just_before_the_end_plays_once() {
+        let stand_in = StandIn::new("play-next-late").await;
+        let (commands, _wanted, _events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        play_list(&commands, &["a", "b", "c", "d"]);
+        soloist.expect_play("a").await;
+        begins(&mut soloist, "a").await;
+        hands_over(&mut soloist, "a", "b").await;
+        // Too late for Soloist, which cannot take b out of its queue again.
+        assert!(commands.send(Command::PlayNext(track("q"))).is_ok());
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+
+        begins(&mut soloist, "b").await;
+        let instead = soloist.command().await;
+        assert_eq!(
+            (&instead["command"], &instead["uri"]),
+            (&json!("play"), &json!("q"))
+        );
+        begins(&mut soloist, "q").await;
+        hands_over(&mut soloist, "q", "b").await;
+        begins(&mut soloist, "b").await;
+        hands_over(&mut soloist, "b", "c").await;
+        begins(&mut soloist, "c").await;
+        hands_over(&mut soloist, "c", "d").await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
     async fn volume_shown(events: &Receiver<Event>, volume: u8) {
         let shown = async {
             loop {
@@ -2494,6 +2683,125 @@ mod restart_tests {
         assert_eq!(soloist.command().await["command"], "set_volume");
         close(commands, &events).await;
         fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn steps_from_outside_go_where_riddims_own_buttons_would() {
+        let stand_in = StandIn::new("outside-steps").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        let loads = json!({"type": "playback_changed", "status": "buffering"});
+        let plays = json!({"type": "playback_changed", "status": "playing"});
+        let played = |command: Value| (command["command"].clone(), command["uri"].clone());
+        let play = |uri: &str| (json!("play"), json!(uri));
+        // Soloist loads the song Riddim asked for, and tells its queue.
+        async fn begun(soloist: &mut Connection, song: &'static str, loads: &Value, plays: &Value) {
+            soloist.say(loads.clone()).await;
+            soloist.tell_queue().await;
+            soloist.plays_for(song, 0, 200_000).await;
+            soloist.say(plays.clone()).await;
+        }
+        // A skip from outside: Soloist has no other song, and stops.
+        let stopped = |position_ms: u64| {
+            json!({
+                "type": "playback_state",
+                "status": "idle",
+                "is_active": true,
+                "item": {"uri": ""},
+                "position": {"position_ms": position_ms},
+            })
+        };
+        play_list(&commands, &["a", "b", "c", "d"]);
+        soloist.expect_play("a").await;
+        begun(&mut soloist, "a", &loads, &plays).await;
+        soloist.plays_for("a", 50_000, 200_000).await;
+        plays_at(&events, "a", 50).await;
+
+        // A step back late in a song: it begins anew, and that is all. So it
+        // does at the first song, however early.
+        soloist.say(loads.clone()).await;
+        soloist.plays_for("a", 0, 200_000).await;
+        soloist.say(plays.clone()).await;
+        plays_at(&events, "a", 0).await;
+        soloist.say(loads.clone()).await;
+        soloist.plays_for("a", 0, 200_000).await;
+        soloist.say(plays.clone()).await;
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+
+        // Forward goes to the next song, also right after one began.
+        soloist.say(stopped(300)).await;
+        assert_eq!(played(soloist.command().await), play("b"));
+        begun(&mut soloist, "b", &loads, &plays).await;
+        plays_at(&events, "b", 0).await;
+        soloist.say(stopped(200)).await;
+        assert_eq!(played(soloist.command().await), play("c"));
+        begun(&mut soloist, "c", &loads, &plays).await;
+        soloist.plays_for("c", 30_000, 200_000).await;
+        plays_at(&events, "c", 30).await;
+
+        // Back late in a song begins it anew. Back again within its first
+        // second goes to the song before, and so on.
+        soloist.say(loads.clone()).await;
+        soloist.plays_for("c", 0, 200_000).await;
+        soloist.say(plays.clone()).await;
+        plays_at(&events, "c", 0).await;
+        soloist.say(loads.clone()).await;
+        soloist.plays_for("c", 0, 200_000).await;
+        assert_eq!(played(soloist.command().await), play("b"));
+        begun(&mut soloist, "b", &loads, &plays).await;
+        plays_at(&events, "b", 0).await;
+        soloist.say(loads.clone()).await;
+        soloist.plays_for("b", 0, 200_000).await;
+        assert_eq!(played(soloist.command().await), play("a"));
+        begun(&mut soloist, "a", &loads, &plays).await;
+        soloist.plays_for("a", 100_000, 200_000).await;
+        plays_at(&events, "a", 100).await;
+
+        // Soloist is kept from repeating what it plays, which another device
+        // may have switched on: it would begin the song anew for a skip too.
+        let repeats =
+            json!({"type": "options_changed", "options": {"shuffle": false, "repeat": "context"}});
+        soloist.say(repeats.clone()).await;
+        let asked = soloist.command().await;
+        assert_eq!(
+            (&asked["command"], &asked["enabled"]),
+            (&json!("set_repeat_context"), &json!(false))
+        );
+        // Asked once, until Soloist says that it no longer does.
+        soloist.say(repeats).await;
+        assert!(commands.send(Command::Volume(8)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+
+        // About to end, the next song is in Soloist's queue, and a skip goes
+        // there by itself: a Soloist that stops then has come to the end.
+        hands_over(&mut soloist, "a", "b").await;
+        soloist.say(loads).await;
+        soloist.plays_for("a", 0, 200_000).await;
+        assert!(commands.send(Command::Volume(9)).is_ok());
+        assert_eq!(soloist.command().await["command"], "set_volume");
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    /// Waits until the window is told that `uri` plays at `seconds`.
+    async fn plays_at(events: &Receiver<Event>, uri: &str, seconds: u64) {
+        let shown = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::Playback(playback))
+                        if playback.track.uri == uri
+                            && playback.clock.now().as_secs() == seconds =>
+                    {
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, shown).await.expect("it is not shown");
     }
 
     #[tokio::test]
