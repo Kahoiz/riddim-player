@@ -105,6 +105,7 @@ impl App {
             is_liked: self.liked.contains(&track.uri),
             is_compact: self.settings.compact,
             can_be_played: false,
+            is_among_picked: false,
         };
         let cover = if look.is_compact {
             None

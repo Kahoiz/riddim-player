@@ -152,13 +152,13 @@ impl App {
     fn banner_glow(&mut self, artist: &List) -> Option<TextureId> {
         let id = self.artist_pages.banners.get(&artist.uri)?;
         // It comes together with the picture.
-        let glow = self.covers.get(&glow_of(id), |_| {})?;
+        let glow = self.covers.get(&glow_of(id), |_, _| {})?;
         Some(glow.id())
     }
 
     fn banner_picture(&mut self, artist: &List) -> Option<(TextureId, Vec2)> {
         let id = self.artist_pages.banners.get(&artist.uri)?;
-        let picture = self.covers.get(id, |id| {
+        let picture = self.covers.get(id, |id, _| {
             if let Some(worker) = &self.worker {
                 let _ = worker.requests.send(Request::Banner(id.to_owned()));
             }

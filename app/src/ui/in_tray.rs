@@ -1,49 +1,55 @@
-//! Riddim in the tray of Windows: its icon there wears the accent and opens a
-//! small panel, its menu plays and quits, and the window can go there instead
-//! of closing.
+//! Riddim in the tray of Windows and the menu bar of macOS: its icon there wears
+//! the accent and opens a small panel, its menu plays and quits, and the window
+//! can go there instead of closing.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    mem,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use eframe::egui::{Context, ViewportCommand};
 
 use super::{App, flyout::IconPlace};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::{
     player::Command,
     tray::{Chosen, Tray},
 };
 
 /// There is a tray to go to.
-pub const IS_OFFERED: bool = cfg!(windows);
+pub const IS_OFFERED: bool = cfg!(any(windows, target_os = "macos"));
 
 /// What the tray needs of the app.
 pub(super) struct InTray {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     tray: Option<Tray>,
     /// Where the icon was clicked, until the app has seen it.
     clicked: Arc<Mutex<Option<IconPlace>>>,
     /// Chosen in the menu of the icon or in its panel, which closes the window
     /// for good.
     quits: Arc<AtomicBool>,
+    /// The window has yet to be hidden, as Riddim starts without one.
+    starts_hidden: bool,
 }
 
 impl InTray {
     pub(super) fn nowhere() -> Self {
         Self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             tray: None,
             clicked: Arc::new(Mutex::new(None)),
             quits: Arc::new(AtomicBool::new(false)),
+            starts_hidden: false,
         }
     }
 
     fn is_there(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.tray.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         false
     }
 }
@@ -51,12 +57,12 @@ impl InTray {
 impl App {
     /// The menu plays through the worker, which does not wait for the window
     /// to be drawn. A click on the icon wakes the app, which then opens the panel.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn go_to_tray(&mut self, context: &Context) {
         let Some(worker) = &self.worker else {
             return;
         };
-        // Only a weak hold: Windows keeps what the tray calls for as long as
+        // Only a weak hold: the system keeps what the tray calls for as long as
         // Riddim runs, and the worker stops when nothing can command it any more.
         let player = worker.player.downgrade();
         let quits = Arc::clone(&self.in_tray.quits);
@@ -87,6 +93,10 @@ impl App {
                             top,
                             right,
                             bottom,
+                            #[cfg(target_os = "macos")]
+                            screen: super::menu_bar::screen_with_pointer(),
+                            #[cfg(windows)]
+                            screen: None,
                         });
                     }
                     woken.request_repaint();
@@ -104,7 +114,7 @@ impl App {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub(super) fn go_to_tray(&mut self, _: &Context) {}
 
     /// As a click on the icon in the tray tells.
@@ -119,13 +129,13 @@ impl App {
     }
 
     pub(super) fn tray_wears(&self, color: [u8; 3]) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(tray) = &self.in_tray.tray
             && let Err(error) = tray.wear(color)
         {
             log::warn!("{error:#}");
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = color;
     }
 
@@ -135,9 +145,18 @@ impl App {
         context.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
+    /// Once the window has been drawn. eframe shows it then, and cannot leave
+    /// that out.
+    pub(super) fn start_in_tray(&mut self) {
+        self.in_tray.starts_hidden = self.in_tray.is_there();
+    }
+
     /// The window is hidden instead of closed, if that is chosen. Not when
     /// Riddim is to quit or to start again.
     pub(super) fn stay_in_tray(&mut self, context: &Context) {
+        if mem::take(&mut self.in_tray.starts_hidden) {
+            context.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         let is_closing = context.input(|input| input.viewport().close_requested());
         let is_meant = self.in_tray.quits.load(Ordering::Relaxed) || self.restart.is_wanted();
         let stays = self.settings.closes_to_tray && self.in_tray.is_there();

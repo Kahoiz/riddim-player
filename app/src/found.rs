@@ -148,7 +148,7 @@ fn entry_at(
     let picture = Rect::from_min_size(inside.min, Vec2::splat(COVER_SIZE));
     paint_cover(ui, entry.cover.and_then(cover), picture);
     let text = Rect::from_min_max(pos2(picture.right() + 8.0, inside.top()), inside.max);
-    two_lines(ui, text, entry.name, entry.below);
+    two_lines(ui, text, entry.name, entry.below, false);
     let plays = play_button::over_cover(ui, &response, picture, CornerRadius::ZERO);
     let item = &entry.item;
     response.context_menu(|ui| add_to_home::menu(ui, item.kind(), || vec![item.clone()]));

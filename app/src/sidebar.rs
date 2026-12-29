@@ -70,6 +70,8 @@ const SCROLL_SPEED: f32 = 300.0;
 /// What the rows show from the rest of the window, and what they tell it.
 struct Around<'a> {
     current: &'a str,
+    /// The list that is played from, whose name has the accent as on Home.
+    playing: Option<&'a str>,
     /// From 0 when folded to 1 when open.
     openness: f32,
     cover: &'a mut dyn FnMut(&str) -> Option<TextureId>,
@@ -77,18 +79,21 @@ struct Around<'a> {
     click: Option<Click>,
 }
 
-/// `current` is what the rest of the window shows. `openness` goes from 0 when
+/// `current` is what the rest of the window shows, and `playing` the list that
+/// is played from. `openness` goes from 0 when
 /// folded to 1. `request` takes changes to playlists.
 pub fn show(
     ui: &mut Ui,
     collection: &mut Collection,
     current: &str,
+    playing: Option<&str>,
     openness: f32,
     cover: &mut dyn FnMut(&str) -> Option<TextureId>,
     request: &mut dyn FnMut(Request),
 ) -> Result<Option<Opened>> {
     let mut around = Around {
         current,
+        playing,
         openness,
         cover,
         request,
@@ -243,9 +248,7 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
     let (area, response) = row(ui, LIKED_SONGS, name, 0.0, around);
     if let Some(songs) = dropped_songs(ui, &response) {
         landing::land_in(ui.ctx(), area);
-        for song in songs {
-            (around.request)(Request::Like { song, liked: true });
-        }
+        (around.request)(Request::Like { songs, liked: true });
     }
     let (picture, text) = picture_and_text(area.shrink2(vec2(8.0, 3.0)));
     let joy = liking::show(ui, Goal::LikedSongs, area, picture.center());
@@ -253,7 +256,7 @@ fn liked_songs(ui: &mut Ui, collection: &Collection, around: &mut Around<'_>) ->
     let (picture, text) = (picture.translate(offset), text.translate(offset));
     icons::paint_heart_tile(ui, picture, HEART_SIZE + joy.growth);
     beside(ui, around.openness, |ui| {
-        one_line(ui, text, RichText::new(name).size(14.0));
+        one_line(ui, text, name_of(ui, name, LIKED_SONGS, around));
     });
     let plays = is_play_button(ui, &response, picture, icons::TILE_CORNERS, around);
     let list = List::liked_songs();
@@ -384,9 +387,8 @@ fn playlists_in_folder(
     offset: f32,
     around: &mut Around<'_>,
 ) {
-    let shown = collection.playlists_in(folder);
     let step = ROW_HEIGHT + ui.spacing().item_spacing.y;
-    let full_height = shown.len() as f32 * step;
+    let full_height = collection.count_in(folder) as f32 * step;
     let is_open = collection.is_open(folder);
     let place = if is_open { full_height } else { 0.0 };
     let id = Id::unique(("height", &folder.uri));
@@ -401,6 +403,7 @@ fn playlists_in_folder(
         }
         return;
     }
+    let shown = collection.playlists_in(folder);
     ui.add_space(height);
     let mut ui = ui.new_child(UiBuilder::new().max_rect(area.with_max_y(top.y + full_height)));
     ui.set_clip_rect(ui.clip_rect().intersect(area));
@@ -453,7 +456,7 @@ fn playlist_row(
         let (picture, text) = picture_and_text(inside);
         paint_covers(ui, &playlist.covers, picture, around.cover);
         beside(ui, around.openness, |ui| {
-            one_line(ui, text, RichText::new(&playlist.name).size(14.0));
+            one_line(ui, text, name_of(ui, &playlist.name, uri, around));
         });
         plays = is_play_button(ui, &response, picture, CornerRadius::ZERO, around);
     }
@@ -525,7 +528,7 @@ fn folder_row(
     beside(ui, openness, |ui| {
         let text = text.with_max_x(text.right() - 36.0);
         one_line(ui, text, RichText::new(&folder.name).size(14.0).strong());
-        paint_count(ui, area, collection.playlists_in(folder).len());
+        paint_count(ui, area, collection.count_in(folder));
     });
 
     let click = &mut around.click;
@@ -841,10 +844,11 @@ fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>)
         CornerRadius::ZERO
     };
     beside(ui, around.openness, |ui| {
+        let is_playing = around.playing == Some(shown.uri);
         if shown.below.is_empty() {
-            title_line(ui, text, shown.name, false);
+            title_line(ui, text, shown.name, is_playing);
         } else {
-            two_lines(ui, text, shown.name, shown.below);
+            two_lines(ui, text, shown.name, shown.below, is_playing);
         }
     });
     let plays = is_play_button(ui, &response, picture, corners, around);
@@ -854,6 +858,16 @@ fn cover_row(ui: &mut Ui, shown: &Row<'_>, offset: f32, around: &mut Around<'_>)
             name: shown.name.to_owned(),
         };
         around.click = Some(Click::Open(Opened::by_click(&response, list, plays)));
+    }
+}
+
+/// In the accent while it is played from.
+fn name_of(ui: &Ui, name: &str, uri: &str, around: &Around<'_>) -> RichText {
+    let name = RichText::new(name).size(14.0);
+    if around.playing == Some(uri) {
+        name.color(accent(ui))
+    } else {
+        name
     }
 }
 

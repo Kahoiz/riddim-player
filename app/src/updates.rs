@@ -15,6 +15,7 @@ use reqwest::{
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
+use tokio::sync::Mutex;
 
 use crate::installation::{LARGEST_DOWNLOAD, body, client, remove_folder, unpack};
 
@@ -65,6 +66,9 @@ pub struct Updates {
     installed: PathBuf,
     folder: PathBuf,
     folder_beside: PathBuf,
+    /// The release that could not be put in place of the program. It is not
+    /// downloaded again every hour, as that only goes well after a restart.
+    not_switched_to: Mutex<Option<String>>,
 }
 
 /// What runs from the next start on.
@@ -124,6 +128,7 @@ impl Updates {
             folder: data.join(FOLDER),
             folder_beside: installed.with_file_name(FOLDER_BESIDE),
             installed,
+            not_switched_to: Mutex::new(None),
         }))
     }
 
@@ -139,11 +144,27 @@ impl Updates {
     }
 
     fn remove_folders(&self) -> Result<()> {
+        self.put_back()?;
         remove_folder(&self.folder)?;
         remove_folder(&self.folder_beside)
     }
 
+    /// A swap that was cut off between its two steps left no program, and the
+    /// only one there is must not be removed with the folder it is in.
+    fn put_back(&self) -> Result<()> {
+        if self.installed.exists() {
+            return Ok(());
+        }
+        let olds = [&self.folder, &self.folder_beside].map(|folder| folder.join("old"));
+        let Some(old) = olds.iter().find(|old| old.exists()) else {
+            return Ok(());
+        };
+        fs::rename(old, &self.installed)
+            .with_context(|| format!("putting {} back", self.installed.display()))
+    }
+
     pub async fn install_newer(&self, than: &str) -> Result<Option<Installed>> {
+        self.put_back()?;
         let Some(release) = self.latest().await? else {
             return Ok(None);
         };
@@ -153,16 +174,19 @@ impl Updates {
         if offered <= own {
             return Ok(None);
         }
+        if self.not_switched_to.lock().await.as_ref() == Some(tag) {
+            return Ok(None);
+        }
         let asset = release.assets.iter().find(|it| it.name == self.archive);
         let asset = asset.with_context(|| format!("{tag} has no {}", self.archive))?;
         let signature = format!("{}{SIGNATURE}", self.archive);
         let signature = release.assets.iter().find(|it| it.name == signature);
         let signature = signature.with_context(|| format!("{tag} is not signed"))?;
         let content = self.signed(asset, signature).await?;
-        match self.install(&content, &self.folder).await {
+        match self.install(tag, &content, &self.folder).await {
             Err(error) if is_on_another_drive(&error) => {
                 remove_folder(&self.folder)?;
-                self.install(&content, &self.folder_beside).await?;
+                self.install(tag, &content, &self.folder_beside).await?;
             }
             result => result?,
         }
@@ -223,7 +247,7 @@ impl Updates {
         body(answer.error_for_status()?, most).await
     }
 
-    async fn install(&self, content: &[u8], folder: &Path) -> Result<()> {
+    async fn install(&self, tag: &str, content: &[u8], folder: &Path) -> Result<()> {
         remove_folder(folder)?;
         let files = folder.join("files");
         fs::create_dir_all(&files).with_context(|| format!("creating {}", files.display()))?;
@@ -232,7 +256,12 @@ impl Updates {
             .await
             .with_context(|| format!("writing {}", archive.display()))?;
         unpack(&archive, &files).await?;
-        self.switch_to(&files.join(self.program), &folder.join("old"))
+        let switched = self.switch_to(&files.join(self.program), &folder.join("old"));
+        // From another drive it is tried again from beside the program.
+        if matches!(&switched, Err(error) if !is_on_another_drive(error)) {
+            *self.not_switched_to.lock().await = Some(tag.to_owned());
+        }
+        switched
     }
 
     /// `None` when nothing has been released.
@@ -374,6 +403,7 @@ mod tests {
             installed: directory.join("riddim"),
             folder: directory.join("data/update"),
             folder_beside: directory.join("riddim-update"),
+            not_switched_to: Mutex::new(None),
         }
     }
 
@@ -488,6 +518,117 @@ mod tests {
         updates.clean_up().await.unwrap();
         assert!(!updates.folder_beside.exists());
         assert_eq!(installed(&updates), "old");
+        remove(&updates);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_a_cut_off_swap_moved_away_is_put_back() {
+        let updates = github("cut-off", "v0.9.1", "riddim").await;
+        for folder in [&updates.folder, &updates.folder_beside] {
+            fs::create_dir_all(folder.join("files")).unwrap();
+            fs::rename(&updates.installed, folder.join("old")).unwrap();
+            updates.clean_up().await.unwrap();
+            assert_eq!(installed(&updates), "old", "{}", folder.display());
+            assert!(!folder.exists(), "what else it held goes");
+        }
+
+        fs::remove_file(&updates.installed).unwrap();
+        fs::create_dir_all(&updates.folder).unwrap();
+        fs::create_dir_all(&updates.folder_beside).unwrap();
+        fs::write(updates.folder.join("old"), "among the data").unwrap();
+        fs::write(updates.folder_beside.join("old"), "beside").unwrap();
+        updates.clean_up().await.unwrap();
+        assert_eq!(installed(&updates), "among the data", "only one is needed");
+        assert!(!updates.folder.exists() && !updates.folder_beside.exists());
+
+        fs::remove_file(&updates.installed).unwrap();
+        fs::create_dir_all(updates.folder.join("files")).unwrap();
+        updates.clean_up().await.unwrap();
+        assert!(!updates.installed.exists(), "there is none to put back");
+        assert!(!updates.folder.exists());
+        remove(&updates);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_there_is_not_replaced_by_an_older_one() {
+        let updates = github("there", "v0.9.1", "riddim").await;
+        fs::create_dir_all(&updates.folder).unwrap();
+        fs::write(updates.folder.join("old"), "older").unwrap();
+        updates.clean_up().await.unwrap();
+        assert_eq!(installed(&updates), "old");
+        assert!(!updates.folder.exists());
+        remove(&updates);
+    }
+
+    /// The Riddim that could not put it back itself still runs.
+    #[tokio::test]
+    async fn a_program_that_was_moved_away_is_put_back_before_the_next_update() {
+        let updates = github("moved", "v0.10.0", "riddim").await;
+        fs::create_dir_all(&updates.folder).unwrap();
+        fs::rename(&updates.installed, updates.folder.join("old")).unwrap();
+        assert_eq!(updates.install_newer("0.10.0").await.unwrap(), None);
+        assert_eq!(installed(&updates), "old");
+
+        fs::rename(&updates.installed, updates.folder.join("old")).unwrap();
+        updates.install_newer("0.9.1").await.unwrap().unwrap();
+        assert_eq!(installed(&updates), "new");
+        let old = fs::read_to_string(updates.folder.join("old")).unwrap();
+        assert_eq!(old, "old", "and not removed with the folder");
+        remove(&updates);
+    }
+
+    #[tokio::test]
+    async fn a_release_that_cannot_be_switched_to_is_downloaded_once() {
+        let mut updates = github("stuck", "v2.0.0", "riddim").await;
+        let newer = github("stuck-newer", "v2.0.1", "riddim").await;
+        // Stands in for a program that may not be moved.
+        fs::remove_file(&updates.installed).unwrap();
+        let failed = updates.install_newer("0.1.0").await.unwrap_err();
+        assert!(format!("{failed:#}").contains("moving"), "{failed:#}");
+        assert!(updates.folder.exists());
+
+        remove_folder(&updates.folder).unwrap();
+        fs::write(&updates.installed, "old").unwrap();
+        for _ in 0..2 {
+            assert_eq!(updates.install_newer("0.1.0").await.unwrap(), None);
+            assert!(!updates.folder.exists(), "nothing is downloaded");
+            assert_eq!(installed(&updates), "old");
+        }
+
+        updates.latest = newer.latest.clone();
+        updates.key = newer.key.clone();
+        let ready = updates.install_newer("0.1.0").await.unwrap().unwrap();
+        assert_eq!(ready.version, "2.0.1", "a newer one is tried");
+        assert_eq!(installed(&updates), "new");
+        remove(&updates);
+        remove(&newer);
+    }
+
+    #[tokio::test]
+    async fn a_release_without_the_program_is_downloaded_once() {
+        let updates = github("empty", "v2.0.0", "something-else").await;
+        assert!(updates.install_newer("0.1.0").await.is_err());
+        remove_folder(&updates.folder).unwrap();
+        assert_eq!(updates.install_newer("0.1.0").await.unwrap(), None);
+        assert!(!updates.folder.exists());
+        assert_eq!(installed(&updates), "old");
+        remove(&updates);
+    }
+
+    #[tokio::test]
+    async fn what_could_not_be_downloaded_is_tried_again() {
+        let mut updates = github("again", "v2.0.0", "riddim").await;
+        let address = std::mem::take(&mut updates.latest);
+        let key = std::mem::take(&mut updates.key);
+        updates.latest = "http://127.0.0.1:1/latest".into();
+        assert!(updates.install_newer("0.1.0").await.is_err(), "no network");
+        updates.latest = address;
+        let refused = updates.install_newer("0.1.0").await.unwrap_err();
+        assert!(format!("{refused:#}").contains("not signed with the key"));
+
+        updates.key = key;
+        updates.install_newer("0.1.0").await.unwrap().unwrap();
+        assert_eq!(installed(&updates), "new");
         remove(&updates);
     }
 

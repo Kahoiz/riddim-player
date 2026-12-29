@@ -1,10 +1,11 @@
 //! Everything slow, away from the window's thread: network, disk and player.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     fmt, fs,
     io::Cursor,
+    mem::{Discriminant, discriminant},
     path::PathBuf,
     sync::{
         Arc,
@@ -30,7 +31,7 @@ use tokio::{
 
 use crate::{
     autostart,
-    covers::glow_of,
+    covers::{Seen, glow_of},
     crossfade::Crossfade,
     discord::{self, Listening},
     installation::Installation,
@@ -76,14 +77,21 @@ pub enum Request {
     Artists,
     /// The podcasts the user follows.
     Shows,
-    List(String),
+    /// `shown` are the songs of the saved copy, in the order they are saved
+    /// in, when the window shows that copy already and needs it no more.
+    List {
+        uri: String,
+        shown: Option<Vec<String>>,
+    },
     /// Every song of an artist.
     SongsBy(String),
     Search {
         list: String,
         query: String,
     },
-    Cover(String),
+    /// With `Seen`, it is left out if it is no longer drawn when its turn
+    /// comes. Without, as for the song that plays, it is always loaded.
+    Cover(String, Option<Seen>),
     /// A picture for an artist's page.
     Banner(String),
     /// Of an artist who is only known by name.
@@ -94,7 +102,12 @@ pub enum Request {
     About,
     SoundDevices,
     Crossfade,
-    SetCrossfade(Crossfade),
+    /// `before` is shown again if Spotify neither takes the new one nor tells
+    /// which it has.
+    SetCrossfade {
+        crossfade: Crossfade,
+        before: Crossfade,
+    },
     /// The notes of the releases after `after`, or only of the one that runs.
     /// A failure is only told when the user asked.
     WhatsNew {
@@ -110,12 +123,20 @@ pub enum Request {
     Quality,
     /// How fast podcasts play.
     Speed,
-    SetSpeed(f32),
+    /// As for the crossfade.
+    SetSpeed {
+        speed: f32,
+        before: f32,
+    },
     /// Where the account can play.
     Devices,
     /// Moves what plays to this device.
     PlayOn(String),
-    SetQuality(Quality),
+    /// As for the crossfade.
+    SetQuality {
+        quality: Quality,
+        before: Quality,
+    },
     /// Whether the computer is to open Riddim.
     OpenAtStartup(bool),
     CreatePlaylist {
@@ -140,9 +161,9 @@ pub enum Request {
         playlist: String,
         songs: Vec<Track>,
     },
-    /// Puts the song among the liked songs, or takes it away.
+    /// Puts the songs among the liked songs, or takes them away.
     Like {
-        song: Track,
+        songs: Vec<Track>,
         liked: bool,
     },
     /// Puts an album or a podcast in the library, or takes it away.
@@ -205,16 +226,23 @@ pub enum Event {
     Quality(Quality),
     /// It could not be loaded, and may be asked for again.
     CoverFailed(String),
+    /// It was left out, as nobody saw it any more.
+    CoverSkipped(String),
     /// `None` when Spotify did not tell.
     Devices(Option<Vec<crate::devices::Device>>),
     Speed(f32),
     RatedSongs(Vec<Track>),
+    /// They could not be read, and may be asked for again.
+    RatedSongsFailed(Vec<String>),
     /// Newest first.
     NewReleases(Vec<Album>),
     /// Newest first. None when the releases tell nothing.
     WhatsNew(Vec<Notes>),
     Playback(Playback),
     UpNext(UpNext),
+    /// How the music that another device or app started is shuffled and
+    /// repeated, which is not what is chosen for Riddim's own.
+    FollowedOptions(crate::queue::Options),
     /// The song asked for, before it plays, and the list it is from.
     Chosen {
         track: Track,
@@ -223,9 +251,33 @@ pub enum Event {
     PlayerProblem(Option<String>),
     /// Whether the equalizer may not hear the song that plays.
     EqualizerIsDeaf(bool),
-    LibraryProblem(Option<String>),
+    /// How a request ended. `None` when it worked.
+    LibraryProblem {
+        about: About,
+        problem: Option<String>,
+    },
     /// This newer Riddim runs from the next start on.
     Updated(Installed),
+}
+
+/// The kind of request a problem is about, so that one that worked ends only
+/// the problem of its own kind, and not what the window awaits of another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum About {
+    /// The songs of a list.
+    Songs,
+    Search,
+    Other(Discriminant<Request>),
+}
+
+impl About {
+    pub fn of(request: &Request) -> Self {
+        match request {
+            Request::List { .. } | Request::SongsBy(_) => Self::Songs,
+            Request::Search { .. } => Self::Search,
+            other => Self::Other(discriminant(other)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -412,6 +464,12 @@ fn missing_from(songs: &[String], added: &[String]) -> Vec<String> {
     missing
 }
 
+/// Whether the window shows the saved songs: the same ones in the same order.
+/// What was saved between its reading and the worker's is not what it shows.
+fn is_shown(saved: &[Track], shown: Option<&[String]>) -> bool {
+    shown.is_some_and(|shown| shown.iter().eq(saved.iter().map(|track| &track.uri)))
+}
+
 /// What it takes to undo it.
 struct Removal {
     playlist: String,
@@ -446,11 +504,13 @@ struct Library {
 
 impl Library {
     async fn answer(&self, request: Request) {
+        let about = About::of(&request);
         let result = match &request {
-            Request::Cover(id) => {
+            Request::Cover(id, seen) => {
                 // A missing cover only leaves its placeholder.
-                match self.cover(id, decode).await {
-                    Ok(image) => self.show_cover(id, image),
+                match self.cover(id, seen.as_ref(), decode).await {
+                    Ok(Some(image)) => self.show_cover(id, image),
+                    Ok(None) => self.events.send(Event::CoverSkipped(id.clone())),
                     Err(error) => {
                         log::warn!("cover {id}: {error:#}");
                         self.events.send(Event::CoverFailed(id.clone()));
@@ -459,11 +519,13 @@ impl Library {
                 return;
             }
             Request::Banner(id) => {
-                match self.cover(id, decode_banner).await {
-                    Ok(Banner { picture, glow }) => {
+                match self.cover(id, None, decode_banner).await {
+                    Ok(Some(Banner { picture, glow })) => {
                         self.show_cover(&glow_of(id), glow);
                         self.show_cover(id, picture);
                     }
+                    // Only one that is no longer seen is left out.
+                    Ok(None) => {}
                     Err(error) => {
                         log::warn!("banner {id}: {error:#}");
                         self.events.send(Event::CoverFailed(id.clone()));
@@ -508,7 +570,10 @@ impl Library {
                         let known = known.into_values().collect();
                         self.events.send(Event::RatedSongs(known));
                     }
-                    Err(error) => log::warn!("rated songs: {error:#}"),
+                    Err(error) => {
+                        log::warn!("rated songs: {error:#}");
+                        self.events.send(Event::RatedSongsFailed(songs.clone()));
+                    }
                 }
                 return;
             }
@@ -525,7 +590,10 @@ impl Library {
                 if let Err(error) = autostart::set(*is_wanted) {
                     log::error!("startup: {error:#}");
                     let problem = format!("Open at startup was not changed: {error:#}");
-                    self.events.send(Event::LibraryProblem(Some(problem)));
+                    self.events.send(Event::LibraryProblem {
+                        about,
+                        problem: Some(problem),
+                    });
                 }
                 return;
             }
@@ -534,14 +602,20 @@ impl Library {
             Request::Albums => self.albums().await,
             Request::Artists => self.artists().await,
             Request::Shows => self.shows().await,
-            Request::List(uri) if is_artist(uri) => self.artist(uri).await,
-            Request::List(uri) if is_album(uri) => self.album(uri).await,
-            Request::List(uri) if is_show(uri) => self.podcast(uri).await,
-            Request::List(uri) if uri == LIKED_SONGS => {
-                let _turn = self.liked_songs.lock().await;
-                self.list(uri).await
+            Request::List { uri, shown } if is_artist(uri) => {
+                self.artist(uri, shown.as_deref()).await
             }
-            Request::List(uri) => self.list(uri).await,
+            Request::List { uri, shown } if is_album(uri) => {
+                self.album(uri, shown.as_deref()).await
+            }
+            Request::List { uri, shown } if is_show(uri) => {
+                self.podcast(uri, shown.as_deref()).await
+            }
+            Request::List { uri, shown } if uri == LIKED_SONGS => {
+                let _turn = self.liked_songs.lock().await;
+                self.list(uri, shown.as_deref()).await
+            }
+            Request::List { uri, shown } => self.list(uri, shown.as_deref()).await,
             Request::SongsBy(artist) => self.songs_by(artist).await,
             Request::Search { list, query } => self.search(list, query).await,
             Request::CreatePlaylist { name, songs } => self.create_playlist(name, songs).await,
@@ -551,15 +625,17 @@ impl Library {
             Request::AddSongs { playlist, songs } => self.add_songs(playlist, songs).await,
             Request::RemoveSongs { playlist, songs } => self.remove_songs(playlist, songs).await,
             Request::PutBack { playlist, songs } => self.put_back(playlist, songs).await,
-            Request::SetCrossfade(crossfade) => self.set_crossfade(*crossfade).await,
-            Request::SetQuality(quality) => self.set_quality(*quality).await,
+            Request::SetCrossfade { crossfade, before } => {
+                self.set_crossfade(*crossfade, *before).await
+            }
+            Request::SetQuality { quality, before } => self.set_quality(*quality, *before).await,
             Request::NewReleases => self.new_releases().await,
             Request::Devices => self.devices().await,
             Request::Speed => self.speed().await,
-            Request::SetSpeed(speed) => self.set_speed(*speed).await,
+            Request::SetSpeed { speed, before } => self.set_speed(*speed, *before).await,
             Request::PlayOn(device) => self.play_on(device).await,
             Request::WhatsNew { after, .. } => self.whats_new(after.as_deref()).await,
-            Request::Like { song, liked } => self.like(song, *liked).await,
+            Request::Like { songs, liked } => self.like(songs, *liked).await,
             Request::Save { item, saved } => self.save(item, *saved).await,
         };
         let problem = result.err().map(|error| {
@@ -569,14 +645,16 @@ impl Library {
                 None => format!("{error:#}"),
             }
         });
-        self.events.send(Event::LibraryProblem(problem));
+        self.events.send(Event::LibraryProblem { about, problem });
     }
 
     async fn playlists(&self) -> Result<()> {
         if self.spotify.needs_sign_in() {
-            self.events.send(Event::LibraryProblem(Some(
-                "Finish signing in to Spotify in your browser.".into(),
-            )));
+            self.events.send(Event::LibraryProblem {
+                // The playlists are the first to be read once that is done.
+                about: About::of(&Request::Playlists),
+                problem: Some("Finish signing in to Spotify in your browser.".into()),
+            });
         }
         let _turn = self.playlist_reads.lock().await;
         let (mut playlists, folders) = self.spotify.playlists().await?;
@@ -627,8 +705,8 @@ impl Library {
     }
 
     /// The window knows those the user follows already.
-    async fn podcast(&self, uri: &str) -> Result<()> {
-        self.list(uri).await?;
+    async fn podcast(&self, uri: &str, shown: Option<&[String]>) -> Result<()> {
+        self.list(uri, shown).await?;
         let followed: Vec<Show> = self.store.read(SHOWS).unwrap_or_default();
         if followed.iter().any(|show| show.uri == uri) {
             return Ok(());
@@ -665,13 +743,11 @@ impl Library {
         }
     }
 
-    async fn set_crossfade(&self, crossfade: Crossfade) -> Result<()> {
-        let result = self.spotify.set_crossfade(crossfade).await;
-        if result.is_err() {
-            // The window shows the new one already.
-            self.crossfade().await;
-        }
-        result.context(Failed("Crossfade was not changed."))
+    async fn set_crossfade(&self, crossfade: Crossfade, before: Crossfade) -> Result<()> {
+        let change = self.spotify.set_crossfade(crossfade);
+        let show = |stored| self.events.send(Event::Crossfade(stored));
+        let changed = change_setting(change, self.spotify.crossfade(), before, show).await;
+        changed.context(Failed("Crossfade was not changed."))
     }
 
     async fn whats_new(&self, after: Option<&str>) -> Result<()> {
@@ -707,14 +783,10 @@ impl Library {
         Ok(())
     }
 
-    async fn set_speed(&self, speed: f32) -> Result<()> {
-        let changed = self.spotify.set_speed(speed).await;
-        if changed.is_err()
-            // The window shows the one that was chosen.
-            && let Err(error) = self.speed().await
-        {
-            log::warn!("{error:#}");
-        }
+    async fn set_speed(&self, speed: f32, before: f32) -> Result<()> {
+        let change = self.spotify.set_speed(speed);
+        let show = |stored| self.events.send(Event::Speed(stored));
+        let changed = change_setting(change, self.spotify.speed(), before, show).await;
         changed.context(Failed("Couldn't change the speed"))
     }
 
@@ -746,13 +818,11 @@ impl Library {
         self.spotify.quality(&soloist).await
     }
 
-    async fn set_quality(&self, quality: Quality) -> Result<()> {
-        let result = self.write_quality(quality).await;
-        if result.is_err() {
-            // The window shows the new one already.
-            self.quality().await;
-        }
-        result.context(Failed("Quality was not changed."))
+    async fn set_quality(&self, quality: Quality, before: Quality) -> Result<()> {
+        let change = self.write_quality(quality);
+        let show = |stored| self.events.send(Event::Quality(stored));
+        let changed = change_setting(change, self.read_quality(), before, show).await;
+        changed.context(Failed("Quality was not changed."))
     }
 
     async fn write_quality(&self, quality: Quality) -> Result<()> {
@@ -765,8 +835,8 @@ impl Library {
     }
 
     /// The window knows the large cover of saved albums already.
-    async fn album(&self, uri: &str) -> Result<()> {
-        self.list(uri).await?;
+    async fn album(&self, uri: &str, shown: Option<&[String]>) -> Result<()> {
+        self.list(uri, shown).await?;
         let saved: Vec<Album> = self.store.read(ALBUMS).unwrap_or_default();
         if saved.iter().any(|album| album.uri == uri) {
             return Ok(());
@@ -778,9 +848,9 @@ impl Library {
         Ok(())
     }
 
-    async fn artist(&self, uri: &str) -> Result<()> {
+    async fn artist(&self, uri: &str, shown: Option<&[String]>) -> Result<()> {
         let music = async {
-            self.list(uri).await?;
+            self.list(uri, shown).await?;
             let found = Found {
                 albums: self.spotify.albums_by(uri).await?,
                 ..Found::default()
@@ -857,24 +927,49 @@ impl Library {
         }))
     }
 
-    async fn like(&self, song: &Track, liked: bool) -> Result<()> {
+    async fn like(&self, songs: &[Track], liked: bool) -> Result<()> {
         self.likes_under_way.fetch_add(1, Ordering::Relaxed);
-        let change = async {
-            self.spotify.set_saved(&song.uri, liked).await?;
-            let saved = self.store.read(LIKED_SONGS).unwrap_or_default();
-            let songs = with_like(saved, song, liked);
-            self.store.write(LIKED_SONGS, &songs)
-        };
-        let result = in_turn(&self.liked_songs, change).await;
+        let result = self.change_likes(songs, liked).await;
         if self.likes_under_way.fetch_sub(1, Ordering::Relaxed) == 1 {
             let songs = self.store.read(LIKED_SONGS).unwrap_or_default();
             self.show(LIKED_SONGS, songs);
         }
-        result.context(Failed(if liked {
-            "The song was not added to your liked songs."
-        } else {
-            "The song is still in your liked songs."
+        result.context(Failed(match (liked, songs) {
+            (true, [_]) => "The song was not added to your liked songs.",
+            (true, _) => "Not every song was added to your liked songs.",
+            (false, [_]) => "The song is still in your liked songs.",
+            (false, _) => "Not every song was taken out of your liked songs.",
         }))
+    }
+
+    /// One read and one write of the saved songs, however many they are. Those
+    /// Spotify took before one failed are saved all the same. Each song has its
+    /// own time to be answered, as many of them take long together.
+    async fn change_likes(&self, songs: &[Track], liked: bool) -> Result<()> {
+        let _turn = self.liked_songs.lock().await;
+        let mut asked = HashSet::new();
+        let mut taken = 0;
+        let mut result = Ok(());
+        for song in songs {
+            if asked.insert(&song.uri) {
+                let change = self.spotify.set_saved(&song.uri, liked);
+                let answer = timeout(LONGEST_CHANGE, change).await;
+                result = answer
+                    .context("Spotify did not answer in time")
+                    .and_then(|answer| answer);
+                if result.is_err() {
+                    break;
+                }
+            }
+            taken += 1;
+        }
+        if taken == 0 {
+            return result;
+        }
+        let saved = self.store.read(LIKED_SONGS).unwrap_or_default();
+        let saved = with_likes(saved, &songs[..taken], liked);
+        self.store.write(LIKED_SONGS, &saved)?;
+        result
     }
 
     async fn create_playlist(&self, name: &str, songs: &[String]) -> Result<()> {
@@ -1029,15 +1124,12 @@ impl Library {
     }
 
     /// Shows the saved list at once, then what Spotify has now.
-    async fn list(&self, uri: &str) -> Result<()> {
-        let saved: Option<Vec<Track>> = self.store.read(uri);
+    async fn list(&self, uri: &str, shown: Option<&[String]>) -> Result<()> {
+        let saved = self.saved_for_window(uri, shown);
         let is_whole = saved
             .as_ref()
             .is_some_and(|saved| saved.iter().all(|track| track.links.is_some()));
         let saved = saved.unwrap_or_default();
-        if !saved.is_empty() {
-            self.show(uri, saved.clone());
-        }
         if !uri.starts_with(PLAYLIST) {
             let songs = self.spotify.songs(uri).await?;
             return self.show_with_details(uri, saved, songs).await;
@@ -1058,6 +1150,19 @@ impl Library {
         log::info!("{uri}: {count} songs read in {:?}", started.elapsed());
         self.show_with_details(uri, saved, playlist.songs).await?;
         self.remember_revision(uri, playlist.revision).await
+    }
+
+    /// The saved list, which the window is shown unless it shows the same
+    /// songs already. An empty one is no answer yet.
+    fn saved_for_window(&self, uri: &str, shown: Option<&[String]>) -> Option<Vec<Track>> {
+        let saved: Option<Vec<Track>> = self.store.read(uri);
+        let unseen = saved
+            .as_ref()
+            .filter(|saved| !saved.is_empty() && !is_shown(saved, shown));
+        if let Some(unseen) = unseen {
+            self.show(uri, unseen.clone());
+        }
+        saved
     }
 
     /// The revision of the playlist that its saved songs are from.
@@ -1124,16 +1229,23 @@ impl Library {
         });
     }
 
+    /// `None` for one that is no longer `seen` when its turn comes: a long
+    /// list that is scrolled through asks for far more than are looked at.
     async fn cover<Image: Send + 'static>(
         &self,
         id: &str,
+        seen: Option<&Seen>,
         decode: fn(&[u8]) -> Result<Image>,
-    ) -> Result<Image> {
+    ) -> Result<Option<Image>> {
         let _download = self.cover_downloads.acquire().await?;
+        if seen.is_some_and(|seen| !seen.is_still_seen()) {
+            return Ok(None);
+        }
         if id.starts_with("https://") {
             // Only search results have these, so they are not kept on disk.
             let bytes = self.spotify.picture(id).await?;
-            return tokio::task::spawn_blocking(move || decode(&bytes)).await?;
+            let decoded = tokio::task::spawn_blocking(move || decode(&bytes)).await?;
+            return decoded.map(Some);
         }
         let path = self.store.cover_path(id)?;
         let bytes = match tokio::fs::read(&path).await {
@@ -1145,10 +1257,11 @@ impl Library {
             }
         };
         let decoded = tokio::task::spawn_blocking(move || decode(&bytes)).await?;
-        decoded.inspect_err(|_| {
+        let decoded = decoded.inspect_err(|_| {
             // Damaged on disk: the next request downloads it again.
             let _ = fs::remove_file(&path);
-        })
+        });
+        decoded.map(Some)
     }
 
     fn show_cover(&self, id: &str, image: ColorImage) {
@@ -1157,6 +1270,25 @@ impl Library {
             image,
         });
     }
+}
+
+/// The window shows the new setting already. If Spotify does not take it, the
+/// window gets the one Spotify has, or the one from `before` when Spotify does
+/// not tell that either: it must not keep one that was never stored.
+async fn change_setting<Setting>(
+    change: impl Future<Output = Result<()>>,
+    stored: impl Future<Output = Result<Setting>>,
+    before: Setting,
+    show: impl FnOnce(Setting),
+) -> Result<()> {
+    let changed = change.await;
+    if changed.is_err() {
+        show(stored.await.unwrap_or_else(|error| {
+            log::warn!("{error:#}");
+            before
+        }));
+    }
+    changed
 }
 
 /// Waits for others to be done, but not for ever.
@@ -1173,6 +1305,23 @@ async fn in_turn<T>(turns: &Mutex<()>, change: impl Future<Output = Result<T>>) 
 /// The newest come first.
 pub fn with_like(songs: Vec<Track>, song: &Track, liked: bool) -> Vec<Track> {
     with_saved(songs, song, liked, |song| &song.uri)
+}
+
+/// As `with_like` for one after the other, in one pass over the saved songs:
+/// the last of `changed` comes first, and a song listed twice is there once.
+fn with_likes(mut songs: Vec<Track>, changed: &[Track], liked: bool) -> Vec<Track> {
+    let mut uris: HashSet<&str> = changed.iter().map(|song| song.uri.as_str()).collect();
+    songs.retain(|known| !uris.contains(known.uri.as_str()));
+    if !liked {
+        return songs;
+    }
+    let newest = changed.iter().rev();
+    let mut all: Vec<Track> = newest
+        .filter(|song| uris.remove(song.uri.as_str()))
+        .cloned()
+        .collect();
+    all.append(&mut songs);
+    all
 }
 
 /// The newest first.
@@ -1302,6 +1451,110 @@ mod tests {
     }
 
     #[test]
+    fn several_likes_change_the_saved_songs_as_one_after_the_other_would() {
+        let songs = |uris: &str| -> Vec<Track> {
+            let uris = uris.chars().map(String::from);
+            uris.map(|uri| Track {
+                uri,
+                ..Track::default()
+            })
+            .collect()
+        };
+        let uris = |songs: Vec<Track>| -> String { songs.into_iter().map(|it| it.uri).collect() };
+        for (saved, changed) in [
+            ("ab", "cd"),
+            ("abc", "bxa"),
+            ("ab", "xax"),
+            ("ab", "xxx"),
+            ("ab", ""),
+            ("", "ab"),
+            ("", ""),
+            ("aba", "a"),
+        ] {
+            for liked in [true, false] {
+                let changed = songs(changed);
+                let one_by_one = changed
+                    .iter()
+                    .fold(songs(saved), |saved, song| with_like(saved, song, liked));
+                let together = with_likes(songs(saved), &changed, liked);
+                assert_eq!(uris(together), uris(one_by_one), "{saved} {liked}");
+            }
+        }
+        assert_eq!(uris(with_likes(songs("ab"), &songs("xax"), true)), "xab");
+        assert_eq!(uris(with_likes(songs("abc"), &songs("cc"), false)), "ab");
+    }
+
+    #[test]
+    fn a_problem_is_about_the_kind_of_request_and_not_what_it_carries() {
+        let like = |uris: &[&str], liked| Request::Like {
+            songs: Vec::from_iter(uris.iter().map(|uri| Track {
+                uri: (*uri).to_owned(),
+                ..Track::default()
+            })),
+            liked,
+        };
+        let search = |query: &str| Request::Search {
+            list: String::new(),
+            query: query.to_owned(),
+        };
+        let about = |request: Request| About::of(&request);
+        assert_eq!(about(like(&["a"], true)), about(like(&[], false)));
+        assert_ne!(about(like(&["a"], true)), about(Request::Playlists));
+        assert_ne!(about(Request::Albums), about(Request::Playlists));
+        assert_eq!(about(search("a")), About::Search);
+        assert_eq!(about(search("")), About::Search);
+        assert_eq!(
+            about(Request::List {
+                uri: "a".into(),
+                shown: None
+            }),
+            About::Songs
+        );
+        assert_eq!(
+            about(Request::List {
+                uri: String::new(),
+                shown: Some(Vec::new())
+            }),
+            About::Songs
+        );
+        assert_eq!(about(Request::SongsBy("a".into())), About::Songs);
+        assert!(matches!(about(Request::Playlists), About::Other(_)));
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_was_not_changed_is_shown_as_spotify_has_it_or_as_it_was() {
+        let shown_after = async |change: Result<()>, stored: Result<u8>| {
+            let mut shown = None;
+            let changed = change_setting(async { change }, async { stored }, 5, |stored| {
+                shown = Some(stored)
+            });
+            let error = changed.await.err().map(|error| error.to_string());
+            (shown, error)
+        };
+        let failed = || Err(anyhow::anyhow!("not changed"));
+        let offline = || Err(anyhow::anyhow!("not read"));
+        let told = Some("not changed".to_owned());
+        assert_eq!(shown_after(Ok(()), Ok(7)).await, (None, None));
+        assert_eq!(shown_after(Ok(()), offline()).await, (None, None));
+        assert_eq!(shown_after(failed(), Ok(7)).await, (Some(7), told.clone()));
+        assert_eq!(
+            shown_after(failed(), offline()).await,
+            (Some(5), told),
+            "as before, and the user hears of the change"
+        );
+
+        let is_read = std::cell::Cell::new(false);
+        let stored = async {
+            is_read.set(true);
+            Ok(7)
+        };
+        change_setting(async { Ok(()) }, stored, 5, |_| {})
+            .await
+            .unwrap();
+        assert!(!is_read.get(), "nothing is read after a change that worked");
+    }
+
+    #[test]
     fn every_cover_is_a_square_that_is_cut_and_not_squeezed() {
         let png = |width, height| {
             let mut bytes = std::io::Cursor::new(Vec::new());
@@ -1369,6 +1622,106 @@ mod tests {
             "only the same URI"
         );
         assert_eq!(missing_from(&[], &songs(&["x", "x"])), ["x"]);
+    }
+
+    /// A worker that is never asked for what takes Spotify, and what it tells
+    /// the window.
+    fn library(name: &str) -> (Library, std::sync::mpsc::Receiver<Event>) {
+        let root = std::env::temp_dir().join(format!("riddim-{name}-{}", std::process::id()));
+        let store = Store::open(root).unwrap();
+        let (sender, events) = channel();
+        let library = Library {
+            spotify: Spotify::new(store.root()).unwrap(),
+            store,
+            events: Events {
+                sender,
+                window: egui::Context::default(),
+            },
+            cover_downloads: Semaphore::new(COVER_DOWNLOADS),
+            playlist_changes: Mutex::new(()),
+            last_removal: Mutex::new(Vec::new()),
+            last_deleted: Mutex::new(Vec::new()),
+            playlist_reads: Mutex::new(()),
+            revisions: Mutex::new(()),
+            liked_songs: Mutex::new(()),
+            likes_under_way: AtomicUsize::new(0),
+            library: Mutex::new(()),
+            saves_under_way: AtomicUsize::new(0),
+        };
+        (library, events)
+    }
+
+    fn songs(uris: &[&str]) -> Vec<Track> {
+        let song = |uri: &&str| Track {
+            uri: (*uri).to_owned(),
+            ..Track::default()
+        };
+        uris.iter().map(song).collect()
+    }
+
+    /// The songs of each list the window was shown.
+    fn shown(events: &std::sync::mpsc::Receiver<Event>) -> Vec<(String, String)> {
+        let shown = events.try_iter().filter_map(|event| match event {
+            Event::Tracks { list, tracks } => {
+                Some((list, tracks.into_iter().map(|track| track.uri).collect()))
+            }
+            _ => None,
+        });
+        shown.collect()
+    }
+
+    #[test]
+    fn the_saved_songs_are_only_sent_to_a_window_that_does_not_show_them() {
+        let (library, events) = library("saved-once");
+        let list = "spotify:playlist:p";
+        let uris = |uris: &[&str]| -> Vec<String> {
+            songs(uris).into_iter().map(|song| song.uri).collect()
+        };
+        let sent = |saved: &[&str], window: Option<&[&str]>| -> String {
+            library.store.write(list, &songs(saved)).unwrap();
+            let window = window.map(uris);
+            let read = library.saved_for_window(list, window.as_deref());
+            assert_eq!(read, Some(songs(saved)), "the worker goes on with them");
+            let shown = shown(&events);
+            assert!(shown.iter().all(|(shown, _)| shown == list));
+            shown.into_iter().map(|(_, songs)| songs).collect()
+        };
+        assert_eq!(sent(&["a", "b"], Some(&["a", "b"])), "", "it shows them");
+        assert_eq!(sent(&["a", "b"], None), "ab", "it did not read them");
+        assert_eq!(sent(&["a", "b"], Some(&["b", "a"])), "ab", "another order");
+        assert_eq!(sent(&["a", "b"], Some(&["a"])), "ab", "saved since");
+        assert_eq!(sent(&["a"], Some(&["a", "b"])), "a", "removed since");
+        assert_eq!(sent(&["a"], Some(&[])), "a", "it found none");
+        assert_eq!(sent(&["a"], Some(&["A"])), "a", "only the same URI");
+        assert_eq!(sent(&["a", "a"], Some(&["a"])), "aa", "one is there twice");
+        assert_eq!(sent(&["a", "a"], Some(&["a", "a"])), "");
+        // An empty list is no answer yet: that comes when Spotify was asked.
+        assert_eq!(sent(&[], None), "");
+        assert_eq!(sent(&[], Some(&[])), "");
+        fs::remove_dir_all(library.store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_list_that_is_not_saved_or_damaged_is_not_sent() {
+        let (library, events) = library("saved-never");
+        let list = "spotify:playlist:p";
+        assert_eq!(library.saved_for_window(list, None), None);
+        let file = library.store.root().join("lists").join("p.json");
+        fs::write(file, b"[{\"uri\":\"cut off").unwrap();
+        assert_eq!(library.saved_for_window(list, None), None);
+        assert_eq!(library.saved_for_window(list, Some(&[])), None);
+        assert!(shown(&events).is_empty());
+        fs::remove_dir_all(library.store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_saved_list_is_put_back_whatever_the_window_shows() {
+        let (library, events) = library("saved-back");
+        let list = "spotify:playlist:p";
+        library.store.write(list, &songs(&["a", "b"])).unwrap();
+        library.show_saved(list);
+        assert_eq!(shown(&events), [(list.to_owned(), "ab".to_owned())]);
+        fs::remove_dir_all(library.store.root()).unwrap();
     }
 
     #[test]

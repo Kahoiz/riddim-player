@@ -17,15 +17,26 @@ pub enum Click {
     Remove,
 }
 
-/// Without a rating there is nothing to see until `inviting`.
-pub fn show(ui: &Ui, id: Id, area: Rect, rating: Option<Rating>, inviting: bool) -> Option<Click> {
+/// Without a rating there is nothing to see until `inviting`. One of several
+/// picked songs, `is_among_picked`, also shows the rating that the pointer is
+/// on for another of them: a click gives it to all.
+pub fn show(
+    ui: &Ui,
+    id: Id,
+    area: Rect,
+    rating: Option<Rating>,
+    inviting: bool,
+    is_among_picked: bool,
+) -> Option<Click> {
     let response = ui.interact(area, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Slider, true, name(rating)));
     let pointed = response
         .hover_pos()
         .map(|pointer| rating_at(pointer.x - area.left()));
-    if pointed.is_some() || rating.is_some() || inviting {
-        paint(ui, area, pointed.or(rating));
+    let for_all = for_all_picked(ui, pointed, is_among_picked);
+    let shown = pointed.or(for_all);
+    if shown.is_some() || rating.is_some() || inviting {
+        paint(ui, area, shown.or(rating));
     }
     let pointed = pointed?;
     let is_clicked = response.clicked();
@@ -36,6 +47,34 @@ pub fn show(ui: &Ui, id: Id, area: Rect, rating: Option<Rating>, inviting: bool)
     };
     response.on_hover_text(told);
     is_clicked.then_some(click)
+}
+
+/// The rating the pointer is on for one of the picked songs, which each of
+/// them shows. It is told from one frame to the next, as the song with the
+/// pointer may be drawn after the others.
+fn for_all_picked(ui: &Ui, pointed: Option<Rating>, is_among_picked: bool) -> Option<Rating> {
+    if !is_among_picked {
+        return None;
+    }
+    let context = ui.ctx();
+    let id = Id::unique("stars for all picked");
+    let now = context.cumulative_pass_nr();
+    if let Some(pointed) = pointed {
+        context.data_mut(|data| data.insert_temp(id, (now, pointed)));
+        // The others are drawn again with it.
+        context.request_repaint();
+        return Some(pointed);
+    }
+    let told: Option<(u64, Rating)> = context.data(|data| data.get_temp(id));
+    let (_, rating) = told.filter(|(at, _)| is_still_pointed_at(*at, now))?;
+    // Until the pointer has left, which no later frame would tell.
+    context.request_repaint();
+    Some(rating)
+}
+
+/// Told in this frame or in the one before.
+fn is_still_pointed_at(told_at: u64, now: u64) -> bool {
+    now.saturating_sub(told_at) <= 1
 }
 
 /// The left half of a star is half a star.
@@ -100,12 +139,57 @@ mod tests {
             };
             let mut output = context.run_ui(input, |ui| {
                 ui.interact(row, Id::unique("row"), Sense::click());
-                let click = show(ui, Id::unique("stars"), area, rating, true);
+                let click = show(ui, Id::unique("stars"), area, rating, true, false);
                 clicked = clicked.take().or(click);
             });
             output.textures_delta.clear();
         }
         clicked
+    }
+
+    #[test]
+    fn the_rating_pointed_at_is_told_to_the_other_picked_songs_until_the_pointer_leaves() {
+        let context = Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0));
+        let stars = |row: f32| Rect::from_min_size(pos2(100.0, row), vec2(WIDTH, 40.0));
+        // What the second and the third song show: one is picked, one is not.
+        let frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..RawInput::default()
+            };
+            let mut told = (None, None);
+            let mut output = context.run_ui(input, |ui| {
+                show(ui, Id::unique("first"), stars(0.0), None, true, true);
+                let pointed = ui.input(|input| input.pointer.hover_pos());
+                let on_other = |area: Rect| pointed.filter(|at| area.contains(*at)).map(|_| ());
+                assert_eq!(on_other(stars(50.0)).or(on_other(stars(100.0))), None);
+                told = (
+                    for_all_picked(ui, None, true),
+                    for_all_picked(ui, None, false),
+                );
+            });
+            output.textures_delta.clear();
+            told
+        };
+        assert_eq!(frame(vec![]), (None, None));
+        let on_fourth_star = pos2(100.0 + 3.75 * SPACE, 20.0);
+        frame(vec![Event::PointerMoved(on_fourth_star)]);
+        let four = Some(Rating::from_half_stars(8));
+        assert_eq!(frame(vec![]), (four, None), "only to those that are picked");
+        frame(vec![Event::PointerMoved(pos2(300.0, 150.0))]);
+        assert_eq!(frame(vec![]), (None, None), "gone with the pointer");
+        assert_eq!(frame(vec![]), (None, None));
+    }
+
+    #[test]
+    fn a_rating_is_shown_to_the_others_for_one_frame_more() {
+        assert!(is_still_pointed_at(7, 7));
+        assert!(is_still_pointed_at(7, 8));
+        assert!(!is_still_pointed_at(7, 9));
+        assert!(is_still_pointed_at(9, 7), "never before it was told");
+        assert!(!is_still_pointed_at(0, u64::MAX));
     }
 
     #[test]

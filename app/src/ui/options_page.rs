@@ -62,8 +62,19 @@ const SIZES: [(f32, &str); 6] = [
     (1.25, "125%"),
     (1.5, "150%"),
 ];
+/// A Mac has no tray, but a menu bar with icons at the top.
+pub(super) const CLOSE_TO_TRAY: &str = if cfg!(target_os = "macos") {
+    "Close to menu bar"
+} else {
+    "Close to tray"
+};
+pub(super) const START_IN_TRAY: &str = if cfg!(target_os = "macos") {
+    "Start in menu bar"
+} else {
+    "Start in tray"
+};
 /// What a name does not tell, for the pointer on it.
-pub(super) const EXPLAINED: [(&str, &str); 22] = [
+pub(super) const EXPLAINED: [(&str, &str); 23] = [
     ("Accent color", "Marks what is selected or playing"),
     ("Song list", "Compact fits more songs, without covers"),
     ("Label", "The picture in the middle of the record"),
@@ -94,7 +105,14 @@ pub(super) const EXPLAINED: [(&str, &str); 22] = [
         "Open at startup",
         "Starts Riddim when you sign in to your computer",
     ),
-    ("Close to tray", "Closing the window hides it in the tray"),
+    (
+        CLOSE_TO_TRAY,
+        "Closing the window keeps Riddim playing there",
+    ),
+    (
+        START_IN_TRAY,
+        "Opens without a window when you sign in to your computer",
+    ),
     (
         "Layout",
         "Shelves are rows that scroll sideways. A board is a grid you arrange yourself.",
@@ -231,9 +249,10 @@ impl App {
         });
         if chosen != shown
             && let Some(crossfade) = chosen
+            && let Some(before) = shown
         {
             self.crossfade = chosen;
-            self.request(Request::SetCrossfade(crossfade));
+            self.request(Request::SetCrossfade { crossfade, before });
         }
     }
 
@@ -255,9 +274,10 @@ impl App {
         });
         if chosen != shown
             && let Some(quality) = chosen
+            && let Some(before) = shown
         {
             self.quality = chosen;
-            self.request(Request::SetQuality(quality));
+            self.request(Request::SetQuality { quality, before });
         }
     }
 
@@ -279,8 +299,9 @@ impl App {
         });
         if chosen != shown
             && let Some(speed) = chosen
+            && let Some(before) = shown
         {
-            self.choose_speed(speed);
+            self.choose_speed(speed, before);
         }
     }
 
@@ -438,8 +459,9 @@ impl App {
         self.settings_are_unsaved = false;
         if let Err(error) = self.store.write(settings::NAME, &self.settings) {
             log::error!("settings: {error:#}");
-            self.library_problem =
-                Some("The options were not saved. Check that the disk is not full.".into());
+            self.tell_problem(
+                "The options were not saved. Check that the disk is not full.".into(),
+            );
         }
     }
 
@@ -655,7 +677,17 @@ fn usability(ui: &mut Ui, chosen: &mut Settings) {
         |ui| on_or_off(ui, "Open at startup", at_startup),
     );
     if super::in_tray::IS_OFFERED {
-        on_or_off(ui, "Close to tray", &mut chosen.closes_to_tray);
+        let (closes, starts) = (&mut chosen.closes_to_tray, &mut chosen.starts_in_tray);
+        if chosen.opens_at_startup {
+            beside(
+                ui,
+                CLOSE_TO_TRAY,
+                |ui| on_or_off(ui, CLOSE_TO_TRAY, closes),
+                |ui| on_or_off(ui, START_IN_TRAY, starts),
+            );
+        } else {
+            on_or_off(ui, CLOSE_TO_TRAY, closes);
+        }
     }
 }
 

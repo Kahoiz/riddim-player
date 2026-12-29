@@ -219,10 +219,20 @@ impl Track {
     /// A copy, with what only the player knows. The length of an episode depends
     /// on the adverts in it, while that of a song leaves out the crossfade at times.
     pub fn as_played(&self, played: Self) -> Self {
+        // Soloist names a song only a moment after it began to play it, for
+        // one that another device chose: what was known until then is less.
+        if self.title.is_empty() && !played.title.is_empty() {
+            return Self {
+                uri: self.uri.clone(),
+                cover: played.cover.clone().or(self.cover.clone()),
+                ..played
+            };
+        }
         let is_song = !is_episode(&self.uri);
         let is_known = played.duration_ms == 0 || (is_song && self.duration_ms > 0);
         Self {
             links: self.links.clone().or(played.links),
+            cover: self.cover.clone().or(played.cover),
             duration_ms: if is_known {
                 self.duration_ms
             } else {
@@ -243,6 +253,49 @@ pub struct Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_song_that_was_known_without_its_name_takes_what_the_player_tells() {
+        let nameless = Track {
+            uri: "spotify:track:a".into(),
+            ..Track::default()
+        };
+        let told = Track {
+            uri: "spotify:track:a".into(),
+            title: "Blue".into(),
+            artists: "Somebody".into(),
+            album: "Colours".into(),
+            duration_ms: 1000,
+            cover: Some("cover".into()),
+            links: None,
+        };
+        assert_eq!(nameless.as_played(told.clone()), told);
+        // And keeps a cover that only it knew.
+        let with_cover = Track {
+            cover: Some("own".into()),
+            ..nameless.clone()
+        };
+        let without = Track {
+            cover: None,
+            ..told.clone()
+        };
+        assert_eq!(with_cover.as_played(without).cover.as_deref(), Some("own"));
+        // One that is known by name stays as the library has it.
+        let known = Track {
+            title: "Blue (Remastered)".into(),
+            cover: None,
+            ..told.clone()
+        };
+        let shown = known.as_played(told.clone());
+        assert_eq!(shown.title, "Blue (Remastered)");
+        assert_eq!(
+            shown.cover.as_deref(),
+            Some("cover"),
+            "with the cover it lacked"
+        );
+        // Nothing is lost when the player knows no more either.
+        assert_eq!(nameless.as_played(nameless.clone()), nameless);
+    }
 
     #[test]
     fn a_song_keeps_its_length_when_the_player_leaves_out_the_crossfade() {

@@ -11,6 +11,8 @@ use windows_sys::{
     core::{PCWSTR, w},
 };
 
+use crate::AT_STARTUP;
+
 const KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const NAME: PCWSTR = w!("Riddim");
 
@@ -24,11 +26,12 @@ pub fn set(is_wanted: bool) -> Result<()> {
         };
     }
     let program = env::current_exe().context("finding Riddim")?;
+    let argument = format!("\" {AT_STARTUP}\0");
     // In quotes, as there may be spaces in it.
     let command: Vec<u16> = "\""
         .encode_utf16()
         .chain(program.as_os_str().encode_wide())
-        .chain("\"\0".encode_utf16())
+        .chain(argument.encode_utf16())
         .collect();
     let size = u32::try_from(size_of_val(command.as_slice()))?;
     // SAFETY: The texts end with a zero, and `size` is that of `command` in bytes.

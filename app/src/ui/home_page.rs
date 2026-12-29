@@ -49,6 +49,8 @@ use adding::Adding;
 /// Between modules, both ways.
 /// Spotify has new music on most days.
 const NEW_RELEASES_ASKED_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// After Spotify could not tell about rated songs.
+pub(super) const RATED_ASKED_AGAIN_AFTER: Duration = Duration::from_secs(30);
 const GAP: f32 = 10.0;
 const ROW: f32 = 48.0;
 /// Clear of the corners that modules are resized by.
@@ -245,13 +247,17 @@ impl App {
     }
 
     /// The lists of the modules that show rated songs. What is to show of a
-    /// song that is only known by its rating is asked for, once.
+    /// song that is only known by its rating is asked for, once, and again a
+    /// while after that has failed.
     pub(super) fn arrange_rated(&mut self) {
         let home = Arc::clone(&self.home);
         let rated = home.modules.iter().filter(|it| it.kind == Kind::Rated);
         let rules: Vec<Rule> = rated.map(|module| module.rule).collect();
         Arc::make_mut(&mut self.rated).arrange(&self.ratings, rules.iter().copied());
-        if rules.is_empty() {
+        let has_just_failed = self
+            .rated_failed
+            .is_some_and(|failed| failed.elapsed() < RATED_ASKED_AGAIN_AFTER);
+        if rules.is_empty() || has_just_failed {
             return;
         }
         let mut unknown = self.rated.unknown(&self.ratings);
@@ -259,6 +265,15 @@ impl App {
         if !unknown.is_empty() {
             self.request(Request::RatedSongs(unknown));
         }
+    }
+
+    /// The worker could not tell about these. They are asked for with the next
+    /// change after a while, and not with every one while Spotify is away.
+    pub(super) fn ask_for_rated_again(&mut self, songs: &[String]) {
+        for song in songs {
+            self.rated_asked.remove(song);
+        }
+        self.rated_failed = Some(Instant::now());
     }
 
     /// When a module shows them, and again now and then: Riddim can stay
@@ -300,7 +315,7 @@ impl App {
         self.home_page.is_unsaved = false;
         if let Err(error) = self.store.write(HOME, &*self.home) {
             log::error!("home: {error:#}");
-            self.library_problem = Some(format!("Home was not saved: {error:#}"));
+            self.tell_problem(format!("Home was not saved: {error:#}"));
         }
     }
 
@@ -902,7 +917,7 @@ impl App {
             if let Item::Song(song) = item {
                 response.dnd_set_drag_payload(DraggedSong {
                     song: song.clone(),
-                    queued: None,
+                    queued: Vec::new(),
                     picked: Vec::new(),
                 });
             }
@@ -923,7 +938,8 @@ impl App {
             Item::Song(song) => {
                 let playlists = self.collection.editable_playlists();
                 let is_liked = self.liked.contains(&song.uri);
-                let chosen = song_menu(ui, song, &playlists, HOME, is_liked);
+                let follows = self.up_next.follows;
+                let chosen = song_menu(ui, song, &playlists, HOME, is_liked, follows);
                 click = chosen.map(|click| TileClick::Song(song.clone(), click));
             }
             Item::List(_) => add_to_home::menu(ui, item.kind(), || vec![item.clone()]),
@@ -1023,7 +1039,7 @@ impl App {
         let (rest, place) = text.split_left_right_at_x(text.right() - stars::WIDTH);
         *text = rest.with_max_x(rest.right() - GAP);
         let rating = self.ratings.get(&song.uri);
-        let click = stars::show(ui, id.with("stars"), place, rating, is_pointed_at)?;
+        let click = stars::show(ui, id.with("stars"), place, rating, is_pointed_at, false)?;
         Some(TileClick::Song(song.clone(), stars_of(click)))
     }
 

@@ -1,5 +1,6 @@
-//! Riddim's icon in the tray of Windows, with a small menu. Both work while the
-//! window is hidden: what is clicked is told at once, where Windows tells of it.
+//! Riddim's icon in the tray of Windows and the menu bar of macOS, with a small
+//! menu. Both work while the window is hidden: what is clicked is told at once,
+//! where the system tells of it.
 
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use tray_icon::{
 
 use crate::mark;
 
-/// In pixels each way. Windows scales it to what the tray shows.
+/// In pixels each way. The system scales it to what it shows.
 const SIZE: usize = 64;
 const TOGGLE: &str = "toggle";
 const NEXT: &str = "next";

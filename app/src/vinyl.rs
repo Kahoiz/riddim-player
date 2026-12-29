@@ -12,6 +12,7 @@ mod surface;
 use std::{
     f32::consts::{PI, TAU},
     ops::{Range, RangeInclusive},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -63,8 +64,16 @@ const SCUFFS_ON_LABEL: f32 = 0.2;
 /// How far around the record one that crosses gets at most, in radians.
 const SCUFF_TURN: f32 = 0.3;
 const SCUFF_STEP: f32 = 0.07;
+/// Of a scratch that crosses the grooves.
+const STEPS_ACROSS: u32 = 4;
 /// Of what is drawn as round.
 const CORNERS: u32 = 96;
+/// Where they point on a record that has not turned. The last is the first
+/// again. They are the same on every frame.
+static CORNER_DIRECTIONS: LazyLock<Vec<Vec2>> = LazyLock::new(|| {
+    let corners = (0..=CORNERS).map(|corner| TAU * corner as f32 / CORNERS as f32);
+    corners.map(Vec2::angled).collect()
+});
 /// Where the covers of a collage lie, counted as `Record::quarter_ring` does.
 const QUARTERS: [u32; 4] = [2, 3, 1, 0];
 const NO_COVER: Color32 = Color32::from_gray(38);
@@ -126,6 +135,8 @@ pub struct Vinyl {
     /// How far the record has turned.
     angle: f32,
     surface: Option<(Look, TextureHandle)>,
+    /// Of the record they were rolled for.
+    scuffs: Option<((Look, Wear), Scuffs)>,
     /// In the colour it was made for.
     heart: Option<(Color32, TextureHandle)>,
     /// Of the last two records, as a change shows both. The latest is last.
@@ -152,21 +163,150 @@ enum Part {
     Label,
 }
 
-/// A thin band along `line`, faint at both ends.
-fn streak(mesh: &mut Mesh, line: &[Pos2], color: Color32) {
-    let last = line.len().saturating_sub(1).max(1);
-    for (index, point) in line.iter().enumerate() {
+/// A thin band along `line`, in the color each of its points has.
+fn streak(mesh: &mut Mesh, line: &[Pos2], colors: &[Color32]) {
+    for (index, (point, color)) in line.iter().zip(colors).enumerate() {
         let before = line[index.saturating_sub(1)];
         let after = line[(index + 1).min(line.len() - 1)];
         let aside = (SCUFF_WIDTH / 2.0) * (after - before).normalized().rot90();
-        let share = index as f32 / last as f32;
-        let color = color.gamma_multiply((PI * share).sin().max(0.15));
         let first = mesh.vertices.len() as u32;
-        mesh.colored_vertex(*point - aside, color);
-        mesh.colored_vertex(*point + aside, color);
+        mesh.colored_vertex(*point - aside, *color);
+        mesh.colored_vertex(*point + aside, *color);
         if index > 0 {
             mesh.add_triangle(first - 2, first - 1, first);
             mesh.add_triangle(first - 1, first, first + 1);
+        }
+    }
+}
+
+/// `color` for each point of a line, faint at both ends.
+fn faded(color: Color32, points: usize) -> Vec<Color32> {
+    let last = points.saturating_sub(1).max(1);
+    let shares = (0..points).map(|index| index as f32 / last as f32);
+    shares
+        .map(|share| color.gamma_multiply((PI * share).sin().max(0.15)))
+        .collect()
+}
+
+/// Fine scratches, more of them the more a record is worn: most follow the
+/// grooves, some cross them, and some are on the label. All of this stays the
+/// same while the record turns, so it is rolled once and not on every frame.
+#[derive(Default)]
+struct Scuffs {
+    grooves: Vec<Scratch>,
+    label: Vec<Scratch>,
+}
+
+struct Scratch {
+    line: Line,
+    /// Of each of its points.
+    colors: Vec<Color32>,
+}
+
+/// On a record that has not turned. Distances from the middle are shares of
+/// the radius, and directions are in radians.
+enum Line {
+    /// Around the middle, as the needle goes, but drifting a little towards the
+    /// edge or away from it.
+    Along {
+        start: f32,
+        /// How far from the middle each point is, and how far around from the
+        /// first.
+        points: Vec<(f32, f32)>,
+    },
+    /// Straight from one distance from the middle to another.
+    Across {
+        start: f32,
+        turn: f32,
+        ends: [f32; 2],
+    },
+}
+
+impl Scuffs {
+    /// Those in `kept` if they are of this record, as they are asked for on
+    /// every frame.
+    fn kept(kept: &mut Option<((Look, Wear), Self)>, look: Look, wear: Wear) -> &Self {
+        let same = kept
+            .take()
+            .filter(|(made_for, _)| *made_for == (look, wear));
+        let (_, scuffs) =
+            kept.insert(same.unwrap_or_else(|| ((look, wear), Self::roll(look, wear))));
+        scuffs
+    }
+
+    fn roll(look: Look, wear: Wear) -> Self {
+        let count = (wear.amount.clamp(0.0, 1.0) * MOST_SCUFFS as f32).round() as u64;
+        let mut scuffs = Self::default();
+        for scuff in 0..count {
+            let mut random = Noise(wear.seed ^ (scuff + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let part = if random.next() < SCUFFS_ON_LABEL {
+                Part::Label
+            } else {
+                Part::Grooves
+            };
+            let crosses = random.next() < SCUFFS_ACROSS;
+            let (within, color, on) = match part {
+                Part::Grooves => (
+                    FIRST_GROOVE..=LAST_GROOVE,
+                    look.scratch(SCUFF_STRENGTH),
+                    &mut scuffs.grooves,
+                ),
+                // Paper shows white where it is scratched.
+                Part::Label => (
+                    HOLE + 0.04..=LABEL - 0.03,
+                    Color32::from_white_alpha(SCUFF_STRENGTH),
+                    &mut scuffs.label,
+                ),
+            };
+            let line = if crosses {
+                Line::across(&mut random, within)
+            } else {
+                Line::along(&mut random, within)
+            };
+            let colors = faded(color, line.points());
+            on.push(Scratch { line, colors });
+        }
+        scuffs
+    }
+
+    fn on(&self, part: Part) -> &[Scratch] {
+        match part {
+            Part::Grooves => &self.grooves,
+            Part::Label => &self.label,
+        }
+    }
+}
+
+impl Line {
+    fn along(random: &mut Noise, within: RangeInclusive<f32>) -> Self {
+        let radius = lerp(within.clone(), random.next());
+        let start = TAU * random.next();
+        let sweep = lerp(SCUFF_SWEEP, random.next());
+        let drift = lerp(-SCUFF_DRIFT..=SCUFF_DRIFT, random.next());
+        let steps = (sweep / SCUFF_STEP).ceil().max(1.0) as u32;
+        let points = (0..=steps).map(|step| {
+            let share = step as f32 / steps as f32;
+            let distance = (radius + share * drift).clamp(*within.start(), *within.end());
+            (distance, share * sweep)
+        });
+        Self::Along {
+            start,
+            points: points.collect(),
+        }
+    }
+
+    fn across(random: &mut Noise, within: RangeInclusive<f32>) -> Self {
+        let start = TAU * random.next();
+        let turn = lerp(-SCUFF_TURN..=SCUFF_TURN, random.next());
+        let ends = [random.next(), random.next()].map(|share| lerp(within.clone(), share));
+        Self::Across { start, turn, ends }
+    }
+
+    /// How many it is drawn through.
+    fn points(&self) -> usize {
+        match self {
+            Self::Along { points, .. } => points.len(),
+            Self::Across { .. } => STEPS_ACROSS as usize + 1,
         }
     }
 }
@@ -293,9 +433,12 @@ impl Vinyl {
                 radius: record.radius,
                 edge: seen.look.color.color().blend(seen.look.groove(0.14)),
             };
-            ui.painter().extend(pose.turned(record.shapes(seen), disc));
+            let scuffs = Scuffs::kept(&mut self.scuffs, seen.look, seen.wear);
+            let shapes = record.shapes_with(seen, scuffs);
+            ui.painter().extend(pose.turned(shapes, disc));
         } else {
-            ui.painter().extend(record.shapes(&side));
+            let scuffs = Scuffs::kept(&mut self.scuffs, look, wear);
+            ui.painter().extend(record.shapes_with(&side, scuffs));
         }
         self.shown = Some(side);
     }
@@ -355,8 +498,14 @@ struct Record {
 }
 
 impl Record {
-    /// There is nothing in the hole, so the pin behind the record shows.
+    /// With its scratches rolled anew, which only a test can afford.
+    #[cfg(test)]
     fn shapes(&self, side: &Side) -> Vec<Shape> {
+        self.shapes_with(side, &Scuffs::roll(side.look, side.wear))
+    }
+
+    /// There is nothing in the hole, so the pin behind the record shows.
+    fn shapes_with(&self, side: &Side, scuffs: &Scuffs) -> Vec<Shape> {
         let look = side.look;
         let mut shapes = Vec::new();
         // Its width is outside of its radius.
@@ -369,7 +518,7 @@ impl Record {
 
         shapes.push(self.ring((label, edge), edge, side.surface.id()));
         shapes.extend(self.grooves(look, circle));
-        shapes.extend(self.scuffs(look, side.wear, Part::Grooves));
+        shapes.extend(self.streaks(scuffs.on(Part::Grooves)));
         if look.shine() > 0 {
             for direction in [-0.8, -0.8 + TAU / 2.0] {
                 shapes.push(self.shine(direction, look.shine()));
@@ -395,7 +544,7 @@ impl Record {
                 }
             }
         }
-        shapes.extend(self.scuffs(look, side.wear, Part::Label));
+        shapes.extend(self.streaks(scuffs.on(Part::Label)));
         // These hide the hard edges of the pictures.
         shapes.push(circle(edge - 0.5, 1.0, look.groove(0.25)));
         shapes.push(circle(label - 0.5, 1.5, look.groove(0.15)));
@@ -435,70 +584,59 @@ impl Record {
         Shape::mesh(mesh)
     }
 
-    /// Fine scratches, more of them the more it is worn: most follow the grooves,
-    /// some cross them, and some are on the label. Only those that lie `on` one
-    /// of the two are given. They are a mesh, as that is what a change of the
-    /// record turns along with it.
+    /// Only those that lie `on` one of the two parts, rolled anew.
+    #[cfg(test)]
     fn scuffs(&self, look: Look, wear: Wear, on: Part) -> Option<Shape> {
-        let count = (wear.amount.clamp(0.0, 1.0) * MOST_SCUFFS as f32).round() as u64;
+        self.streaks(Scuffs::roll(look, wear).on(on))
+    }
+
+    /// They are a mesh, as that is what a change of the record turns along
+    /// with it.
+    fn streaks(&self, scratches: &[Scratch]) -> Option<Shape> {
         let mut mesh = Mesh::default();
-        for scuff in 0..count {
-            let mut random = Noise(wear.seed ^ (scuff + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let part = if random.next() < SCUFFS_ON_LABEL {
-                Part::Label
-            } else {
-                Part::Grooves
-            };
-            let crosses = random.next() < SCUFFS_ACROSS;
-            if part != on {
-                continue;
-            }
-            let (within, color) = match part {
-                Part::Grooves => (FIRST_GROOVE..=LAST_GROOVE, look.scratch(SCUFF_STRENGTH)),
-                // Paper shows white where it is scratched.
-                Part::Label => (
-                    HOLE + 0.04..=LABEL - 0.03,
-                    Color32::from_white_alpha(SCUFF_STRENGTH),
-                ),
-            };
-            let line = if crosses {
-                self.line_across(&mut random, within)
-            } else {
-                self.line_along(&mut random, within)
-            };
-            streak(&mut mesh, &line, color);
+        let mut line = Vec::new();
+        for scratch in scratches {
+            self.place(&scratch.line, &mut line);
+            streak(&mut mesh, &line, &scratch.colors);
         }
         (!mesh.vertices.is_empty()).then(|| Shape::mesh(mesh))
     }
 
-    /// Around the middle, as the needle goes, but drifting a little towards the
-    /// edge or away from it.
-    fn line_along(&self, random: &mut Noise, within: RangeInclusive<f32>) -> Vec<Pos2> {
-        let radius = lerp(within.clone(), random.next());
-        let start = self.angle + TAU * random.next();
-        let sweep = lerp(SCUFF_SWEEP, random.next());
-        let drift = lerp(-SCUFF_DRIFT..=SCUFF_DRIFT, random.next());
-        let steps = (sweep / SCUFF_STEP).ceil().max(1.0) as u32;
-        let points = (0..=steps).map(|step| {
-            let share = step as f32 / steps as f32;
-            let distance = (radius + share * drift).clamp(*within.start(), *within.end());
-            self.center + distance * self.radius * Vec2::angled(start + share * sweep)
-        });
-        points.collect()
+    /// Where `line` is now that the record has turned. `placed` is used again
+    /// for the next line.
+    fn place(&self, line: &Line, placed: &mut Vec<Pos2>) {
+        placed.clear();
+        match line {
+            Line::Along { start, points } => {
+                let start = self.angle + start;
+                placed.extend(points.iter().map(|(distance, around)| {
+                    self.center + distance * self.radius * Vec2::angled(start + around)
+                }));
+            }
+            Line::Across { start, turn, ends } => {
+                let start = self.angle + start;
+                let [from, to] =
+                    [(ends[0], start), (ends[1], start + turn)].map(|(distance, direction)| {
+                        self.center + distance * self.radius * Vec2::angled(direction)
+                    });
+                let shares = (0..=STEPS_ACROSS).map(|step| step as f32 / STEPS_ACROSS as f32);
+                placed.extend(shares.map(|share| from.lerp(to, share)));
+            }
+        }
     }
 
-    /// Straight from one distance from the middle to another.
+    #[cfg(test)]
+    fn line_along(&self, random: &mut Noise, within: RangeInclusive<f32>) -> Vec<Pos2> {
+        let mut placed = Vec::new();
+        self.place(&Line::along(random, within), &mut placed);
+        placed
+    }
+
+    #[cfg(test)]
     fn line_across(&self, random: &mut Noise, within: RangeInclusive<f32>) -> Vec<Pos2> {
-        let start = self.angle + TAU * random.next();
-        let turn = lerp(-SCUFF_TURN..=SCUFF_TURN, random.next());
-        let ends = [(random.next(), start), (random.next(), start + turn)];
-        let [from, to] = ends.map(|(share, direction)| {
-            let distance = lerp(within.clone(), share) * self.radius;
-            self.center + distance * Vec2::angled(direction)
-        });
-        let steps = 4;
-        let points = (0..=steps).map(|step| from.lerp(to, step as f32 / steps as f32));
-        points.collect()
+        let mut placed = Vec::new();
+        self.place(&Line::across(random, within), &mut placed);
+        placed
     }
 
     /// The part of a round picture between two distances from its middle.
@@ -529,12 +667,19 @@ impl Record {
         in_picture: impl Fn(Vec2) -> Pos2,
     ) -> Shape {
         let mut mesh = Mesh::with_texture(picture);
+        let parts = (corners.end - corners.start) as usize;
+        mesh.vertices.reserve_exact(2 * (parts + 1));
+        mesh.indices.reserve_exact(6 * parts);
+        let unturned = CORNER_DIRECTIONS.as_slice();
         for corner in corners.start..=corners.end {
             let direction = TAU * corner as f32 / CORNERS as f32;
+            // The same for both edges, so each is worked out once.
+            let turned = Vec2::angled(direction + self.angle);
+            let unturned = unturned[corner as usize];
             for distance in [inner, outer] {
                 mesh.vertices.push(Vertex {
-                    pos: self.center + distance * Vec2::angled(direction + self.angle),
-                    uv: in_picture(distance * Vec2::angled(direction)),
+                    pos: self.center + distance * turned,
+                    uv: in_picture(distance * unturned),
                     color: Color32::WHITE,
                 });
             }
@@ -627,6 +772,226 @@ mod tests {
             on_label += usize::from(!label.is_empty());
         }
         assert!(on_label > 30, "most worn records have some: {on_label}");
+    }
+
+    /// Every number of a mesh, to tell apart even what compares as equal.
+    fn bits(shape: Option<Shape>) -> Vec<u32> {
+        let Some(Shape::Mesh(mesh)) = shape else {
+            return Vec::new();
+        };
+        let of_vertex = |vertex: &Vertex| {
+            let places = [vertex.pos.x, vertex.pos.y, vertex.uv.x, vertex.uv.y];
+            let mut bits = places.map(f32::to_bits).to_vec();
+            bits.push(u32::from_le_bytes(vertex.color.to_array()));
+            bits
+        };
+        let vertices = mesh.vertices.iter().flat_map(of_vertex);
+        vertices.chain(mesh.indices.iter().copied()).collect()
+    }
+
+    /// The scratches as they were drawn when all of it was worked out on
+    /// every frame.
+    fn scuffs_rolled_every_frame(
+        record: &Record,
+        look: Look,
+        wear: Wear,
+        on: Part,
+    ) -> Option<Shape> {
+        let line_along = |random: &mut Noise, within: RangeInclusive<f32>| -> Vec<Pos2> {
+            let radius = lerp(within.clone(), random.next());
+            let start = record.angle + TAU * random.next();
+            let sweep = lerp(SCUFF_SWEEP, random.next());
+            let drift = lerp(-SCUFF_DRIFT..=SCUFF_DRIFT, random.next());
+            let steps = (sweep / SCUFF_STEP).ceil().max(1.0) as u32;
+            let points = (0..=steps).map(|step| {
+                let share = step as f32 / steps as f32;
+                let distance = (radius + share * drift).clamp(*within.start(), *within.end());
+                record.center + distance * record.radius * Vec2::angled(start + share * sweep)
+            });
+            points.collect()
+        };
+        let line_across = |random: &mut Noise, within: RangeInclusive<f32>| -> Vec<Pos2> {
+            let start = record.angle + TAU * random.next();
+            let turn = lerp(-SCUFF_TURN..=SCUFF_TURN, random.next());
+            let ends = [(random.next(), start), (random.next(), start + turn)];
+            let [from, to] = ends.map(|(share, direction)| {
+                let distance = lerp(within.clone(), share) * record.radius;
+                record.center + distance * Vec2::angled(direction)
+            });
+            let steps = 4;
+            let points = (0..=steps).map(|step| from.lerp(to, step as f32 / steps as f32));
+            points.collect()
+        };
+        let streak = |mesh: &mut Mesh, line: &[Pos2], color: Color32| {
+            let last = line.len().saturating_sub(1).max(1);
+            for (index, point) in line.iter().enumerate() {
+                let before = line[index.saturating_sub(1)];
+                let after = line[(index + 1).min(line.len() - 1)];
+                let aside = (SCUFF_WIDTH / 2.0) * (after - before).normalized().rot90();
+                let share = index as f32 / last as f32;
+                let color = color.gamma_multiply((PI * share).sin().max(0.15));
+                let first = mesh.vertices.len() as u32;
+                mesh.colored_vertex(*point - aside, color);
+                mesh.colored_vertex(*point + aside, color);
+                if index > 0 {
+                    mesh.add_triangle(first - 2, first - 1, first);
+                    mesh.add_triangle(first - 1, first, first + 1);
+                }
+            }
+        };
+        let count = (wear.amount.clamp(0.0, 1.0) * MOST_SCUFFS as f32).round() as u64;
+        let mut mesh = Mesh::default();
+        for scuff in 0..count {
+            let mut random = Noise(wear.seed ^ (scuff + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let part = if random.next() < SCUFFS_ON_LABEL {
+                Part::Label
+            } else {
+                Part::Grooves
+            };
+            let crosses = random.next() < SCUFFS_ACROSS;
+            if part != on {
+                continue;
+            }
+            let (within, color) = match part {
+                Part::Grooves => (FIRST_GROOVE..=LAST_GROOVE, look.scratch(SCUFF_STRENGTH)),
+                Part::Label => (
+                    HOLE + 0.04..=LABEL - 0.03,
+                    Color32::from_white_alpha(SCUFF_STRENGTH),
+                ),
+            };
+            let line = if crosses {
+                line_across(&mut random, within)
+            } else {
+                line_along(&mut random, within)
+            };
+            streak(&mut mesh, &line, color);
+        }
+        (!mesh.vertices.is_empty()).then(|| Shape::mesh(mesh))
+    }
+
+    #[test]
+    fn scratches_that_are_kept_are_those_that_were_rolled_on_every_frame() {
+        let looks = VinylColor::ALL.map(|color| Look {
+            color,
+            ..Look::default()
+        });
+        let wears = [0.0, 0.02, 0.3, 1.0, 9.0, -1.0, f32::NAN, f32::INFINITY]
+            .into_iter()
+            .flat_map(|amount| [0, 7, u64::MAX].map(|seed| Wear { amount, seed }));
+        let mut kept = None;
+        let mut drawn = 0;
+        for wear in wears {
+            for look in looks {
+                for radius in [0.0, 15.0, 100.0, 311.5] {
+                    for angle in [0.0, 1.0, 3.7, TAU - 0.001] {
+                        let record = Record {
+                            center: pos2(200.0, 140.5),
+                            radius,
+                            angle,
+                        };
+                        // Asked for again and again, as a record that turns is.
+                        let scuffs = Scuffs::kept(&mut kept, look, wear);
+                        for part in [Part::Grooves, Part::Label] {
+                            let before = scuffs_rolled_every_frame(&record, look, wear, part);
+                            let now = bits(record.streaks(scuffs.on(part)));
+                            assert_eq!(now, bits(before), "{wear:?} {radius} {angle}");
+                            drawn += usize::from(!now.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(drawn > 500, "{drawn}");
+    }
+
+    #[test]
+    fn scratches_are_only_rolled_anew_for_another_record() {
+        let [look, other_look, ..] = VinylColor::ALL.map(|color| Look {
+            color,
+            ..Look::default()
+        });
+        let worn = Wear {
+            amount: 1.0,
+            seed: 7,
+        };
+        let other = Wear { seed: 8, ..worn };
+        let record = Record {
+            center: CENTER,
+            radius: 100.0,
+            angle: 1.0,
+        };
+        let mut kept = None;
+        let mut grooves = |look: Look, wear: Wear| {
+            let scuffs = Scuffs::kept(&mut kept, look, wear);
+            let drawn = bits(record.streaks(scuffs.on(Part::Grooves)));
+            let rolled = scuffs_rolled_every_frame(&record, look, wear, Part::Grooves);
+            assert_eq!(drawn, bits(rolled));
+            (scuffs.grooves.as_ptr(), drawn)
+        };
+        let first = grooves(look, worn);
+        assert_eq!(grooves(look, worn), first, "they are kept");
+        assert_ne!(grooves(look, other).1, first.1, "other scratches");
+        assert_ne!(grooves(other_look, other).1, first.1, "in another color");
+        assert_eq!(grooves(look, worn).1, first.1, "the first record again");
+        assert!(grooves(look, Wear::default()).1.is_empty());
+    }
+
+    /// A ring as it was drawn when every direction was worked out for both of
+    /// its edges.
+    fn ring_worked_out_twice(
+        record: &Record,
+        (inner, outer): (f32, f32),
+        corners: Range<u32>,
+        in_picture: impl Fn(Vec2) -> Pos2,
+    ) -> Option<Shape> {
+        let mut mesh = Mesh::with_texture(TextureId::User(1));
+        for corner in corners.start..=corners.end {
+            let direction = TAU * corner as f32 / CORNERS as f32;
+            for distance in [inner, outer] {
+                mesh.vertices.push(Vertex {
+                    pos: record.center + distance * Vec2::angled(direction + record.angle),
+                    uv: in_picture(distance * Vec2::angled(direction)),
+                    color: Color32::WHITE,
+                });
+            }
+        }
+        for corner in 0..corners.end - corners.start {
+            let (here, next) = (2 * corner, 2 * (corner + 1));
+            mesh.add_triangle(here, here + 1, next);
+            mesh.add_triangle(here + 1, next, next + 1);
+        }
+        Some(Shape::mesh(mesh))
+    }
+
+    #[test]
+    fn a_ring_is_the_same_with_its_directions_worked_out_once() {
+        let picture = TextureId::User(1);
+        for radius in [0.0, 15.0, 100.0, 311.5] {
+            for angle in [0.0, 1.0, 3.7, TAU - 0.001] {
+                let record = Record {
+                    center: pos2(200.0, 140.5),
+                    radius,
+                    angle,
+                };
+                let edges = (HOLE * radius, LABEL * radius);
+                let whole = record.ring(edges, edges.1, picture);
+                let in_picture = |place: Vec2| pos2(0.5, 0.5) + 0.5 * place / edges.1;
+                let before = ring_worked_out_twice(&record, edges, 0..CORNERS, in_picture);
+                assert_eq!(bits(Some(whole)), bits(before), "{radius} {angle}");
+                for quarter in QUARTERS {
+                    let part = record.quarter_ring(edges, quarter, picture);
+                    let middle = Vec2::angled(TAU * (quarter as f32 + 0.5) / 4.0);
+                    let first = pos2(
+                        if middle.x > 0.0 { 0.0 } else { 1.0 },
+                        if middle.y > 0.0 { 0.0 } else { 1.0 },
+                    );
+                    let corners = quarter * CORNERS / 4..(quarter + 1) * CORNERS / 4;
+                    let in_picture = |place: Vec2| first + place / edges.1;
+                    let before = ring_worked_out_twice(&record, edges, corners, in_picture);
+                    assert_eq!(bits(Some(part)), bits(before), "{radius} {angle} {quarter}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "riddim"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -44,22 +44,26 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 wasapi = "0.28"
 windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Lists the sound devices.
+cpal = "0.18"
 # The icon in the tray, with its menu.
 tray-icon = { version = "0.29", default-features = false }
 
-# Lists the sound devices.
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-cpal = "0.18"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+
+# For the panel of the icon in the menu bar.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSScreen"] }
+# Has it already for the window. To start without coming to the front.
+winit = { version = "0.30", default-features = false }
 
 # For the equalizer.
 libc = "0.2"
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSGeometry", "NSValue"] }
 
 # Only for the smoothness test.
 [target.'cfg(unix)'.dependencies]

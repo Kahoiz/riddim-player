@@ -9,6 +9,12 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
+#[cfg(test)]
+thread_local! {
+    /// For the tests that count how often a file is written.
+    static WRITTEN: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
@@ -70,7 +76,17 @@ impl Store {
     }
 
     pub fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        write_whole(&self.list_path(name), &serde_json::to_vec(value)?)
+        let path = self.list_path(name);
+        #[cfg(test)]
+        WRITTEN.with_borrow_mut(|written| written.push(path.clone()));
+        write_whole(&path, &serde_json::to_vec(value)?)
+    }
+
+    /// How often this thread has written what is saved under `name`.
+    #[cfg(test)]
+    pub fn writes_of(&self, name: &str) -> usize {
+        let path = self.list_path(name);
+        WRITTEN.with_borrow(|written| written.iter().filter(|it| **it == path).count())
     }
 
     /// Whatever is no part of a plain name is replaced, so that an id from

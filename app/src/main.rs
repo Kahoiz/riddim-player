@@ -21,7 +21,8 @@ mod found;
 mod home;
 mod icons;
 mod installation;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", path = "instance_mac.rs")]
 mod instance;
 mod landing;
 mod liking;
@@ -66,7 +67,7 @@ mod taskbar;
 mod themes;
 mod tone;
 mod tone_graph;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod tray;
 mod ui;
 mod unfolding;
@@ -81,13 +82,19 @@ mod worker;
 use std::{env, fs::File, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
-use eframe::egui::ViewportBuilder;
+use eframe::egui::{IconData, ViewportBuilder};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::EventLoopBuilderExtMacOS;
 
 use crate::{
+    settings::Settings,
     store::Store,
     ui::{App, SMALLEST_WINDOW, replace_title_bar},
     window_size::WindowSize,
 };
+
+/// Given to the Riddim that the computer opens when the user signs in to it.
+const AT_STARTUP: &str = "--at-startup";
 
 fn main() -> Result<()> {
     let started = Instant::now();
@@ -110,14 +117,27 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     memory::give_back_after_start();
 
+    let is_at_startup = env::args_os().any(|argument| argument == AT_STARTUP);
+    let starts_in_tray = is_at_startup && Settings::saved_in(&store).starts_in_tray;
     let window = WindowSize::saved_in(&store);
+    // The Dock keeps the icon of the app only if it is given none here.
+    let icon = if cfg!(target_os = "macos") {
+        IconData::default()
+    } else {
+        mark::icon_of_program()
+    };
     let options = eframe::NativeOptions {
         viewport: replace_title_bar(ViewportBuilder::default())
             .with_title("Riddim")
-            .with_icon(mark::icon_of_program())
+            .with_icon(icon)
             .with_inner_size(window.size())
             .with_maximized(window.is_maximized)
             .with_min_inner_size(SMALLEST_WINDOW),
+        // The user is doing something else.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(move |builder| {
+            builder.with_activate_ignoring_other_apps(!starts_in_tray);
+        })),
         ..Default::default()
     };
     eframe::run_native(
@@ -129,7 +149,17 @@ fn main() -> Result<()> {
                 let woken = creation.egui_ctx.clone();
                 first.listen(move || woken.request_repaint());
             }
-            Ok(Box::new(App::new(creation, store, started)?))
+            #[cfg(target_os = "macos")]
+            {
+                let woken = creation.egui_ctx.clone();
+                instance::listen(move || woken.request_repaint());
+            }
+            Ok(Box::new(App::new(
+                creation,
+                store,
+                started,
+                starts_in_tray,
+            )?))
         }),
     )
     .map_err(|error| anyhow::anyhow!("opening the window: {error}"))

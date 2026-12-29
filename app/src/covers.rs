@@ -3,6 +3,10 @@
 
 use std::{
     collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -38,10 +42,30 @@ pub fn glow_of(banner: &str) -> String {
     format!("{banner} glow")
 }
 
+/// Whether a cover is still drawn, for the worker: a long list that is
+/// scrolled through asks for thousands that are gone before their turn comes.
+#[derive(Clone)]
+pub struct Seen {
+    /// The frame it was last drawn in.
+    last: Arc<AtomicU64>,
+    /// The one that is drawn now.
+    frame: Arc<AtomicU64>,
+}
+
+impl Seen {
+    /// False once a whole frame was drawn without it. No frames come while
+    /// nothing changes, so what was last on screen stays seen.
+    pub fn is_still_seen(&self) -> bool {
+        let last = self.last.load(Ordering::Relaxed);
+        last.saturating_add(1) >= self.frame.load(Ordering::Relaxed)
+    }
+}
+
 struct Entry {
     /// `None` while it loads.
     texture: Option<TextureHandle>,
-    last_used: u64,
+    /// Shared with the worker while it loads.
+    last_used: Arc<AtomicU64>,
     /// When it could not be loaded, to ask again later.
     failed_at: Option<Instant>,
 }
@@ -55,16 +79,22 @@ pub struct Covers {
     entries: HashMap<String, Entry>,
     /// Also of covers that were dropped.
     colors: HashMap<String, Color32>,
-    frame: u64,
+    frame: Arc<AtomicU64>,
 }
 
 impl Covers {
     pub fn begin_frame(&mut self) {
-        self.frame += 1;
+        self.frame.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The cover, if it is here. Calls `request` the first time it is asked for.
-    pub fn get(&mut self, id: &str, request: impl FnOnce(&str)) -> Option<&TextureHandle> {
+    fn frame(&self) -> u64 {
+        self.frame.load(Ordering::Relaxed)
+    }
+
+    /// The cover, if it is here. Calls `request` the first time it is asked
+    /// for, with what tells the worker if it is still drawn.
+    pub fn get(&mut self, id: &str, request: impl FnOnce(&str, Seen)) -> Option<&TextureHandle> {
+        let frame = self.frame();
         let failed_at = self.entries.get(id).map(|entry| entry.failed_at);
         let is_due = match failed_at {
             None => true,
@@ -72,18 +102,23 @@ impl Covers {
             Some(Some(failed_at)) => failed_at.elapsed() >= ASKED_AGAIN_AFTER,
         };
         if is_due {
-            request(id);
+            let last_used = Arc::new(AtomicU64::new(frame));
+            let seen = Seen {
+                last: last_used.clone(),
+                frame: self.frame.clone(),
+            };
+            request(id, seen);
             self.entries.insert(
                 id.to_owned(),
                 Entry {
                     texture: None,
-                    last_used: self.frame,
+                    last_used,
                     failed_at: None,
                 },
             );
         }
-        let entry = self.entries.get_mut(id)?;
-        entry.last_used = self.frame;
+        let entry = self.entries.get(id)?;
+        entry.last_used.store(frame, Ordering::Relaxed);
         entry.texture.as_ref()
     }
 
@@ -94,7 +129,7 @@ impl Covers {
             id,
             Entry {
                 texture: Some(texture),
-                last_used: self.frame,
+                last_used: Arc::new(AtomicU64::new(self.frame())),
                 failed_at: None,
             },
         );
@@ -107,6 +142,16 @@ impl Covers {
             && entry.texture.is_none()
         {
             entry.failed_at = Some(failed_at);
+        }
+    }
+
+    /// The worker left it out, as it was no longer drawn when its turn came.
+    /// It is asked for again as soon as it is drawn again. One that is here
+    /// stays.
+    pub fn skipped(&mut self, id: &str) {
+        let is_missing = |entry: &Entry| entry.texture.is_none();
+        if self.entries.get(id).is_some_and(is_missing) {
+            self.entries.remove(id);
         }
     }
 
@@ -126,12 +171,14 @@ impl Covers {
     }
 
     fn drop_oldest(&mut self) {
+        let frame = self.frame();
+        let last_used = |entry: &Entry| entry.last_used.load(Ordering::Relaxed);
         while self.pixels() > MAX_PIXELS {
             let oldest = self
                 .entries
                 .iter()
-                .filter(|(_, entry)| entry.last_used < self.frame)
-                .min_by_key(|(_, entry)| entry.last_used)
+                .filter(|(_, entry)| last_used(entry) < frame)
+                .min_by_key(|(_, entry)| last_used(entry))
                 .map(|(id, _)| id.clone());
             let Some(oldest) = oldest else {
                 return;
@@ -169,7 +216,7 @@ mod tests {
         let mut covers = Covers::default();
         let mut asked = 0;
         let mut get = |covers: &mut Covers| {
-            covers.get("a", |_| asked += 1);
+            covers.get("a", |_, _| asked += 1);
             asked
         };
         assert_eq!(get(&mut covers), 1);
@@ -182,6 +229,55 @@ mod tests {
         assert_eq!(get(&mut covers), 2, "and is on its way again");
         covers.failed("never asked for", long_ago);
         assert_eq!(covers.entries.len(), 1);
+    }
+
+    /// In a frame of its own. What it is asked with is the last of `asked`.
+    fn draw(covers: &mut Covers, asked: &mut Vec<Seen>, id: &str) -> bool {
+        covers.begin_frame();
+        covers.get(id, |_, seen| asked.push(seen)).is_some()
+    }
+
+    #[test]
+    fn a_cover_that_was_scrolled_past_is_left_out_and_asked_for_again_when_it_is_back() {
+        let context = Context::default();
+        let mut covers = Covers::default();
+        let mut asked = Vec::new();
+        for odd in ["a", "", "blå 🎵", "https://i.scdn.co/image/x"] {
+            assert!(!draw(&mut covers, &mut asked, odd));
+        }
+        let seen = asked[0].clone();
+        assert!(!seen.is_still_seen(), "others were drawn since");
+        assert!(asked[3].is_still_seen() && asked[2].is_still_seen());
+        assert!(!draw(&mut covers, &mut asked, "a"));
+        assert_eq!(asked.len(), 4, "it is still on its way");
+        assert!(seen.is_still_seen(), "it is back before its turn came");
+        covers.begin_frame();
+        assert!(seen.is_still_seen(), "the frame is not over yet");
+        covers.begin_frame();
+        assert!(!seen.is_still_seen());
+
+        covers.skipped("a");
+        covers.skipped("never asked for");
+        assert!(!draw(&mut covers, &mut asked, "a"));
+        assert_eq!(asked.len(), 5, "at once, and not as one that failed");
+        assert!(asked[4].is_still_seen() && !seen.is_still_seen());
+
+        let image = ColorImage::filled([2, 2], Color32::RED);
+        covers.loaded(&context, "a".into(), image);
+        covers.skipped("a");
+        assert!(draw(&mut covers, &mut asked, "a"), "one that is here stays");
+        assert_eq!(asked.len(), 5);
+    }
+
+    #[test]
+    fn a_cover_stays_seen_while_no_frame_comes() {
+        let mut covers = Covers::default();
+        let mut asked = Vec::new();
+        covers.get("before the first frame", |_, seen| asked.push(seen));
+        draw(&mut covers, &mut asked, "a");
+        assert!(asked.iter().all(Seen::is_still_seen));
+        covers.failed("a", Instant::now());
+        assert!(asked[1].is_still_seen(), "a window that is not drawn");
     }
 
     #[test]
@@ -218,7 +314,7 @@ mod tests {
         let mut covers = Covers::default();
         let mut requests = 0;
         for _ in 0..3 {
-            covers.get("a", |_| requests += 1);
+            covers.get("a", |_, _| requests += 1);
         }
         assert_eq!(requests, 1);
     }

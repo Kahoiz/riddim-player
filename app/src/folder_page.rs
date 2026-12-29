@@ -103,7 +103,7 @@ fn release(
     paint_cover(ui, album.large_cover.as_deref().and_then(cover), picture);
     let released = album.released.map(|date| date.to_string());
     let below = text_below(picture, tile);
-    two_lines(ui, below, &album.name, &released.unwrap_or_default());
+    two_lines(ui, below, &album.name, &released.unwrap_or_default(), false);
     let plays = play_button::in_corner(ui, &response, picture);
     response.context_menu(|ui| add_to_home::menu(ui, Kind::Albums, || vec![Item::from(album)]));
     if !response.clicked() {
@@ -137,7 +137,13 @@ fn paint_tile(
 ) {
     let picture = Rect::from_min_size(area.min, Vec2::splat(COVER_SIZE));
     paint_covers(ui, &playlist.covers, picture, cover);
-    two_lines(ui, text_below(picture, area), &playlist.name, "Playlist");
+    two_lines(
+        ui,
+        text_below(picture, area),
+        &playlist.name,
+        "Playlist",
+        false,
+    );
 }
 
 #[cfg(test)]
