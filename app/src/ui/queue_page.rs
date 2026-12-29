@@ -93,7 +93,8 @@ impl App {
     pub(super) fn queue_page(&mut self, ui: &mut Ui, name_ends_at: f32) {
         header::name_row(ui, name_ends_at, |ui| {
             header::name(ui, "Queue");
-            if !self.up_next.queued.is_empty() && icons::button(ui, Icon::Bin, 13.0, "Clear") {
+            let can_clear = !self.up_next.queued.is_empty() && !self.up_next.follows;
+            if can_clear && icons::button(ui, Icon::Bin, 13.0, "Clear") {
                 self.command(Command::ClearQueue);
             }
         });
@@ -111,7 +112,8 @@ impl App {
                 if let Some(playing) = self.playback.as_ref().map(|it| it.track.clone()) {
                     self.queue_row(ui, &playing, Row::Playing, &mut clicked);
                 }
-                if up_next.queued.is_empty() {
+                // What another device or app chose can be seen, but not changed.
+                if up_next.queued.is_empty() && !up_next.follows {
                     self.empty_queue(ui);
                 }
                 for (index, queued) in up_next.queued.iter().enumerate() {
@@ -120,7 +122,7 @@ impl App {
                     let next = up_next.queued.get(index + 1).map(|queued| queued.id);
                     self.accept_beside(ui, area, queued.id, next);
                 }
-                if !up_next.list.is_empty() {
+                if !up_next.list.is_empty() && !up_next.follows {
                     divider(ui);
                 }
                 for upcoming in &up_next.list {
@@ -128,7 +130,10 @@ impl App {
                     self.queue_row(ui, &upcoming.song, row, &mut clicked);
                 }
             });
+        let follows = up_next.follows;
         self.up_next = up_next;
+        let is_choice = |click: &SongClick| matches!(click, SongClick::Play | SongClick::Remove);
+        let clicked = clicked.filter(|(_, _, click)| !(follows && is_choice(click)));
         if let Some((song, row, click)) = clicked {
             self.obey_in_queue(ui.ctx(), song, row, click);
         }

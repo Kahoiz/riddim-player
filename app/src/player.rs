@@ -31,6 +31,10 @@ use crate::{
 /// What played when the app was last open.
 const LAST_PLAYED: &str = "last-played";
 const LAST_PLAYED_LIST: &str = "last-played-list";
+/// In hexadecimal digits.
+const COVER_ID_LENGTH: usize = 40;
+/// How many songs Soloist is asked for while Riddim follows it.
+const SONGS_TO_COME: usize = 20;
 /// Before the longest crossfade begins, and before the record has to change for
 /// it: only with the next song does Soloist tell whether the two overlap.
 pub const HAND_OVER_BEFORE_END: Duration = Duration::from_secs(18);
@@ -92,6 +96,9 @@ pub struct UpNext {
     pub list: Vec<Upcoming>,
     /// What `list` is from.
     pub source: Option<String>,
+    /// Another device or app chose the music, and Soloist decides what is
+    /// next: it can be seen here, but not changed.
+    pub follows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -433,6 +440,13 @@ struct Player<'a> {
     left: Option<Left>,
     /// The songs in Soloist's own queue, which it keeps when it starts again.
     waiting_in_soloist: Vec<String>,
+    /// All that Soloist will play next, which is shown while Riddim follows.
+    coming_in_soloist: Vec<Track>,
+    /// Whether Soloist was asked for it since Riddim began to follow.
+    asked_what_comes: bool,
+    /// Soloist was asked for more of it than it tells by itself, and has
+    /// not answered yet.
+    awaits_what_comes: bool,
     /// It has yet to say which those are, for a song that has just begun.
     asks_for_queue: bool,
     /// Where the song that was asked for is to start, unless at its beginning.
@@ -470,6 +484,9 @@ impl<'a> Player<'a> {
             shown: kept.shown,
             left: kept.left,
             waiting_in_soloist: Vec::new(),
+            coming_in_soloist: Vec::new(),
+            asked_what_comes: false,
+            awaits_what_comes: false,
             asks_for_queue: false,
             starts_at: None,
             repeat_told_for: None,
@@ -622,6 +639,13 @@ impl<'a> Player<'a> {
                 self.songs.extend(new);
                 self.edit(|queue| queue.extend(uris)).await
             }
+            // What another device or app chose is Soloist's to skip in.
+            Command::Next if self.queue.follows() => {
+                self.soloist.send(json!({"command": "skip_next"})).await
+            }
+            Command::Previous if self.queue.follows() => {
+                self.soloist.send(json!({"command": "skip_prev"})).await
+            }
             Command::Next => {
                 let action = self.queue.next();
                 self.show_chosen(&action);
@@ -723,14 +747,48 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
+    /// While Riddim follows: what Soloist will play, as it last told.
+    fn tell_what_comes(&mut self) {
+        let told = self.up_next_told.as_ref();
+        let coming = &self.coming_in_soloist;
+        let is_told = told.is_some_and(|told| {
+            told.follows
+                && told.list.len() == coming.len()
+                && told
+                    .list
+                    .iter()
+                    .zip(coming)
+                    .all(|(told, song)| told.song == *song)
+        });
+        if is_told {
+            return;
+        }
+        let upcoming = |(place, song): (usize, &Track)| Upcoming {
+            place,
+            song: song.clone(),
+        };
+        let up_next = UpNext {
+            queued: Vec::new(),
+            list: coming.iter().enumerate().map(upcoming).collect(),
+            source: None,
+            follows: true,
+        };
+        self.events.send(Event::UpNext(up_next.clone()));
+        self.up_next_told = Some(up_next);
+    }
+
     fn tell_up_next(&mut self) {
+        if self.queue.follows() {
+            return self.tell_what_comes();
+        }
         // On every turn of the loop, so nothing is copied to find out that
         // nothing changed.
         let songs = &self.songs;
         let upcoming = self.queue.rest_of_list().take(UPCOMING);
         let mut upcoming = upcoming.filter_map(|(place, index)| Some((place, songs.get(index)?)));
         let is_told = self.up_next_told.as_ref().is_some_and(|told| {
-            told.source == self.list
+            !told.follows
+                && told.source == self.list
                 && told.queued.iter().eq(self.queue.queued())
                 && told
                     .list
@@ -756,6 +814,7 @@ impl<'a> Player<'a> {
             queued,
             list,
             source,
+            follows: false,
         };
         self.events.send(Event::UpNext(up_next.clone()));
         self.up_next_told = Some(up_next);
@@ -800,6 +859,18 @@ impl<'a> Player<'a> {
     /// song that has just begun, that one is used instead, or it would play twice.
     async fn hear_queue(&mut self, upcoming: &Value) -> Result<()> {
         self.waiting_in_soloist = waiting(upcoming);
+        let coming = coming(upcoming);
+        let is_all_asked_for = std::mem::take(&mut self.awaits_what_comes);
+        if self.queue.follows() && !is_all_asked_for {
+            // Soloist tells ten by itself. Until it has told more, the longer
+            // list from before stays.
+            self.ask_what_comes().await?;
+            if self.coming_in_soloist.is_empty() {
+                self.coming_in_soloist = coming;
+            }
+        } else {
+            self.coming_in_soloist = coming;
+        }
         let was_asked = std::mem::take(&mut self.asks_for_queue);
         if !was_asked {
             // An empty queue can also mean that its last song is about to play.
@@ -821,6 +892,12 @@ impl<'a> Player<'a> {
         // Soloist tells what is left once it has skipped.
         self.asks_for_queue = true;
         self.soloist.send(json!({"command": "skip_next"})).await
+    }
+
+    async fn ask_what_comes(&mut self) -> Result<()> {
+        self.awaits_what_comes = true;
+        let all = json!({"command": "get_queue", "limit": SONGS_TO_COME});
+        self.soloist.send(all).await
     }
 
     async fn activate(&mut self) -> Result<()> {
@@ -909,6 +986,13 @@ impl<'a> Player<'a> {
         if self.queue.is_awaiting() {
             return Ok(());
         }
+        // Soloist tells what comes when it changes, which it may have done
+        // before Riddim began to follow.
+        let follows = self.queue.follows();
+        if follows && !std::mem::replace(&mut self.asked_what_comes, follows) {
+            self.ask_what_comes().await?;
+        }
+        self.asked_what_comes = follows;
         if was_asked_for {
             self.asks_for_queue = true;
             self.soloist.send(json!({"command": "get_queue"})).await?;
@@ -1162,6 +1246,12 @@ fn waiting(upcoming: &Value) -> Vec<String> {
         .collect()
 }
 
+/// All of it, from the queue and from what plays, in the order it plays.
+fn coming(upcoming: &Value) -> Vec<Track> {
+    let entries = upcoming.as_array().into_iter().flatten();
+    entries.filter_map(|entry| track(&entry["item"])).collect()
+}
+
 fn track(item: &Value) -> Option<Track> {
     let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
     let details = &item["decorations"];
@@ -1179,9 +1269,20 @@ fn track(item: &Value) -> Option<Track> {
         artists: names.join(", "),
         album: album.name.clone(),
         duration_ms: details["playback"]["duration_ms"].as_u64().unwrap_or(0),
-        cover: None,
+        cover: cover(details),
         links: Some(Links { artists, album }),
     })
+}
+
+/// The small one, as the library names covers. A song that another device or
+/// app started is in no list that would know its cover.
+fn cover(details: &Value) -> Option<String> {
+    let covers = details["visual_identity"]["cover"].as_array()?;
+    let small = covers.iter().find(|cover| cover["size"] == "small");
+    let address = small.or(covers.first())?["url"].as_str()?;
+    let id = address.rsplit('/').next()?;
+    let is_id = id.len() == COVER_ID_LENGTH && id.bytes().all(|digit| digit.is_ascii_hexdigit());
+    is_id.then(|| id.to_owned())
 }
 
 /// An artist or album. Soloist's documentation has it under "entity".
@@ -1237,6 +1338,43 @@ mod tests {
             assert_eq!(clock.speed, 1.0);
             assert_eq!(clock.position, Duration::from_millis(1400));
         }
+    }
+
+    #[test]
+    fn the_cover_of_a_song_is_the_small_one_soloist_tells() {
+        let small = "ab67616d0000485194547288722dc25aac3b9ddc";
+        let large = "ab67616d0000b27394547288722dc25aac3b9ddc";
+        let at = |id: &str| format!("https://i.scdn.co/image/{id}");
+        let with = |covers: Value| {
+            let decorations = json!({"visual_identity": {"cover": covers}});
+            track(&json!({"uri": "x", "decorations": decorations}))
+                .unwrap()
+                .cover
+        };
+        let both =
+            json!([{"url": at(large), "size": "large"}, {"url": at(small), "size": "small"}]);
+        assert_eq!(with(both).as_deref(), Some(small));
+        let only_large = json!([{"url": at(large), "size": "large"}]);
+        assert_eq!(with(only_large).as_deref(), Some(large));
+        for odd in [
+            json!([]),
+            json!(null),
+            json!("cover"),
+            json!([{"size": "small"}]),
+            json!([{"url": 7, "size": "small"}]),
+            json!([{"url": "", "size": "small"}]),
+            json!([{"url": "https://i.scdn.co/image/../../x", "size": "small"}]),
+            json!([{"url": at(&small[1..]), "size": "small"}]),
+            json!([{"url": at(&small.replace('a', "z")), "size": "small"}]),
+        ] {
+            assert_eq!(with(odd.clone()), None, "{odd}");
+        }
+        assert_eq!(
+            track(&json!({"uri": "x", "decorations": {}}))
+                .unwrap()
+                .cover,
+            None
+        );
     }
 
     #[test]
@@ -2092,6 +2230,79 @@ mod restart_tests {
             (&hand_over["command"], &hand_over["uri"]),
             (&json!("add_to_queue"), &json!("y"))
         );
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
+    }
+
+    async fn up_next(events: &Receiver<Event>, follows: bool) -> UpNext {
+        let told = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::UpNext(up_next)) if up_next.follows == follows => return up_next,
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, told).await.expect("it is not told")
+    }
+
+    #[tokio::test]
+    async fn music_that_was_started_elsewhere_is_followed_until_riddim_plays_its_own() {
+        let stand_in = StandIn::new("follows").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+
+        // A phone chose a playlist, and Soloist plays it.
+        soloist.queue = vec!["y", "z"];
+        soloist.plays("x", 0).await;
+        let asked = soloist.next_command().await;
+        assert_eq!(asked["command"], "get_queue");
+        assert_eq!(asked["limit"], 20, "more than Soloist tells by itself");
+        soloist.tell_queue().await;
+        loop {
+            let coming = up_next(&events, true).await;
+            assert!(coming.queued.is_empty());
+            let songs: Vec<&str> = coming.list.iter().map(|it| it.song.uri.as_str()).collect();
+            if !songs.is_empty() {
+                assert_eq!(songs, ["y", "z"], "what Soloist will play");
+                break;
+            }
+        }
+
+        assert!(commands.send(Command::Next).is_ok());
+        assert_eq!(soloist.command().await["command"], "skip_next");
+        assert!(commands.send(Command::Previous).is_ok());
+        assert_eq!(soloist.command().await["command"], "skip_prev");
+
+        // Soloist tells ten of them when they change, and is asked for the rest.
+        soloist.queue = vec!["z"];
+        soloist.tell_queue().await;
+        assert_eq!(soloist.next_command().await["limit"], 20);
+        soloist.tell_queue().await;
+        soloist.plays("y", 0).await;
+        loop {
+            let coming = up_next(&events, true).await;
+            if coming.list.len() == 1 {
+                assert_eq!(coming.list[0].song.uri, "z");
+                break;
+            }
+        }
+
+        // Riddim leads again as soon as something is played in it.
+        play(&commands);
+        let chosen = soloist.command().await;
+        assert_eq!(
+            (&chosen["command"], &chosen["uri"]),
+            (&json!("play"), &json!("b"))
+        );
+        soloist.plays("b", 0).await;
+        let own = up_next(&events, false).await;
+        assert_eq!(own.source.as_deref(), Some("abc"));
+        assert!(commands.send(Command::Next).is_ok());
+        let next = soloist.command().await;
+        assert_ne!(next["command"], "skip_prev");
         close(commands, &events).await;
         fs::remove_dir_all(&stand_in.directory).unwrap();
     }

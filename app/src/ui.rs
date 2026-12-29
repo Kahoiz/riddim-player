@@ -5714,6 +5714,7 @@ mod tests {
             queued: queued.to_vec(),
             list: list.to_vec(),
             source: None,
+            follows: false,
         };
         events.send(Event::UpNext(up_next)).unwrap();
         window.settle();

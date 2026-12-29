@@ -297,6 +297,11 @@ impl Queue {
         self.play(Next::Place(place))
     }
 
+    /// Soloist plays what another device or app chose, and none of ours.
+    pub fn follows(&self) -> bool {
+        self.reported.is_some() && self.current().is_none() && !self.awaiting
+    }
+
     pub fn is_awaiting(&self) -> bool {
         self.awaiting
     }
