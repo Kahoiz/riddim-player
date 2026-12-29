@@ -39,7 +39,7 @@ way of that are left out.
 - **Equalizer**: ten bands, eight presets (Windows 11, macOS 14.2)
 - **Queue**: in a side panel, drag songs in
 - **Devices**: you can change the playback device. It's new and might be wonky, because Riddim is PC and Mac only and the other devices are Spotify's, so please report it if it's not smooth
-- **Tray** (Windows): there's a tray icon with a matching accent color. If configured, Riddim stays open when you close the window and you can use its smaller media player
+- **Tray**: there's an icon with a matching accent color in the tray, or in the menu bar on a Mac. If configured, Riddim stays open when you close the window and you can use its smaller media player. If it opens at startup, it can start there too, without a window
 - **Shuffle**: truly random
 - **Lyrics**
 - **Discord status**: the song, its cover and the time

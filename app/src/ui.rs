@@ -16,6 +16,8 @@ mod in_tray;
 mod leaving;
 mod list_page;
 mod lyrics_page;
+#[cfg(target_os = "macos")]
+mod menu_bar;
 mod options_page;
 mod phantom;
 mod queue_page;
@@ -285,6 +287,7 @@ impl App {
         creation: &eframe::CreationContext<'_>,
         store: Store,
         started: Instant,
+        starts_in_tray: bool,
     ) -> anyhow::Result<Self> {
         let context = &creation.egui_ctx;
         let settings = Settings::saved_in(&store);
@@ -393,6 +396,9 @@ impl App {
         app.request(Request::Crossfade);
         app.ask_whats_new();
         app.go_to_tray(&creation.egui_ctx);
+        if starts_in_tray {
+            app.start_in_tray();
+        }
         app.arrange_rated();
         app.ask_for_new_releases();
         if app.settings.opens_at_startup {
@@ -1963,7 +1969,7 @@ impl eframe::App for App {
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         self.receive(context);
         self.follow_tray_icon(context);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if crate::instance::is_asked_to_open() {
             self.show_window(context);
             // A hidden window is told nothing unless it is drawn once.
@@ -3084,6 +3090,7 @@ mod tests {
     #[test]
     fn everything_that_is_explained_is_among_the_options() {
         let (store, mut window) = with_playlists("explained");
+        window.app.settings.opens_at_startup = true;
         window.app.drawer.open(Contents::Options);
         window.app.crossfade = Crossfade::all().last();
         let mut names = HashSet::new();
@@ -3098,7 +3105,9 @@ mod tests {
         }
         for (name, _) in options_page::EXPLAINED {
             // Only where there is a tray to close to.
-            let is_offered = name != "Close to tray" || in_tray::IS_OFFERED;
+            let needs_tray =
+                [options_page::CLOSE_TO_TRAY, options_page::START_IN_TRAY].contains(&name);
+            let is_offered = !needs_tray || in_tray::IS_OFFERED;
             assert_eq!(names.contains(name), is_offered, "{name}");
         }
         fs::remove_dir_all(store.root()).unwrap();
@@ -5436,6 +5445,7 @@ mod tests {
             top: 700.0,
             right: 924.0,
             bottom: 724.0,
+            screen: None,
         };
         assert_eq!(window.find("Open Riddim"), None);
         window.app.click_tray_icon(icon);

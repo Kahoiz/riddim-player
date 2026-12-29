@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::store::write_whole;
+use crate::{AT_STARTUP, store::write_whole};
 
 #[cfg(target_os = "macos")]
 const FILE: &str = "Library/LaunchAgents/io.github.kahoiz.riddim.plist";
@@ -62,6 +62,7 @@ fn entry(program: &str) -> Result<String> {
     <key>ProgramArguments</key>
     <array>
         <string>{program}</string>
+        <string>{AT_STARTUP}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -82,7 +83,7 @@ fn entry(program: &str) -> Result<String> {
         bail!("{program:?} has characters that cannot be used");
     }
     Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Riddim\nExec=\"{program}\"\n"
+        "[Desktop Entry]\nType=Application\nName=Riddim\nExec=\"{program}\" {AT_STARTUP}\n"
     ))
 }
 
@@ -138,6 +139,13 @@ mod tests {
             .unwrap();
         let program = String::from_utf8(check.stdout).unwrap();
         assert_eq!(program.trim(), "/apps/<Rock> & roll/riddim");
+        let check = process::Command::new("plutil")
+            .args(["-extract", "ProgramArguments.1", "raw"])
+            .arg(home.join(FILE))
+            .output()
+            .unwrap();
+        let argument = String::from_utf8(check.stdout).unwrap();
+        assert_eq!(argument.trim(), AT_STARTUP, "how Riddim knows");
         fs::remove_dir_all(home).unwrap();
     }
 }

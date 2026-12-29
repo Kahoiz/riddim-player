@@ -42,6 +42,8 @@ pub struct Settings {
     pub changes_record: bool,
     /// Closing the window hides it, and Riddim plays on in the tray.
     pub closes_to_tray: bool,
+    /// Without a window, when the computer opens Riddim.
+    pub starts_in_tray: bool,
     /// Scratches on the records of songs that were played a lot.
     pub shows_wear: bool,
     /// Playlists, albums and artists, which then open only after a wait for the
@@ -81,6 +83,7 @@ impl Default for Settings {
             changes_record: false,
             shows_wear: false,
             closes_to_tray: false,
+            starts_in_tray: false,
             double_click_plays_lists: false,
             shows_time_left: false,
             is_sidebar_folded: false,
