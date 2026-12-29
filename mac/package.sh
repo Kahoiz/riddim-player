@@ -36,11 +36,11 @@ rm -rf "$icons"
 mkdir "$icons"
 # The picture is 256 pixels wide, so there is no larger size to make.
 for size in 16 32 128 256; do
-    sips -z "$size" "$size" assets/riddim.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+    sips -z "$size" "$size" assets/riddim-mac.png --out "$icons/icon_${size}x${size}.png" >/dev/null
 done
 for size in 16 128; do
     double=$((size * 2))
-    sips -z "$double" "$double" assets/riddim.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+    sips -z "$double" "$double" assets/riddim-mac.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil --convert icns --output "$app/Contents/Resources/riddim.icns" "$icons"
 

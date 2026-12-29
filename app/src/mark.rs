@@ -210,18 +210,50 @@ mod tests {
         assert_eq!(shapes(&pixels), shapes(&image(size, RED)), "the same mark");
     }
 
-    fn png(size: usize) -> Vec<u8> {
+    fn png(size: usize, pixels: &[u8]) -> Vec<u8> {
         let mut file = Vec::new();
         let side = size as u32;
         PngEncoder::new(Cursor::new(&mut file))
-            .write_image(
-                &image_of_program(size),
-                side,
-                side,
-                ExtendedColorType::Rgba8,
-            )
+            .write_image(pixels, side, side, ExtendedColorType::Rgba8)
             .unwrap();
         file
+    }
+
+    /// The mark on a dark tile, in the shape and size that macOS wants. It puts
+    /// an icon without one on a grey tile of its own. 1024 pixels each way.
+    fn image_for_mac() -> Vec<u8> {
+        const SIZE: usize = 1024;
+        const TILE: [u8; 3] = [24, 29, 38];
+        const TILE_REACH: f32 = 412.0;
+        const TILE_ROUNDING: f32 = 185.0;
+        const MARK_SIZE: usize = 660;
+        const MARK_STARTS: usize = (SIZE - MARK_SIZE) / 2;
+
+        let mark = image_of_program(MARK_SIZE);
+        let mut pixels = Vec::with_capacity(SIZE * SIZE * 4);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let from_middle = |at: usize| (at as f32 + 0.5 - SIZE as f32 / 2.0).abs();
+                let into_corner =
+                    |at: usize| (from_middle(at) - (TILE_REACH - TILE_ROUNDING)).max(0.0);
+                let beyond = into_corner(x).hypot(into_corner(y)) - TILE_ROUNDING;
+                let opacity = (0.5 - beyond).clamp(0.0, 1.0) * 255.0;
+
+                let is_on_square = |at: usize| (MARK_STARTS..MARK_STARTS + MARK_SIZE).contains(&at);
+                let mut color = TILE;
+                if is_on_square(x) && is_on_square(y) {
+                    let at = ((y - MARK_STARTS) * MARK_SIZE + x - MARK_STARTS) * 4;
+                    let share = f32::from(mark[at + 3]) / 255.0;
+                    for (part, on_mark) in color.iter_mut().zip(&mark[at..]) {
+                        let mixed = f32::from(*part) * (1.0 - share) + f32::from(*on_mark) * share;
+                        *part = mixed.round() as u8;
+                    }
+                }
+                pixels.extend(color);
+                pixels.push(opacity.round() as u8);
+            }
+        }
+        pixels
     }
 
     /// Run after the mark has changed: `cargo test icon_files -- --ignored`.
@@ -229,12 +261,17 @@ mod tests {
     #[ignore = "writes the icon files in assets"]
     fn icon_files() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        fs::write(assets.join("riddim.png"), png(1024)).unwrap();
+        fs::write(
+            assets.join("riddim.png"),
+            png(1024, &image_of_program(1024)),
+        )
+        .unwrap();
+        fs::write(assets.join("riddim-mac.png"), png(1024, &image_for_mac())).unwrap();
 
         // Each picture is a PNG, which Windows takes in an icon file.
         let pictures: Vec<(usize, Vec<u8>)> = [16, 20, 24, 32, 40, 48, 64, 128, 256]
             .into_iter()
-            .map(|size| (size, png(size)))
+            .map(|size| (size, png(size, &image_of_program(size))))
             .collect();
         let mut icon = Vec::new();
         icon.extend(

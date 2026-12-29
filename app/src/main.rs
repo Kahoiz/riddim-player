@@ -82,7 +82,7 @@ mod worker;
 use std::{env, fs::File, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
-use eframe::egui::ViewportBuilder;
+use eframe::egui::{IconData, ViewportBuilder};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::EventLoopBuilderExtMacOS;
 
@@ -120,10 +120,16 @@ fn main() -> Result<()> {
     let is_at_startup = env::args_os().any(|argument| argument == AT_STARTUP);
     let starts_in_tray = is_at_startup && Settings::saved_in(&store).starts_in_tray;
     let window = WindowSize::saved_in(&store);
+    // The Dock keeps the icon of the app only if it is given none here.
+    let icon = if cfg!(target_os = "macos") {
+        IconData::default()
+    } else {
+        mark::icon_of_program()
+    };
     let options = eframe::NativeOptions {
         viewport: replace_title_bar(ViewportBuilder::default())
             .with_title("Riddim")
-            .with_icon(mark::icon_of_program())
+            .with_icon(icon)
             .with_inner_size(window.size())
             .with_maximized(window.is_maximized)
             .with_min_inner_size(SMALLEST_WINDOW),
