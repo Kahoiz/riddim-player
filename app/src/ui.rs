@@ -204,6 +204,9 @@ pub struct App {
     selected: Option<usize>,
     /// The songs on the page that are picked, as in a file manager.
     picked: Selection,
+    /// The queued songs that are picked, by their ids: the same song can be
+    /// queued twice.
+    picked_in_queue: Selection,
     ratings: Ratings,
 
     playback: Option<Playback>,
@@ -378,6 +381,7 @@ impl App {
             found: Found::default(),
             selected: None,
             picked: Selection::default(),
+            picked_in_queue: Selection::default(),
             ratings: store.read_own(RATINGS)?.unwrap_or_default(),
             playback: None,
             volume,
@@ -513,6 +517,7 @@ impl App {
             found: Found::default(),
             selected: None,
             picked: Selection::default(),
+            picked_in_queue: Selection::default(),
             ratings: store.read_own(RATINGS)?.unwrap_or_default(),
             playback,
             volume,
@@ -1242,6 +1247,10 @@ impl App {
         if matches!(self.page, Page::Lyrics) {
             self.color_from_cover(ui);
         }
+        if matches!(self.page, Page::Songs(_)) && is_clicked_beside(ui, ui.max_rect()) {
+            self.picked.clear();
+            self.selected = None;
+        }
         ui.add_space(6.0);
         self.hear_finding(ui);
         self.name_ends_at = header::show(self, ui);
@@ -1510,35 +1519,20 @@ impl App {
             } else {
                 cover(&mut self.covers, &self.worker, track.cover.as_deref())
             };
+            let song_row = song_row(ui, track, cover, look, &list.uri);
+            let is_among_several = self.picked.len() > 1 && self.picked.contains(&track.uri);
+            if let Some(pick) = pick_by(ui, &song_row, is_among_several) {
+                picking = Some((index, pick));
+            }
             let SongRow {
                 response,
                 mut click,
-                selects,
                 is_on_button,
                 heart,
-            } = song_row(ui, track, cover, look, &list.uri);
-            let is_among_several = self.picked.len() > 1 && self.picked.contains(&track.uri);
+                ..
+            } = song_row;
             if is_among_several {
                 self.hearts_of_picked.insert(track.uri.clone(), heart);
-            }
-            let modifiers = ui.input(|input| input.modifiers);
-            if selects {
-                picking = if modifiers.command {
-                    Some((index, Pick::Toggle))
-                } else if modifiers.shift {
-                    Some((index, Pick::Range))
-                } else if is_among_several {
-                    // They stay picked for the menu, or to be dragged together.
-                    None
-                } else {
-                    Some((index, Pick::Only))
-                };
-            }
-            // What is done to all of them with a click leaves them picked.
-            let is_plain = !modifiers.command && !modifiers.shift && click.is_none();
-            if response.clicked() && is_among_several && is_plain {
-                // It was no drag after all.
-                picking = Some((index, Pick::Only));
             }
             if response.drag_started() {
                 let picked = if is_among_several {
@@ -1548,7 +1542,7 @@ impl App {
                 };
                 response.dnd_set_drag_payload(DraggedSong {
                     song: track.clone(),
-                    queued: None,
+                    queued: Vec::new(),
                     picked,
                 });
             }
@@ -1588,6 +1582,7 @@ impl App {
         self.picked.pick(&uri, pick, &shown);
         self.selected = Some(index);
         self.collection.drop_picked();
+        self.picked_in_queue.clear();
     }
 
     /// In the order they are shown.
@@ -1607,9 +1602,16 @@ impl App {
         songs: Vec<Track>,
         click: SongClick,
     ) {
-        let uris = |songs: Vec<Track>| songs.into_iter().map(|song| song.uri).collect();
         match click {
             SongClick::Remove => self.remove(context, list, songs),
+            click => self.obey_about_several(context, songs, click),
+        }
+    }
+
+    /// As `obey_about`, for several songs wherever they are shown.
+    fn obey_about_several(&mut self, context: &egui::Context, songs: Vec<Track>, click: SongClick) {
+        let uris = |songs: Vec<Track>| songs.into_iter().map(|song| song.uri).collect();
+        match click {
             SongClick::AddTo(playlist) => self.add_songs(context, playlist, uris(songs)),
             SongClick::AddToNew => {
                 if let Err(error) = self.collection.start_playlist(uris(songs)) {
@@ -1635,7 +1637,7 @@ impl App {
                     self.obey_about(context, song, SongClick::AddToQueue);
                 }
             }
-            SongClick::Play | SongClick::Open(_) => {}
+            SongClick::Play | SongClick::Open(_) | SongClick::Remove => {}
         }
     }
 
@@ -2203,6 +2205,44 @@ impl eframe::App for App {
     }
 }
 
+/// How what was done to the row of a song this frame picks it, on a page and
+/// in the queue alike.
+fn pick_by(ui: &Ui, row: &SongRow, is_among_several: bool) -> Option<Pick> {
+    let modifiers = ui.input(|input| input.modifiers);
+    if row.selects && modifiers.command {
+        return Some(Pick::Toggle);
+    }
+    if row.selects && modifiers.shift {
+        return Some(Pick::Range);
+    }
+    if row.selects && !is_among_several {
+        return Some(Pick::Only);
+    }
+    // Several stay picked for the menu, or to be dragged together, and what
+    // is done to all of them with a click leaves them picked. A plain click
+    // was no drag after all.
+    let is_plain = !modifiers.command && !modifiers.shift && row.click.is_none();
+    let is_left_alone = row.response.clicked() && is_among_several && is_plain;
+    is_left_alone.then_some(Pick::Only)
+}
+
+/// A click on the page in `area` that nothing there took: it is beside the
+/// songs, and drops what is picked. One that only closes a menu is not meant
+/// for them.
+fn is_clicked_beside(ui: &Ui, area: Rect) -> bool {
+    let context = ui.ctx();
+    let clicked_at = context.input(|input| {
+        let pointer = &input.pointer;
+        pointer.interact_pos().filter(|_| pointer.primary_clicked())
+    });
+    let Some(clicked_at) = clicked_at.filter(|at| area.contains(*at)) else {
+        return false;
+    };
+    let is_on_top = context.layer_id_at(clicked_at) == Some(ui.layer_id());
+    let is_taken = context.viewport(|viewport| viewport.interact_widgets.clicked.is_some());
+    is_on_top && !is_taken && !egui::Popup::is_any_open(context)
+}
+
 enum SongClick {
     Play,
     Open(List),
@@ -2544,7 +2584,7 @@ mod tests {
 
     use super::{drawer::Contents, *};
     use crate::{
-        collection::Click,
+        collection::{Click, Load},
         home,
         lyrics::{Line, Lyrics},
         model::{Artist, LibraryItem, Links, Release, ReleaseDate},
@@ -2578,7 +2618,17 @@ mod tests {
         texts: Vec<(String, Pos2)>,
         /// What each text is written in, if it has a colour of its own.
         colors: Vec<(String, egui::Color32)>,
+        /// Every rectangle that was filled, and with what.
+        fills: Vec<(Rect, egui::Color32)>,
         hears_keys: bool,
+    }
+
+    fn fills_in(shape: &Shape, fills: &mut Vec<(Rect, egui::Color32)>) {
+        match shape {
+            Shape::Rect(filled) => fills.push((filled.rect, filled.fill)),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| fills_in(shape, fills)),
+            _ => {}
+        }
     }
 
     fn colors_in(shape: &Shape, colors: &mut Vec<(String, egui::Color32)>) {
@@ -2613,6 +2663,7 @@ mod tests {
                 context: Context::default(),
                 texts: Vec::new(),
                 colors: Vec::new(),
+                fills: Vec::new(),
                 hears_keys: false,
             };
             window.app.settings.apply(&window.context);
@@ -2657,10 +2708,28 @@ mod tests {
             output.textures_delta.clear();
             self.texts.clear();
             self.colors.clear();
+            self.fills.clear();
             for shape in &output.shapes {
                 texts_in(&shape.shape, &mut self.texts);
                 colors_in(&shape.shape, &mut self.colors);
+                fills_in(&shape.shape, &mut self.fills);
             }
+        }
+
+        /// The row with this text is painted as one that is selected.
+        fn is_painted_selected(&self, text: &str) -> bool {
+            let at = self.find(text).unwrap();
+            let selected = self
+                .context
+                .global_style()
+                .visuals
+                .widgets
+                .active
+                .weak_bg_fill;
+            let is_row = |(area, fill): &(Rect, egui::Color32)| {
+                *fill == selected && area.contains(at) && area.width() > 300.0
+            };
+            self.fills.iter().any(is_row)
         }
 
         /// Like a frame of the real window, where keys come first.
@@ -6125,6 +6194,407 @@ mod tests {
         window.click(clear.center());
         assert_eq!(told(), ["clear"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The queue page with five queued songs, ids 7 to 11, and one of the list.
+    fn show_queue(window: &mut Window, events: &std::sync::mpsc::Sender<Event>, follows: bool) {
+        let song = |uri: &str| Track {
+            title: format!("Queued {uri}"),
+            ..named(uri)
+        };
+        let queued = [(7, "a"), (8, "b"), (9, "c"), (10, "d"), (11, "e")];
+        let up_next = UpNext {
+            queued: queued
+                .map(|(id, uri)| Queued {
+                    id,
+                    song: song(uri),
+                })
+                .to_vec(),
+            list: vec![Upcoming {
+                place: 3,
+                song: song("later"),
+            }],
+            source: None,
+            follows,
+        };
+        events.send(Event::UpNext(up_next)).unwrap();
+        window.app.drawer.open(Contents::Queue);
+        window.settle();
+    }
+
+    fn click_holding(window: &mut Window, text: &str, held: Modifiers) {
+        window.draw(vec![Input::ModifiersChanged(held)]);
+        let place = window.find(text).unwrap();
+        window.click(place);
+        window.draw(vec![Input::ModifiersChanged(Modifiers::NONE)]);
+    }
+
+    /// The x at the end of the row with this text.
+    fn remove_button(window: &Window, text: &str) -> Pos2 {
+        let row = window.find(text).unwrap().y;
+        let buttons = window.drawn(Vec2::splat(27.0));
+        let button = buttons.iter().find(|area| area.y_range().contains(row));
+        button.unwrap().center()
+    }
+
+    /// What was done to the queue, with the ids of several in their order.
+    fn queue_changes(commands: &mut UnboundedReceiver<Command>) -> Vec<String> {
+        let name = |id: Option<u64>| id.map_or("the end".into(), |id| id.to_string());
+        let names = |ids: Vec<u64>| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(" ");
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .map(|command| match command {
+                Command::MoveQueued { id, before } => format!("{id} before {}", name(before)),
+                Command::RemoveQueued(id) => format!("remove {id}"),
+                Command::MoveSeveralQueued { ids, before } => {
+                    format!("{} before {}", names(ids), name(before))
+                }
+                Command::RemoveSeveralQueued(ids) => format!("remove {}", names(ids)),
+                Command::AddToQueue { song, .. } => format!("queue {}", song.uri),
+                Command::PlayQueued(id) => format!("play {id}"),
+                _ => "something else".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn several_queued_songs_are_picked_as_on_a_page() {
+        let (store, mut window) = with_playlists("queue-pick");
+        let (_requests, _commands, events) = listen_to_all(&mut window.app);
+        show_queue(&mut window, &events, false);
+
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        assert_eq!(window.app.picked_queued(), [8]);
+        click_holding(&mut window, "Queued d", Modifiers::SHIFT);
+        assert_eq!(window.app.picked_queued(), [8, 9, 10], "all up to it");
+        click_holding(&mut window, "Queued e", Modifiers::COMMAND);
+        assert_eq!(window.app.picked_queued(), [8, 9, 10, 11]);
+        click_holding(&mut window, "Queued c", Modifiers::COMMAND);
+        assert_eq!(window.app.picked_queued(), [8, 10, 11], "taken out again");
+        let painted = ["a", "b", "c", "d", "e"]
+            .map(|song| window.is_painted_selected(&format!("Queued {song}")));
+        assert_eq!(painted, [false, true, false, true, true]);
+
+        click_holding(&mut window, "Queued a", Modifiers::SHIFT);
+        assert_eq!(window.app.picked_queued(), [7, 8, 9], "from the last one");
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        let only_b = "a click on one leaves only that one";
+        assert_eq!(window.app.picked_queued(), [8], "{only_b}");
+        click_holding(&mut window, "Queued a", Modifiers::NONE);
+        assert_eq!(
+            window.app.picked_queued(),
+            [7],
+            "another one takes its place"
+        );
+
+        // Only songs that were queued can be moved and removed, so only they
+        // are picked.
+        click_holding(&mut window, "Queued e", Modifiers::COMMAND);
+        click_holding(&mut window, "Queued later", Modifiers::COMMAND);
+        assert_eq!(window.app.picked_queued(), [7, 11]);
+        click_holding(&mut window, "Queued later", Modifiers::SHIFT);
+        assert_eq!(window.app.picked_queued(), [7, 11]);
+        assert!(!window.is_painted_selected("Queued later"));
+        click_holding(&mut window, "Queued later", Modifiers::NONE);
+        assert!(window.app.picked_queued().is_empty(), "as beside the songs");
+
+        // A song that has played or was removed is no longer picked.
+        click_holding(&mut window, "Queued a", Modifiers::NONE);
+        click_holding(&mut window, "Queued b", Modifiers::COMMAND);
+        window.app.up_next.queued.remove(0);
+        window.settle();
+        assert_eq!(window.app.picked_queued(), [8]);
+        click_holding(&mut window, "Queued c", Modifiers::SHIFT);
+        assert_eq!(window.app.picked_queued(), [8, 9]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn picked_queued_songs_are_moved_and_removed_together() {
+        let (store, mut window) = with_playlists("queue-several");
+        window.app.collection.set_playlists(vec![Playlist {
+            uri: "mine".into(),
+            name: "Mine".into(),
+            editable: true,
+            ..Playlist::default()
+        }]);
+        let (mut asked, mut commands, events) = listen_to_all(&mut window.app);
+        show_queue(&mut window, &events, false);
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        click_holding(&mut window, "Queued d", Modifiers::COMMAND);
+        click_holding(&mut window, "Queued e", Modifiers::COMMAND);
+
+        let drop = window.drag_beside("Queued d", "Queued a", -8.0);
+        let dragged = DragAndDrop::payload::<DraggedSong>(&window.context).unwrap();
+        let uris = |songs: Vec<Track>| songs.into_iter().map(|song| song.uri).collect::<String>();
+        assert_eq!(uris(dragged.songs()), "bde", "in the order they are shown");
+        let load = window.app.collection.dragged(&window.context);
+        assert!(
+            matches!(load, Some(Load::Items(items)) if items.len() == 3),
+            "the copy at the pointer counts them"
+        );
+        window.press(drop, false);
+        assert_eq!(queue_changes(&mut commands), ["8 10 11 before 7"]);
+        window.draw(Vec::new());
+        assert_eq!(window.app.picked_queued(), [8, 10, 11], "they stay picked");
+
+        let drop = window.drag_beside("Queued b", "Queued d", -8.0);
+        window.press(drop, false);
+        let onto_itself = "the queue finds the next one that stays";
+        assert_eq!(
+            queue_changes(&mut commands),
+            ["8 10 11 before 10"],
+            "{onto_itself}"
+        );
+        window.draw(Vec::new());
+        let drop = window.drag_beside("Queued e", "Queued e", 18.0);
+        window.press(drop, false);
+        assert_eq!(queue_changes(&mut commands), ["8 10 11 before the end"]);
+        window.draw(Vec::new());
+        let drop = window.drag_to("Queued d", QUEUE_BUTTON);
+        window.press(drop, false);
+        assert_eq!(queue_changes(&mut commands), ["8 10 11 before the end"]);
+        window.draw(Vec::new());
+
+        // Into a playlist they go as from a page.
+        let mine = window.drag("Queued d", "Mine");
+        window.press(mine, false);
+        window.draw(Vec::new());
+        assert_eq!(added(&mut asked), [("mine".to_owned(), "b d e".to_owned())]);
+        assert!(queue_changes(&mut commands).is_empty());
+        assert!(window.app.drawer.shows(Contents::Queue));
+        window.settle();
+
+        let remove = remove_button(&window, "Queued a");
+        window.click(remove);
+        assert_eq!(queue_changes(&mut commands), ["remove 7"], "not among them");
+        assert_eq!(window.app.picked_queued(), [8, 10, 11]);
+        let remove = remove_button(&window, "Queued d");
+        window.click(remove);
+        assert_eq!(queue_changes(&mut commands), ["remove 8 10 11"]);
+
+        // What the menu does is done to all of them too.
+        let row = window.find("Queued d").unwrap();
+        window.click_with(PointerButton::Secondary, row);
+        window.draw(Vec::new());
+        window.click(window.find("Add to queue").unwrap());
+        assert_eq!(
+            queue_changes(&mut commands),
+            ["queue b", "queue d", "queue e"]
+        );
+        assert_eq!(window.app.picked_queued(), [8, 10, 11]);
+        // Playing is for the one that was clicked.
+        window.settle();
+        window.click(row);
+        window.click(row);
+        assert_eq!(queue_changes(&mut commands), ["play 10"]);
+        assert_eq!(window.app.picked_queued(), [10]);
+        window.settle();
+
+        // One that is not among them is dragged alone, and is the one picked.
+        let drop = window.drag_beside("Queued c", "Queued a", -8.0);
+        window.press(drop, false);
+        assert_eq!(queue_changes(&mut commands), ["9 before 7"]);
+        window.draw(Vec::new());
+        assert_eq!(window.app.picked_queued(), [9]);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_picked_in_a_queue_that_cannot_be_changed() {
+        let (store, mut window) = with_playlists("queue-follows");
+        let (_requests, _commands, events) = listen_to_all(&mut window.app);
+        show_queue(&mut window, &events, false);
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        click_holding(&mut window, "Queued c", Modifiers::COMMAND);
+        assert_eq!(window.app.picked_queued(), [8, 9]);
+
+        show_queue(&mut window, &events, true);
+        assert!(
+            window.app.picked_queued().is_empty(),
+            "another device chose"
+        );
+        for held in [Modifiers::NONE, Modifiers::COMMAND, Modifiers::SHIFT] {
+            click_holding(&mut window, "Queued b", Modifiers::NONE);
+            click_holding(&mut window, "Queued d", held);
+            assert!(window.app.picked_queued().is_empty());
+            assert!(!window.is_painted_selected("Queued d"));
+        }
+        show_queue(&mut window, &events, false);
+        assert!(window.app.picked_queued().is_empty(), "nothing was kept");
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        assert_eq!(window.app.picked_queued(), [8], "it is ours again");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn what_is_picked_in_the_queue_is_dropped_like_on_a_page() {
+        let (store, mut window) = with_playlists("queue-drop");
+        let (_requests, _commands, events) = listen_to_all(&mut window.app);
+        show_queue(&mut window, &events, false);
+        let pick_two = |window: &mut Window| {
+            click_holding(window, "Queued b", Modifiers::NONE);
+            click_holding(window, "Queued c", Modifiers::COMMAND);
+            assert_eq!(window.app.picked_queued(), [8, 9]);
+        };
+
+        pick_two(&mut window);
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        window.draw(Vec::new());
+        assert!(window.app.picked_queued().is_empty(), "Escape drops them");
+        assert!(window.app.drawer.shows(Contents::Queue), "and only that");
+        window.draw(vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!window.app.drawer.is_open(), "the next one closes it");
+        window.app.drawer.open(Contents::Queue);
+        window.settle();
+
+        pick_two(&mut window);
+        let below = window.find("Queued later").unwrap() + vec2(0.0, 90.0);
+        // Past the button that clears the queue.
+        let name = window.find("Queue").unwrap() + vec2(150.0, 0.0);
+        for (beside, place) in [(below, "below the songs"), (name, "beside the name")] {
+            pick_two(&mut window);
+            window.click(beside);
+            assert!(window.app.picked_queued().is_empty(), "{place}");
+            assert!(window.app.drawer.shows(Contents::Queue), "{place}");
+        }
+
+        // A click that takes a menu away is not one beside the songs.
+        pick_two(&mut window);
+        let row = window.find("Queued c").unwrap();
+        window.click_with(PointerButton::Secondary, row);
+        window.draw(Vec::new());
+        assert!(window.find("Add to queue").is_some());
+        assert_eq!(window.app.picked_queued(), [8, 9], "the menu is for both");
+        window.click(below);
+        window.draw(Vec::new());
+        assert_eq!(window.find("Add to queue"), None);
+        assert_eq!(window.app.picked_queued(), [8, 9]);
+        // Nor is the end of a drag.
+        let from = window.find("Queued b").unwrap();
+        window.drag_from(from, below);
+        window.press(below, false);
+        window.draw(Vec::new());
+        assert_eq!(window.app.picked_queued(), [8, 9]);
+
+        pick_two(&mut window);
+        window.click(QUEUE_BUTTON);
+        window.settle();
+        assert!(!window.app.drawer.is_open());
+        window.click(QUEUE_BUTTON);
+        window.settle();
+        assert!(
+            window.app.picked_queued().is_empty(),
+            "closing it drops them"
+        );
+        pick_two(&mut window);
+        window.app.drawer.open(Contents::Options);
+        window.settle();
+        window.app.drawer.open(Contents::Queue);
+        window.settle();
+        assert!(window.app.picked_queued().is_empty(), "so do the options");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn songs_are_picked_on_the_page_or_in_the_queue_but_not_both() {
+        let (store, mut window) = with_playlists("queue-or-page");
+        let (_requests, _commands, events) = listen_to_all(&mut window.app);
+        window.click(window.find("One").unwrap());
+        window.settle();
+        click_holding(&mut window, "b", Modifiers::NONE);
+        click_holding(&mut window, "c", Modifiers::COMMAND);
+        assert_eq!(window.app.picked.len(), 2);
+
+        show_queue(&mut window, &events, false);
+        assert_eq!(
+            window.app.picked.len(),
+            2,
+            "opening the queue picks nothing"
+        );
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        assert_eq!(window.app.picked_queued(), [8]);
+        assert_eq!(window.app.picked.len(), 0, "the queue took over");
+        assert!(!window.is_painted_selected("d"));
+
+        window.app.pick_song(3, Pick::Only, None);
+        window.draw(Vec::new());
+        assert!(window.app.picked_queued().is_empty(), "and back");
+        assert_eq!(window.app.picked.len(), 1);
+
+        // Nor are playlists picked along with queued songs.
+        click_holding(&mut window, "Queued b", Modifiers::NONE);
+        click_holding(&mut window, "Queued c", Modifiers::COMMAND);
+        let shown = vec!["one".to_owned(), "two".to_owned()];
+        for uri in ["one", "two"] {
+            let pick = Click::Pick {
+                uri: uri.into(),
+                pick: Pick::Toggle,
+                shown: shown.clone(),
+            };
+            window.app.collection.obey(pick).unwrap();
+        }
+        window.draw(Vec::new());
+        assert!(window.app.collection.has_several_picked());
+        assert!(
+            window.app.picked_queued().is_empty(),
+            "the playlists took over"
+        );
+        click_holding(&mut window, "Queued c", Modifiers::COMMAND);
+        assert_eq!(window.app.picked_queued(), [9]);
+        assert!(!window.app.collection.has_several_picked(), "and back");
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_click_beside_the_songs_of_a_page_drops_what_is_picked() {
+        let (store, mut window) = with_playlists("beside-songs");
+        let (_requests, _commands, _events) = listen_to_all(&mut window.app);
+        window.click(window.find("One").unwrap());
+        window.settle();
+        let pick_two = |window: &mut Window| {
+            click_holding(window, "b", Modifiers::NONE);
+            click_holding(window, "d", Modifiers::COMMAND);
+            assert_eq!(window.app.picked.len(), 2);
+        };
+        let below = window.find("f").unwrap() + vec2(0.0, 120.0);
+
+        pick_two(&mut window);
+        window.click(below);
+        assert_eq!(window.app.picked.len(), 0, "below the last song");
+        assert_eq!(window.app.selected, None);
+        assert!(!window.is_painted_selected("d"));
+        click_holding(&mut window, "c", Modifiers::NONE);
+        window.click(below);
+        assert_eq!(window.app.picked.len(), 0, "one alone as well");
+
+        // On a song it is as before, and the side panel is not the page.
+        pick_two(&mut window);
+        click_holding(&mut window, "f", Modifiers::COMMAND);
+        assert_eq!(window.app.picked.len(), 3);
+        let side_panel = window.find("Two").unwrap() + vec2(0.0, 200.0);
+        window.click(side_panel);
+        assert_eq!(window.app.picked.len(), 3);
+
+        // A click that takes a menu away is not one beside the songs, nor is
+        // the end of a drag.
+        let row = window.find("d").unwrap();
+        window.click_with(PointerButton::Secondary, row);
+        window.draw(Vec::new());
+        assert!(window.find("Add to queue").is_some());
+        window.click(below);
+        window.draw(Vec::new());
+        assert_eq!(window.find("Add to queue"), None);
+        assert_eq!(window.app.picked.len(), 3);
+        window.drag_from(row, below);
+        window.press(below, false);
+        window.draw(Vec::new());
+        assert_eq!(window.app.picked.len(), 3);
+        window.click_with(PointerButton::Secondary, below);
+        assert_eq!(window.app.picked.len(), 3, "only the left button");
+
+        window.click(below);
+        assert_eq!(window.app.picked.len(), 0);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]

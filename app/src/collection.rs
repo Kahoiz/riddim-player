@@ -124,8 +124,9 @@ pub struct DraggedSong {
     /// Every song that is dragged, in the order they are shown, when several
     /// were picked.
     pub picked: Vec<Track>,
-    /// Its id, when it is dragged out of the queue.
-    pub queued: Option<u64>,
+    /// The ids of every song that is dragged, when they are dragged out of
+    /// the queue.
+    pub queued: Vec<u64>,
 }
 
 impl DraggedSong {

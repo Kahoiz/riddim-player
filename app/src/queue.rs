@@ -272,6 +272,39 @@ impl Queue {
         });
     }
 
+    pub fn remove_several(&mut self, ids: &[u64]) {
+        self.change_what_is_next(|queue| queue.queued.retain(|queued| !ids.contains(&queued.id)));
+    }
+
+    /// Puts queued songs together in front of another, or last for `None`.
+    /// They stay in the order they had.
+    pub fn move_several(&mut self, ids: &[u64], before: Option<u64>) {
+        self.change_what_is_next(|queue| {
+            let before = queue.first_staying_from(before, ids);
+            let (moved, mut staying): (Vec<Queued>, Vec<Queued>) =
+                std::mem::take(&mut queue.queued)
+                    .into_iter()
+                    .partition(|queued| ids.contains(&queued.id));
+            let at = match before {
+                // One that is gone was the first, and plays by now.
+                Some(id) => staying.iter().position(|other| other.id == id),
+                None => Some(staying.len()),
+            };
+            let after = staying.split_off(at.unwrap_or(0));
+            queue.queued = staying.into_iter().chain(moved).chain(after).collect();
+        });
+    }
+
+    /// One of those that move is no place to go to: the next one that stays
+    /// is, or the end.
+    fn first_staying_from(&self, before: Option<u64>, moved: &[u64]) -> Option<u64> {
+        let Some(from) = self.queued.iter().position(|it| Some(it.id) == before) else {
+            return before;
+        };
+        let mut ids = self.queued.iter().skip(from).map(|queued| queued.id);
+        ids.find(|id| !moved.contains(id))
+    }
+
     pub fn clear(&mut self) {
         self.change_what_is_next(|queue| queue.queued.clear());
     }
@@ -832,6 +865,89 @@ mod tests {
         assert_eq!(queued(&queue), "zx", "y would play by now");
         queue.clear();
         assert_eq!(queue.next(), play("b"));
+    }
+
+    /// Five queued songs, `x` twice, and their ids.
+    fn with_five_queued() -> (Queue, [u64; 5]) {
+        let mut queue = playing(&["a", "b"], 0);
+        for uri in ["v", "x", "y", "x", "z"] {
+            queue.add(song(uri), None);
+        }
+        let ids: Vec<u64> = queue.queued().map(|it| it.id).collect();
+        (queue, ids.try_into().unwrap())
+    }
+
+    #[test]
+    fn several_queued_songs_move_together_in_their_order() {
+        let (mut queue, [v, first_x, y, second_x, z]) = with_five_queued();
+        queue.move_several(&[second_x, v], Some(z));
+        assert_eq!(queued(&queue), "xyvxz", "as a block, in the order they had");
+        assert_eq!(
+            queue.queued().nth(3).unwrap().id,
+            second_x,
+            "not the other x"
+        );
+        queue.move_several(&[first_x, y], None);
+        assert_eq!(queued(&queue), "vxzxy", "to the end");
+        queue.move_several(&[z, y], Some(v));
+        assert_eq!(queued(&queue), "zyvxx", "to the front");
+        queue.move_several(&[y], Some(second_x));
+        assert_eq!(queued(&queue), "zvyxx", "one alone moves as well");
+    }
+
+    #[test]
+    fn songs_moved_onto_one_of_themselves_go_where_it_was() {
+        let (mut queue, [v, first_x, y, second_x, z]) = with_five_queued();
+        queue.move_several(&[first_x, second_x], Some(second_x));
+        assert_eq!(queued(&queue), "vyxxz", "before the next one that stays");
+        queue.move_several(&[v, first_x], Some(first_x));
+        assert_eq!(queued(&queue), "yvxxz");
+        queue.move_several(&[first_x, z], Some(z));
+        assert_eq!(queued(&queue), "yvxxz", "none stays after it: the end");
+        queue.move_several(&[y, v], Some(y));
+        assert_eq!(queued(&queue), "yvxxz", "they are there already");
+    }
+
+    #[test]
+    fn moving_several_leaves_out_what_is_not_there() {
+        let (mut queue, [v, first_x, y, _, z]) = with_five_queued();
+        queue.move_several(&[], Some(v));
+        assert_eq!(queued(&queue), "vxyxz", "none to move");
+        queue.remove(y);
+        queue.move_several(&[z, y, 1234], Some(first_x));
+        assert_eq!(queued(&queue), "vzxx", "y is gone");
+        queue.move_several(&[y, 1234], None);
+        assert_eq!(queued(&queue), "vzxx", "none of them is left");
+        queue.move_several(&[first_x, z], Some(y));
+        assert_eq!(queued(&queue), "zxvx", "y would play by now");
+        queue.move_several(&[v, y], Some(y));
+        assert_eq!(queued(&queue), "vzxx", "also when it was to move itself");
+    }
+
+    #[test]
+    fn several_queued_songs_are_removed_at_once() {
+        let (mut queue, [v, first_x, y, second_x, z]) = with_five_queued();
+        queue.remove_several(&[]);
+        assert_eq!(queued(&queue), "vxyxz");
+        queue.remove_several(&[second_x, v]);
+        assert_eq!(queued(&queue), "xyz");
+        assert_eq!(id(&queue, "x"), first_x, "the other x stays");
+        queue.remove_several(&[v, 1234]);
+        assert_eq!(queued(&queue), "xyz", "they are gone already");
+        queue.remove_several(&[z, v, y]);
+        assert_eq!(queued(&queue), "x");
+        queue.remove_several(&[first_x]);
+        assert_eq!(queue.next(), play("b"), "the list goes on");
+    }
+
+    #[test]
+    fn moving_the_next_song_away_replaces_the_one_handed_over() {
+        let (mut queue, [v, first_x, ..]) = with_five_queued();
+        assert_eq!(queue.hand_over(), Some(Action::AddToQueue("v".into())));
+        queue.move_several(&[first_x], None);
+        assert!(!queue.has_leftover(), "v is still next");
+        queue.move_several(&[v, first_x], None);
+        assert!(queue.has_leftover(), "y is next now");
     }
 
     #[test]

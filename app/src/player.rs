@@ -87,6 +87,12 @@ pub enum Command {
         before: Option<u64>,
     },
     RemoveQueued(u64),
+    /// Together, in the order they have, so that no state in between plays.
+    MoveSeveralQueued {
+        ids: Vec<u64>,
+        before: Option<u64>,
+    },
+    RemoveSeveralQueued(Vec<u64>),
     ClearQueue,
     PlayQueued(u64),
     /// The song `uri` at a place in the play order.
@@ -716,6 +722,12 @@ impl<'a> Player<'a> {
                 self.edit(|queue| queue.move_queued(id, before)).await
             }
             Command::RemoveQueued(id) => self.edit(|queue| queue.remove(id)).await,
+            Command::MoveSeveralQueued { ids, before } => {
+                self.edit(|queue| queue.move_several(&ids, before)).await
+            }
+            Command::RemoveSeveralQueued(ids) => {
+                self.edit(|queue| queue.remove_several(&ids)).await
+            }
             Command::ClearQueue => self.edit(Queue::clear).await,
             Command::PlayQueued(id) => {
                 let action = self.queue.play_queued(id);

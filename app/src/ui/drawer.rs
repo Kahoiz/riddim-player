@@ -32,7 +32,7 @@ pub(super) struct Drawer {
     contents: Contents,
     /// Of the contents, when they take the place of others.
     entrance: Entrance,
-    /// Something was typed or dragged, which Escape ends first.
+    /// Something was typed, dragged or picked, which Escape ends first.
     was_busy: bool,
 }
 
@@ -77,6 +77,10 @@ impl App {
     /// After the page and the side panel, which it covers.
     pub(super) fn drawer(&mut self, ui: &Ui, page: Rect) {
         let context = ui.ctx();
+        if !self.drawer.shows(Contents::Queue) {
+            // What cannot be seen is not left picked.
+            self.picked_in_queue.clear();
+        }
         let id = Id::unique("drawer");
         let openness = easing::cubic_out(context.animate_bool(id, self.drawer.is_open));
         if openness == 0.0 {
@@ -97,7 +101,9 @@ impl App {
             context.request_repaint();
         }
 
-        Area::new(id)
+        // A click that only closes a menu is not meant for what is picked.
+        let is_menu_open = Popup::is_any_open(context);
+        let shown = Area::new(id)
             .order(Order::Middle)
             .fixed_pos(area.min)
             .constrain(false)
@@ -111,9 +117,13 @@ impl App {
                 ui.set_clip_rect(page);
                 self.resize_drawer(ui, area);
             });
+        // Nothing in the drawer took it: it is beside the songs.
+        if shown.response.clicked() && !is_menu_open {
+            self.picked_in_queue.clear();
+        }
         // What moves over the page stays behind it.
         context.move_to_top(LayerId::new(Order::Middle, id));
-        self.drawer.was_busy = is_busy(context);
+        self.drawer.was_busy = is_busy(context) || !self.picked_queued().is_empty();
     }
 
     fn drawer_contents(&mut self, ui: &mut Ui, area: Rect) {

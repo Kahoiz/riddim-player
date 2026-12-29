@@ -917,7 +917,7 @@ impl App {
             if let Item::Song(song) = item {
                 response.dnd_set_drag_payload(DraggedSong {
                     song: song.clone(),
-                    queued: None,
+                    queued: Vec::new(),
                     picked: Vec::new(),
                 });
             }
