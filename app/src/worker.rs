@@ -240,6 +240,9 @@ pub enum Event {
     WhatsNew(Vec<Notes>),
     Playback(Playback),
     UpNext(UpNext),
+    /// How the music that another device or app started is shuffled and
+    /// repeated, which is not what is chosen for Riddim's own.
+    FollowedOptions(crate::queue::Options),
     /// The song asked for, before it plays, and the list it is from.
     Chosen {
         track: Track,

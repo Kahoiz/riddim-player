@@ -229,6 +229,9 @@ pub struct App {
     quality: Option<Quality>,
     /// How fast podcasts play, once Spotify has told.
     speed: Option<f32>,
+    /// How the music that another device or app started is shuffled and
+    /// repeated. Shown in place of `options` while Riddim follows it.
+    followed_options: Option<Options>,
     /// Where the hearts of the picked songs on screen are, as of this frame.
     hearts_of_picked: HashMap<String, egui::Pos2>,
     /// The episode the speed was last asked for, to ask again with the next
@@ -393,6 +396,7 @@ impl App {
             devices: crate::devices::Listed::Awaited,
             devices_are_open: false,
             speed: None,
+            followed_options: None,
             hearts_of_picked: HashMap::new(),
             asked_speed_for: None,
             crossfade: None,
@@ -527,6 +531,7 @@ impl App {
             devices: crate::devices::Listed::Awaited,
             devices_are_open: false,
             speed: None,
+            followed_options: None,
             hearts_of_picked: HashMap::new(),
             asked_speed_for: None,
             crossfade: None,
@@ -887,6 +892,7 @@ impl App {
                 Event::Lyrics { song, lyrics } => self.lyrics.learn(&song, lyrics),
                 Event::Playback(playback) => self.hear(playback),
                 Event::UpNext(up_next) => self.up_next = up_next,
+                Event::FollowedOptions(options) => self.followed_options = Some(options),
                 Event::Chosen { track, list } => self.show_at_once(track, list),
                 Event::PlayerProblem(problem) => self.player_problem = problem,
                 Event::EqualizerIsDeaf(is_deaf) => self.equalizer_is_deaf = is_deaf,
@@ -1551,7 +1557,9 @@ impl App {
             }
             response.context_menu(|ui| {
                 let playlists = self.collection.editable_playlists();
-                click = song_menu(ui, track, &playlists, &list.uri, look.is_liked).or(click.take());
+                let follows = self.up_next.follows;
+                click = song_menu(ui, track, &playlists, &list.uri, look.is_liked, follows)
+                    .or(click.take());
             });
             clicked = click.map(|click| (index, click)).or(clicked);
         }
@@ -1822,16 +1830,19 @@ impl App {
     }
 
     fn buttons(&mut self, ui: &mut Ui, playing: bool) {
-        let shuffle = self.options.shuffle;
+        let options = self.shown_options();
+        let shuffle = options.shuffle;
         let name = if shuffle {
             "Shuffle: on"
         } else {
             "Shuffle: off"
         };
         if icons::toggle(ui, Icon::Shuffle, 16.0, name, shuffle) {
-            self.options.shuffle = !shuffle;
+            self.choose_options(Options {
+                shuffle: !shuffle,
+                ..options
+            });
             self.command(Command::Shuffle(!shuffle));
-            self.save_options();
         }
         if icons::button(ui, Icon::Previous, 16.0, "Previous") {
             self.command(Command::Previous);
@@ -1847,17 +1858,38 @@ impl App {
         if icons::button(ui, Icon::Next, 16.0, "Next") {
             self.command(Command::Next);
         }
-        let repeat = self.options.repeat;
+        let repeat = options.repeat;
         let (icon, name, after) = match repeat {
             Repeat::Off => (Icon::Repeat, "Repeat: off", Repeat::All),
             Repeat::All => (Icon::Repeat, "Repeat: all", Repeat::One),
             Repeat::One => (Icon::RepeatOne, "Repeat: one", Repeat::Off),
         };
         if icons::toggle(ui, icon, 16.0, name, repeat != Repeat::Off) {
-            self.options.repeat = after;
+            // Shuffle may have been switched in this same frame.
+            let options = self.shown_options();
+            self.choose_options(Options {
+                repeat: after,
+                ..options
+            });
             self.command(Command::Repeat(after));
-            self.save_options();
         }
+    }
+
+    /// Those of the music that plays: Riddim's own, or what Soloist tells of
+    /// music that another device or app started.
+    fn shown_options(&self) -> Options {
+        let followed = self.followed_options.filter(|_| self.up_next.follows);
+        followed.unwrap_or(self.options)
+    }
+
+    /// Shown at once. Only Riddim's own are kept for the next time.
+    fn choose_options(&mut self, options: Options) {
+        if self.up_next.follows {
+            self.followed_options = Some(options);
+            return;
+        }
+        self.options = options;
+        self.save_options();
     }
 
     fn save_options(&mut self) {
@@ -2191,9 +2223,11 @@ fn song_menu(
     playlists: &[&Playlist],
     shown: &str,
     is_liked: bool,
+    follows: bool,
 ) -> Option<SongClick> {
     let mut click = None;
-    if ui.button("Play next").clicked() {
+    // Soloist can only add to the end of what it plays for another device.
+    if !follows && ui.button("Play next").clicked() {
         click = Some(SongClick::PlayNext);
     }
     if ui.button("Add to queue").clicked() {
@@ -5220,6 +5254,51 @@ mod tests {
         };
         assert_eq!((speed, before), (2.0, 1.5));
         assert_eq!(window.app.speed, Some(2.0));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn shuffle_and_repeat_of_music_from_elsewhere_are_shown_but_not_kept() {
+        let (store, mut window) = with_playlists("followed-options");
+        let (_asked, _commands, events) = listen_to_all(&mut window.app);
+        let own = Options {
+            shuffle: false,
+            repeat: Repeat::One,
+        };
+        let of_phone = Options {
+            shuffle: true,
+            repeat: Repeat::All,
+        };
+        window.app.options = own;
+        events.send(Event::FollowedOptions(of_phone)).unwrap();
+        window.settle();
+        assert_eq!(window.app.shown_options(), own, "Riddim's own music plays");
+
+        let follows = |follows: bool| {
+            Event::UpNext(UpNext {
+                follows,
+                ..UpNext::default()
+            })
+        };
+        events.send(follows(true)).unwrap();
+        window.settle();
+        assert_eq!(window.app.shown_options(), of_phone);
+        let saves = store.writes_of(OPTIONS);
+        let chosen = Options {
+            shuffle: false,
+            repeat: Repeat::All,
+        };
+        window.app.choose_options(chosen);
+        assert_eq!(window.app.shown_options(), chosen, "at once");
+        assert_eq!(window.app.options, own, "Riddim's own stay as they were");
+        assert_eq!(store.writes_of(OPTIONS), saves, "and nothing is saved");
+
+        events.send(follows(false)).unwrap();
+        window.settle();
+        assert_eq!(window.app.shown_options(), own);
+        window.app.choose_options(chosen);
+        assert_eq!(window.app.options, chosen);
+        assert_eq!(store.writes_of(OPTIONS), saves + 1);
         fs::remove_dir_all(store.root()).unwrap();
     }
 

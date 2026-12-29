@@ -938,7 +938,8 @@ impl App {
             Item::Song(song) => {
                 let playlists = self.collection.editable_playlists();
                 let is_liked = self.liked.contains(&song.uri);
-                let chosen = song_menu(ui, song, &playlists, HOME, is_liked);
+                let follows = self.up_next.follows;
+                let chosen = song_menu(ui, song, &playlists, HOME, is_liked, follows);
                 click = chosen.map(|click| TileClick::Song(song.clone(), click));
             }
             Item::List(_) => add_to_home::menu(ui, item.kind(), || vec![item.clone()]),
