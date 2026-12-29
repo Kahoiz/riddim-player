@@ -723,6 +723,11 @@ impl<'a> Player<'a> {
                 if self.active || self.left.is_some() {
                     self.volume = Some(volume);
                 }
+                // What is shown is told again with every position, and Soloist
+                // tells a new volume apart from the song.
+                if let Some(shown) = &mut self.shown {
+                    shown.volume = volume;
+                }
                 self.soloist
                     .send(json!({"command": "set_volume", "volume": volume}))
                     .await
@@ -937,6 +942,7 @@ impl<'a> Player<'a> {
             "auth_state" => return self.hear_sign_in(event).await,
             "playback_state" => return self.hear_playback(event).await,
             "position_sync" => return self.hear_position(&event["position"]).await,
+            "volume_changed" => self.hear_volume(event),
             "queue_changed" => return self.hear_queue(&event["upcoming"]).await,
             "error" => {
                 let message = event["message"].as_str().unwrap_or("unknown problem");
@@ -945,6 +951,21 @@ impl<'a> Player<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Changed here, or on the device that plays.
+    fn hear_volume(&mut self, event: &Value) {
+        if !event["volume"].is_u64() {
+            return;
+        }
+        let volume = volume(event);
+        if self.active {
+            self.volume = Some(volume);
+        }
+        if let Some(mut shown) = self.shown.clone().filter(|shown| shown.volume != volume) {
+            shown.volume = volume;
+            self.show(shown);
+        }
     }
 
     async fn hear_sign_in(&mut self, event: &Value) -> Result<()> {
@@ -2245,6 +2266,63 @@ mod restart_tests {
             }
         };
         timeout(LONGEST_WAIT, told).await.expect("it is not told")
+    }
+
+    async fn volume_shown(events: &Receiver<Event>, volume: u8) {
+        let shown = async {
+            loop {
+                match events.try_recv() {
+                    Ok(Event::Playback(playback)) if playback.volume == volume => return,
+                    Ok(Event::Playback(playback)) => panic!("{} is shown", playback.volume),
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(LONGEST_WAIT, shown).await.expect("it is not shown");
+    }
+
+    #[tokio::test]
+    async fn the_volume_that_was_chosen_stays_when_soloist_tells_where_the_song_is() {
+        let stand_in = StandIn::new("volume-stays").await;
+        let (commands, _wanted, events) = start(&stand_in);
+        let mut soloist = stand_in.connection().await;
+        soloist.sign_in().await;
+        soloist.plays("x", 0).await;
+        volume_shown(&events, 65).await;
+
+        assert!(commands.send(Command::Volume(7)).is_ok());
+        loop {
+            if soloist.next_command().await["command"] == "set_volume" {
+                break;
+            }
+        }
+        while events.try_recv().is_ok() {}
+        // As after every click on repeat.
+        for position_ms in [1000, 2000] {
+            let position = json!({"position_ms": position_ms});
+            soloist
+                .say(json!({"type": "position_sync", "position": position}))
+                .await;
+            volume_shown(&events, 7).await;
+        }
+
+        // The device changes it by itself, or what is told is no volume.
+        soloist
+            .say(json!({"type": "volume_changed", "volume": 30}))
+            .await;
+        volume_shown(&events, 30).await;
+        for odd in [json!(null), json!("loud"), json!(-4), json!({})] {
+            soloist
+                .say(json!({"type": "volume_changed", "volume": odd}))
+                .await;
+        }
+        soloist
+            .say(json!({"type": "volume_changed", "volume": 5000}))
+            .await;
+        volume_shown(&events, 100).await;
+        close(commands, &events).await;
+        fs::remove_dir_all(&stand_in.directory).unwrap();
     }
 
     #[tokio::test]
